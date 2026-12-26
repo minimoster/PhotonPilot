@@ -223,8 +223,14 @@ def parse_sparam(text: str) -> dict[str, Any]:
             "rows": rows,
         })
 
+    # Exact-frequency sums are meaningful only on a shared input-column grid.
+    grids: dict[tuple[str, int], tuple[float, ...]] = {}
     col_powers: dict[tuple[str, int, float], float] = {}
     for blk in blocks:
+        column = (blk["port_in"], blk["mode_in"])
+        grid = tuple(row[0] for row in blk["rows"])
+        if not grid or grids.setdefault(column, grid) != grid:
+            raise ValueError(f"Empty or inconsistent .sparam frequency grid for {column}")
         for freq, mag, _ in blk["rows"]:
             key = (blk["port_in"], blk["mode_in"], freq)
             col_powers[key] = col_powers.get(key, 0.0) + mag * mag
