@@ -50,12 +50,20 @@ export function canToggleCommandPalette(
 }
 
 export function shouldResetComposerOnProjectChange(
-  confirmedProjectID: string,
+  previousProjectID: string,
   nextProjectID: string,
   explicitSwitch = false,
 ): boolean {
-  if (explicitSwitch) return confirmedProjectID !== nextProjectID;
-  return Boolean(confirmedProjectID) && confirmedProjectID !== nextProjectID;
+  if (explicitSwitch) return previousProjectID !== nextProjectID;
+  return Boolean(previousProjectID) && previousProjectID !== nextProjectID;
+}
+
+export function shouldSelectCreatedRun(
+  originProjectID: string,
+  currentProjectID: string,
+  targetProjectID: string,
+): boolean {
+  return currentProjectID === originProjectID || (!originProjectID && currentProjectID === targetProjectID);
 }
 
 export default function App() {
@@ -115,7 +123,6 @@ export default function App() {
   const commandModifier = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
   const projectRef = useRef(projectID);
   projectRef.current = projectID;
-  const confirmedProjectRef = useRef('');
   const mutationLock = useRef(false);
   const newlyCreatedProjects = useRef(new Map<string, Project>());
   const selectedRun = screen !== 'run' ? undefined : runs.find(run => run.id === runID && run.project_id === projectID) || runs.find(run => run.project_id === projectID);
@@ -187,9 +194,8 @@ export default function App() {
       setProjects(list);
       const currentProjectID = projectRef.current;
       const nextProjectID = list.some(item => item.id === currentProjectID) ? currentProjectID : list[0]?.id || '';
-      const resetComposer = shouldResetComposerOnProjectChange(confirmedProjectRef.current, nextProjectID);
+      const resetComposer = shouldResetComposerOnProjectChange(currentProjectID, nextProjectID);
       projectRef.current = nextProjectID;
-      confirmedProjectRef.current = nextProjectID;
       setProjectID(nextProjectID);
       if (resetComposer) {
         setComposerSeed(undefined);
@@ -241,7 +247,6 @@ export default function App() {
   const selectProject = (id: string) => {
     const switched = shouldResetComposerOnProjectChange(projectRef.current, id, true);
     projectRef.current = id;
-    confirmedProjectRef.current = id;
     setScreen('run'); setProjectID(id); setRuns([]); setAssets([]); setRunID(''); setCompareID(''); setComposerSeed(undefined);
     if (switched) setComposerScope(scope => scope + 1);
     if (narrow) setTreeOpen(false);
@@ -296,9 +301,8 @@ export default function App() {
         setProjects(previous => [target!, ...previous]);
       }
       const created = await post<Run>('/projects/' + target.id + '/runs', { ...input, require_review: true });
-      if (projectRef.current === originProjectID) {
+      if (shouldSelectCreatedRun(originProjectID, projectRef.current, target.id)) {
         projectRef.current = target.id;
-        confirmedProjectRef.current = target.id;
         setProjectID(target.id); setRuns(previous => mergeRuns([created], previous, target!.id)); setRunID(created.id); setCompareID(''); setTab('spectra'); setScreen('run'); setPiOpen(true);
         if (seedSeq.current === originSeedSeq && draftSeq.current === originDraftSeq) {
           setComposerSeed(originProjectID !== target.id ? { key: nextSeedKey(), request: '' } : undefined);
@@ -373,7 +377,7 @@ export default function App() {
         target = await post<Project>('/projects', { name: '器件光谱复核', description: '导入的归一化功率与来源记录。' });
         newlyCreatedProjects.current.set(target.id, target);
         setProjects(previous => [target!, ...previous]);
-        if (projectRef.current === origin) { projectRef.current = target.id; confirmedProjectRef.current = target.id; setProjectID(target.id); }
+        if (projectRef.current === origin) { projectRef.current = target.id; setProjectID(target.id); }
       }
       const body = new FormData(); body.append('file', file);
       const asset = await api<Asset>('/projects/' + target.id + '/assets', { method: 'POST', body });

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { canToggleCommandPalette, shouldResetComposerOnProjectChange } from '../src/App.tsx';
+import { canToggleCommandPalette, shouldResetComposerOnProjectChange, shouldSelectCreatedRun } from '../src/App.tsx';
 import PiPanel, {
   createFocusScheduler,
   defaultRuntimeForSpec,
@@ -178,18 +178,30 @@ test('PiPanel renders initial default runtime from available runtimes on SSR mou
   assert.match(html, /<option value="pi" selected="">Pi Agent<\/option>/);
 });
 
-test('cold-start project resolution preserves mounted composer while explicit switches and server removals reset it', () => {
+test('cold-start project resolution preserves mounted composer while cached fallback, explicit switches, and removals reset it', () => {
   // Cold start without local preference ('' -> prj_1) must not remount PiPanel
   assert.equal(shouldResetComposerOnProjectChange('', 'prj_1'), false);
   // Same project across polling must not remount
   assert.equal(shouldResetComposerOnProjectChange('prj_1', 'prj_1'), false);
+  // Cached or confirmed project falling back to another project (a -> b or a -> '') must reset composer to avoid cross-project parent_run_id leak
+  assert.equal(shouldResetComposerOnProjectChange('a', 'b'), true);
+  assert.equal(shouldResetComposerOnProjectChange('a', ''), true);
   // Explicit project switch must remount to clear old project parent/source state
   assert.equal(shouldResetComposerOnProjectChange('prj_1', 'prj_2', true), true);
   assert.equal(shouldResetComposerOnProjectChange('', 'prj_new', true), true);
   assert.equal(shouldResetComposerOnProjectChange('prj_1', 'prj_1', true), false);
-  // Confirmed project removed on server falling back to another project resets composer
-  assert.equal(shouldResetComposerOnProjectChange('prj_1', 'prj_2', false), true);
-  assert.equal(shouldResetComposerOnProjectChange('prj_1', '', false), true);
+});
+
+test('auto-created project submit still selects created run if refresh or polling adopts the new project mid-flight', () => {
+  // Normal submit without project change
+  assert.equal(shouldSelectCreatedRun('prj_1', 'prj_1', 'prj_1'), true);
+  // Empty project auto-create when projectRef is still empty
+  assert.equal(shouldSelectCreatedRun('', '', 'c'), true);
+  // Empty project auto-create when refresh/15s polling already updated projectRef to c during slow runs POST
+  assert.equal(shouldSelectCreatedRun('', 'c', 'c'), true);
+  // Explicit switch to an unrelated project while POST is in flight keeps current project untouched
+  assert.equal(shouldSelectCreatedRun('', 'other', 'c'), false);
+  assert.equal(shouldSelectCreatedRun('prj_1', 'prj_2', 'prj_1'), false);
 });
 
 test('slow submit only clears composer draft when draft revision has not advanced in flight', () => {
