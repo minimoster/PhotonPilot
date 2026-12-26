@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from email.message import Message
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -24,6 +25,13 @@ class APIError(RuntimeError):
     def __init__(self, status: int, message: str):
         self.status = status
         super().__init__(message)
+
+
+class InvalidResponse(ValueError):
+    pass
+
+
+CONTROL_ERRORS = (APIError, InvalidResponse, OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeError)
 
 
 class NoCredentialRedirect(urllib.request.HTTPRedirectHandler):
@@ -54,6 +62,8 @@ class Client:
         try:
             with self.opener.open(request, timeout=15) as response:
                 data = response.read(16 * 1024 * 1024)
+                if not data and path == "/worker/register":
+                    raise InvalidResponse("Empty registration response")
                 return json.loads(data) if data else {}
         except urllib.error.HTTPError as exc:
             raw = exc.read(2000).decode(errors="replace")
@@ -229,12 +239,21 @@ class Worker:
             raise ValueError("Invalid heartbeat response; lease renewal unconfirmed")
         return reply["cancelled"]
 
-    def run_job(self, run: dict[str, Any], lease: str) -> None:
+    def _validate_job(self, run: object, lease: object) -> None:
+        if not isinstance(run, dict) or not isinstance(run.get("id"), str):
+            raise InvalidResponse("Invalid claimed run")
         run_id = run["id"]
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", run_id):
-            raise ValueError("Unsafe run identifier")
-        if run["execution_mode"] != self.mode:
-            raise ValueError("Claimed job does not match this worker mode")
+            raise InvalidResponse("Unsafe run identifier")
+        if run.get("execution_mode") != self.mode:
+            raise InvalidResponse("Claimed job does not match this worker mode")
+        if not isinstance(lease, str) or not lease.strip():
+            raise InvalidResponse("Invalid lease token")
+        lease.encode("utf-8")
+
+    def run_job(self, run: dict[str, Any], lease: str) -> None:
+        self._validate_job(run, lease)
+        run_id = run["id"]
         # Lease-specific directories prevent an old attempt overwriting a new one.
         work_dir = self.work_root / run_id / hashlib.sha256(lease.encode()).hexdigest()[:16]
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -345,7 +364,7 @@ class Worker:
                 terminate_tree(self.active)
             try:
                 self.client.post(endpoint + "/fail", {**credentials, "error": str(exc)[:1500]})
-            except (APIError, urllib.error.URLError):
+            except CONTROL_ERRORS:
                 # A cancelled/expired lease must remain terminal. Never retry completion.
                 pass
             print(f"Job {run_id} stopped: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
@@ -364,10 +383,17 @@ class Worker:
         while not self.stopping:
             try:
                 if time.monotonic() - last_registration >= 10:
-                    self.client.post("/worker/register", {"id": self.id, "name": f"{socket.gethostname()} · {self.mode}", "mode": self.mode, "engines": engines})
+                    registration = self.client.post("/worker/register", {"id": self.id, "name": f"{socket.gethostname()} · {self.mode}", "mode": self.mode, "engines": engines})
+                    if not isinstance(registration, dict):
+                        raise InvalidResponse("Invalid registration response")
                     last_registration = time.monotonic()
                 claim = self.client.post("/worker/claim", {"worker_id": self.id, "mode": self.mode, "engines": engines})
-                if claim.get("run"):
+                if not isinstance(claim, dict) or "run" not in claim:
+                    raise InvalidResponse("Invalid claim response")
+                if claim["run"] is not None:
+                    self._validate_job(claim["run"], claim.get("lease_token"))
+                    if not isinstance(claim["run"].get("spec"), dict):
+                        raise InvalidResponse("Invalid claimed spec")
                     self.run_job(claim["run"], claim["lease_token"])
                     if once:
                         return
@@ -375,7 +401,7 @@ class Worker:
                     return
                 else:
                     time.sleep(1)
-            except (APIError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            except CONTROL_ERRORS as exc:
                 print(f"Worker connection: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
                 if once:
                     raise
