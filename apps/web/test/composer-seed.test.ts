@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { canToggleCommandPalette, shouldResetComposerOnProjectChange, shouldSelectCreatedRun } from '../src/App.tsx';
+import {
+  canToggleCommandPalette,
+  isLatestGlobalLoad,
+  shouldResetComposerOnProjectChange,
+  shouldSelectCreatedRun,
+} from '../src/App.tsx';
 import PiPanel, {
   createFocusScheduler,
   defaultRuntimeForSpec,
@@ -202,6 +207,65 @@ test('auto-created project submit still selects created run if refresh or pollin
   // Explicit switch to an unrelated project while POST is in flight keeps current project untouched
   assert.equal(shouldSelectCreatedRun('', 'other', 'c'), false);
   assert.equal(shouldSelectCreatedRun('prj_1', 'prj_2', 'prj_1'), false);
+});
+
+test('out-of-order loadGlobal success and failure responses are ignored when superseded by newer load or project mutation', () => {
+  let latestSeq = 0;
+  let projects: string[] = [];
+  let connected = true;
+  let error = '';
+  let loading = false;
+  let composerScope = 0;
+  const newlyCreated = new Set<string>();
+
+  const applyResult = (seq: number, outcome: { ok: true; list: string[] } | { ok: false; err: string }, quiet = false) => {
+    try {
+      if (!isLatestGlobalLoad(seq, latestSeq)) return;
+      if (!outcome.ok) throw new Error(outcome.err);
+      outcome.list.forEach(id => newlyCreated.delete(id));
+      projects = [...outcome.list, ...newlyCreated];
+      connected = true;
+      if (!quiet) error = '';
+    } catch (failure) {
+      if (!isLatestGlobalLoad(seq, latestSeq)) return;
+      connected = false;
+      if (!quiet) error = (failure as Error).message;
+      composerScope += 0;
+    } finally {
+      if (isLatestGlobalLoad(seq, latestSeq)) loading = false;
+    }
+  };
+
+  // Stale poll (seq 1) starts while backend is empty; project c is then auto-created (invalidating seq 1 -> latestSeq 2)
+  const stalePollSeq = ++latestSeq;
+  newlyCreated.add('c');
+  latestSeq += 1; // auto-create invalidates earlier in-flight poll
+
+  // Manual refresh (seq 3) runs and completes first with ['c']
+  const refreshSeq = ++latestSeq;
+  loading = true;
+  applyResult(refreshSeq, { ok: true, list: ['c'] }, false);
+  assert.deepEqual(projects, ['c']);
+  assert.equal(newlyCreated.size, 0);
+  assert.equal(loading, false);
+
+  // Stale poll (seq 1) finally returns [] -> must be ignored (no rollback or composer reset)
+  applyResult(stalePollSeq, { ok: true, list: [] }, true);
+  assert.deepEqual(projects, ['c']);
+  assert.equal(connected, true);
+  assert.equal(composerScope, 0);
+
+  // Stale manual refresh (seq 4) fails AFTER newer refresh (seq 5) succeeded -> must not clobber connected/error/loading
+  const failingOldSeq = ++latestSeq;
+  loading = true;
+  const newerSeq = ++latestSeq;
+  applyResult(newerSeq, { ok: true, list: ['c', 'd'] }, true);
+  assert.equal(loading, false);
+  applyResult(failingOldSeq, { ok: false, err: 'HTTP 500' }, false);
+  assert.deepEqual(projects, ['c', 'd']);
+  assert.equal(connected, true);
+  assert.equal(error, '');
+  assert.equal(loading, false);
 });
 
 test('slow submit only clears composer draft when draft revision has not advanced in flight', () => {

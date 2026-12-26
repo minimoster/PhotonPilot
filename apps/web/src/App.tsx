@@ -66,6 +66,10 @@ export function shouldSelectCreatedRun(
   return currentProjectID === originProjectID || (!originProjectID && currentProjectID === targetProjectID);
 }
 
+export function isLatestGlobalLoad(requestSeq: number, latestSeq: number): boolean {
+  return requestSeq === latestSeq;
+}
+
 export default function App() {
   const [theme, setTheme] = useState<Theme>(() => readPreference('photonpilot-theme', 'dark') === 'light' ? 'light' : 'dark');
   const [treeOpen, setTreeOpen] = useState(() => window.innerWidth >= 760);
@@ -114,6 +118,11 @@ export default function App() {
   const [composerScope, setComposerScope] = useState(0);
   const seedSeq = useRef(0);
   const draftSeq = useRef(0);
+  const globalLoadSeq = useRef(0);
+  const invalidateGlobalLoad = useCallback(() => {
+    globalLoadSeq.current += 1;
+    setLoading(false);
+  }, []);
   const nextSeedKey = () => { seedSeq.current += 1; return seedSeq.current; };
   const consumeComposerSeed = useCallback((key: number) => {
     setComposerSeed(current => current?.key === key ? undefined : current);
@@ -184,9 +193,11 @@ export default function App() {
     setRuns(previous => mergeRuns([run], previous, run.project_id));
   }, []);
   const loadGlobal = useCallback(async (quiet = false) => {
+    const seq = ++globalLoadSeq.current;
     if (!quiet) setLoading(true);
     try {
       const [projectResult, runtimeResult, workerResult] = await Promise.allSettled([api<Project[]>('/projects'), api<RuntimeStatus[]>('/runtimes'), api<WorkerStatus[]>('/workers')]);
+      if (!isLatestGlobalLoad(seq, globalLoadSeq.current)) return;
       if (projectResult.status === 'rejected') throw projectResult.reason;
       const received = projectResult.value || [];
       received.forEach(item => newlyCreatedProjects.current.delete(item.id));
@@ -206,9 +217,10 @@ export default function App() {
       setConnected(true);
       if (!quiet) setError('');
     } catch (failure) {
+      if (!isLatestGlobalLoad(seq, globalLoadSeq.current)) return;
       setConnected(false); setRuntimes([]); setWorkers([]);
       if (!quiet) setError(message(failure));
-    } finally { if (!quiet) setLoading(false); }
+    } finally { if (isLatestGlobalLoad(seq, globalLoadSeq.current)) setLoading(false); }
   }, []);
   useEffect(() => { void loadGlobal(); const timer = setInterval(() => void loadGlobal(true), 15000); return () => clearInterval(timer); }, [loadGlobal]);
 
@@ -246,6 +258,7 @@ export default function App() {
   const refresh = () => { void loadGlobal(); setRefreshKey(key => key + 1); };
   const selectProject = (id: string) => {
     const switched = shouldResetComposerOnProjectChange(projectRef.current, id, true);
+    invalidateGlobalLoad();
     projectRef.current = id;
     setScreen('run'); setProjectID(id); setRuns([]); setAssets([]); setRunID(''); setCompareID(''); setComposerSeed(undefined);
     if (switched) setComposerScope(scope => scope + 1);
@@ -297,6 +310,7 @@ export default function App() {
       let target = project;
       if (!target) {
         target = await post<Project>('/projects', { name: '光子器件仿真研究', description: '可追溯的多引擎硅光仿真与工艺容差实验。' });
+        invalidateGlobalLoad();
         newlyCreatedProjects.current.set(target.id, target);
         setProjects(previous => [target!, ...previous]);
       }
@@ -375,6 +389,7 @@ export default function App() {
       let target = project;
       if (!target) {
         target = await post<Project>('/projects', { name: '器件光谱复核', description: '导入的归一化功率与来源记录。' });
+        invalidateGlobalLoad();
         newlyCreatedProjects.current.set(target.id, target);
         setProjects(previous => [target!, ...previous]);
         if (projectRef.current === origin) { projectRef.current = target.id; setProjectID(target.id); }
