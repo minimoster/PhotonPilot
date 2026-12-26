@@ -306,6 +306,62 @@ class HeatDemoInputTest(unittest.TestCase):
 
 
 class ActiveCircuitEnginesTest(unittest.TestCase):
+    def test_sparam_requires_data(self):
+        path = self.root / "empty.sparam"
+        for text in ("", " \t\n", "# comment\n# ports: in,bar"):
+            path.write_text(text, encoding="utf-8")
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "no S-parameter blocks"):
+                parse_sparam(text)
+            with self.subTest(load=text), self.assertRaisesRegex(ValueError, "no S-parameter blocks"):
+                load_validated_sparam(path, [1550.0])
+        with self.assertRaisesRegex(ValueError, "block header"):
+            parse_sparam('("bar","TE",1,"in")')
+
+    def test_sparam_sparse_roundtrip_and_duplicate_pairs(self):
+        path = self.root / "sparse.sparam"
+        write_sparam(path, [
+            {"candidate_id": "c", "corner_id": "nominal", "wavelength_nm": wl,
+             "port_in": "in", "outputs": {"bar": [0.4, 0], "cross": [0, -0.5]}}
+            for wl in (1530, 1570)
+        ], ports=["in", "bar", "cross"])
+        text = path.read_text(encoding="utf-8")
+        model = load_validated_sparam(path, [1550.0])
+        self.assertEqual(set(model["by_pair"]), {("bar", "in"), ("cross", "in")})
+        self.assertAlmostEqual(model["max_column_power"], 0.41)
+
+        bar = text[text.index('("bar"'):text.index('("cross"')]
+        duplicate = text + bar
+        path.write_text(duplicate, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Duplicate.*bar.*in"):
+            parse_sparam(duplicate)
+        with self.assertRaisesRegex(ValueError, "Duplicate.*bar.*in"):
+            load_validated_sparam(path, [1550.0])
+
+        for names, error in ((",", "no named ports"), ("in,bar", "Undeclared.*cross")):
+            path.write_text(text.replace("in,bar,cross", names), encoding="utf-8")
+            with self.subTest(names=names), self.assertRaisesRegex(ValueError, error):
+                load_validated_sparam(path, [1550.0])
+
+    def test_sparam_mode_collision_on_load(self):
+        path = self.root / "modes.sparam"
+        text = """# wave_normalization: power_normalized
+# frequency_axis: Hz_ascending
+# ports: in,bar
+# reference_planes_um: 0,0
+("bar","TE",1,"in",1,"transmission")
+(2, 3)
+190e12 0.4 0
+200e12 0.4 0
+("bar","TM",2,"in",1,"transmission")
+(2, 3)
+190e12 0.2 0
+200e12 0.2 0
+"""
+        self.assertEqual(len(parse_sparam(text)["blocks"]), 2)
+        path.write_text(text, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Ambiguous.*bar.*in"):
+            load_validated_sparam(path, [1550.0])
+
     def test_sparam_column_grid(self):
         path = self.root / "shifted.sparam"
         # Each output alone carries 0.64, together they carry 1.28.

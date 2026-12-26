@@ -176,6 +176,7 @@ def parse_sparam(text: str) -> dict[str, Any]:
     """Parse Lumerical/INTERCONNECT .sparam text and check passivity and frequency order."""
     metadata: dict[str, str] = {}
     blocks: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, str, int]] = set()
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     idx = 0
     while idx < len(lines):
@@ -191,6 +192,10 @@ def parse_sparam(text: str) -> dict[str, Any]:
         if not m:
             raise ValueError(f"Malformed .sparam block header: {line}")
         port_out, mode_label, mode_out, port_in, mode_in, group = m.groups()
+        pair = (port_out, int(mode_out), port_in, int(mode_in))
+        if pair in seen:
+            raise ValueError(f"Duplicate .sparam port/mode pair {pair}")
+        seen.add(pair)
         idx += 1
         if idx >= len(lines):
             raise ValueError("Missing shape line in .sparam block")
@@ -223,6 +228,9 @@ def parse_sparam(text: str) -> dict[str, Any]:
             "rows": rows,
         })
 
+    if not blocks:
+        raise ValueError("Input contains no S-parameter blocks")
+
     # Exact-frequency sums are meaningful only on a shared input-column grid.
     grids: dict[tuple[str, int], tuple[float, ...]] = {}
     col_powers: dict[tuple[str, int, float], float] = {}
@@ -234,7 +242,7 @@ def parse_sparam(text: str) -> dict[str, Any]:
         for freq, mag, _ in blk["rows"]:
             key = (blk["port_in"], blk["mode_in"], freq)
             col_powers[key] = col_powers.get(key, 0.0) + mag * mag
-    max_col_power = max(col_powers.values(), default=0.0)
+    max_col_power = max(col_powers.values())
     return {
         "metadata": metadata,
         "blocks": blocks,
