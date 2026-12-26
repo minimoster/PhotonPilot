@@ -10,6 +10,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -517,7 +518,13 @@ func (a *API) streamEvents(w http.ResponseWriter, r *http.Request) {
 	after := int64(0)
 	cursor := r.Header.Get("Last-Event-ID")
 	if cursor == "" {
-		cursor = r.URL.Query().Get("after")
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		values, present := query["after"]
+		if err != nil || present && (len(values) != 1 || values[0] == "") {
+			writeError(w, 400, "invalid_cursor", "Expected one non-empty after cursor in a valid query")
+			return
+		}
+		cursor = query.Get("after")
 	}
 	if cursor != "" {
 		var err error

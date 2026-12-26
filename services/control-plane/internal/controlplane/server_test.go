@@ -265,6 +265,17 @@ func TestValidatedCompletionAndSSEReplay(t *testing.T) {
 	if !bytes.Contains(body, []byte("event: run_event")) || !bytes.Contains(body, []byte(`"type":"completed"`)) || bytes.Contains(body, []byte(`"type":"planning"`)) {
 		t.Fatalf("bad replay %s", body)
 	}
+	eventsPath := "/api/runs/" + run.ID + "/events?after="
+	code, b = f.do("GET", eventsPath+stringInt(after), nil, testUserToken)
+	if code != 200 || !bytes.Equal(b, body) {
+		t.Fatal("query and header cursors must replay the same events")
+	}
+	for _, cursor := range []string{"%ZZ", "0&after=2", "", "-1", "9223372036854775808"} {
+		code, b = f.do("GET", eventsPath+cursor, nil, testUserToken)
+		if code != 400 || !bytes.Contains(b, []byte("invalid_cursor")) {
+			t.Errorf("after=%s: got HTTP %d, replay=%t, want 400 invalid_cursor", cursor, code, bytes.Contains(b, []byte("event: run_event")))
+		}
+	}
 	code, b = f.do("GET", "/api/runs/"+run.ID+"/report", nil, testUserToken)
 	if code != 200 || bytes.Contains(b, []byte(lease)) {
 		t.Fatal("report leaks lease or failed")
