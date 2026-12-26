@@ -24,9 +24,10 @@ func OpenStore(dir string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Join(dir, "assets"), 0700); err != nil {
 		return nil, err
 	}
-	s := &Store{dir: dir, state: emptyState()}
+	s := &Store{dir: dir}
 	b, err := os.ReadFile(filepath.Join(dir, "state.json"))
 	if errors.Is(err, os.ErrNotExist) {
+	s.state = emptyState()
 		return s, nil
 	}
 	if err != nil {
