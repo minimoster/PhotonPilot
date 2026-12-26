@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 import shutil
 import socket
@@ -39,7 +40,7 @@ from photonpilot_worker.engines import (
     write_sparam,
     write_thermal_mat,
 )
-from photonpilot_worker.engines.heat_solver import check_heat_physics_gates
+from photonpilot_worker.engines.heat_solver import _solve_2d_fvm_demo, check_heat_physics_gates
 from photonpilot_worker.physics_gates_v2 import attach_evidence_v2, peak_power, validate_result_v2
 from photonpilot_worker.solvers import select
 from photonpilot_worker.solvers.l1_fdms import DependencyMissing
@@ -270,6 +271,37 @@ def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+class HeatDemoInputTest(unittest.TestCase):
+    def solve(self, **overrides):
+        params = dict(waveguide_width_um=0.5, heater_width_um=2.0, pitch_um=10.0,
+                      trench_width_um=2.5, cladding_thickness_um=2.0, heater_length_um=200.0,
+                      heater_power_mw=None, builder_id="air_trench_shifter", stack_id="soi_220nm")
+        return _solve_2d_fvm_demo(**(params | overrides))
+
+    def test_invalid_inputs(self):
+        for field, values in {
+            "ambient_k": [0, -1],
+            "trench_width_um": [100, 10, -1, math.nextafter(8.0, math.inf)],
+            "heater_power_mw": [-1],
+            "waveguide_width_um": [0, 10],
+            "heater_width_um": [0, 30],
+            "heater_length_um": [0],
+            "cladding_thickness_um": [0],
+            "pitch_um": [2],
+        }.items():
+            for value in values + [math.nan, math.inf, -math.inf]:
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, field):
+                    self.solve(**{field: value})
+
+    def test_valid_limits(self):
+        # 10 um pitch minus 0.25 + 0.3 um on one side and 1 + 0.45 um on the other.
+        for width in (0.0, 8.0):
+            data = self.solve(trench_width_um=width, ambient_k=295.0)
+            self.assertEqual(data["trench_width_um"], width)
+            self.assertGreater(min(map(min, data["T_K"])), 295.0)
+        self.assertEqual(self.solve(heater_power_mw=0)["heater_power_mw"], 0)
 
 
 class ActiveCircuitEnginesTest(unittest.TestCase):
