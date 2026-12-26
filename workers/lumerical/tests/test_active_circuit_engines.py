@@ -41,6 +41,7 @@ from photonpilot_worker.engines import (
     write_thermal_mat,
 )
 from photonpilot_worker.engines.heat_solver import _solve_2d_fvm_demo, check_heat_physics_gates
+from photonpilot_worker.engines.interconnect_solver import load_validated_sparam
 from photonpilot_worker.physics_gates_v2 import attach_evidence_v2, peak_power, validate_result_v2
 from photonpilot_worker.solvers import select
 from photonpilot_worker.solvers.l1_fdms import DependencyMissing
@@ -305,6 +306,34 @@ class HeatDemoInputTest(unittest.TestCase):
 
 
 class ActiveCircuitEnginesTest(unittest.TestCase):
+    def test_sparam_column_grid(self):
+        path = self.root / "shifted.sparam"
+        # Each output alone carries 0.64, together they carry 1.28.
+        model = """# wave_normalization: power_normalized
+# frequency_axis: Hz_ascending
+# ports: in,bar,cross
+# reference_planes_um: 0,0,0
+("bar", "TE", 1, "in", 1, "transmission")
+(2, 3)
+190e12 0.8 0
+200e12 0.8 0
+("cross", "TE", 1, "in", 1, "transmission")
+(2, 3)
+191e12 0.8 0
+201e12 0.8 0
+"""
+        path.write_text(model, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "frequency grid"):
+            load_validated_sparam(path, [1550.0])
+        aligned = model.replace("191e12", "190e12").replace("201e12", "200e12")
+        self.assertFalse(parse_sparam(aligned)["passive"])
+        self.assertTrue(parse_sparam(aligned.replace("0.8", "0.7"))["passive"])
+        for rows in ("(0, 3)", "(1, 3)\n190e12 0.8 0"):
+            with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, "frequency grid"):
+                parse_sparam(model.rsplit("(2, 3)", 1)[0] + rows)
+        independent = model.replace('"cross", "TE", 1, "in"', '"cross", "TE", 1, "bar"')
+        self.assertTrue(parse_sparam(independent)["passive"])
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
