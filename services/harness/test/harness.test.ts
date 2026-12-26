@@ -99,6 +99,36 @@ test('raw SDK errors cannot leak secrets to callers', async () => {
   await assert.rejects(new PlannerService({}, { adapters: [adapter] }).plan(request()), (error: any) => error.code === 'PROVIDER_FAILED' && !error.message.includes('private-secret'));
 });
 
+for (const mode of ['timeout', 'cancel']) {
+  test(`${mode} during runtime status prevents late planning and allows retry after drain`, async () => {
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    let calls = 0;
+    const adapter: PlannerAdapter = {
+      id: 'demo',
+      async status() { await pending; return demo.status(); },
+      async plan(input) { calls++; return proposal(input); },
+    };
+    const service = new PlannerService({}, { adapters: [adapter], timeoutMs: mode === 'timeout' ? 25 : 5000 });
+    const controller = new AbortController();
+    const result = service.plan(request(), controller.signal);
+    await new Promise(resolve => setImmediate(resolve));
+    if (mode === 'cancel') controller.abort();
+    const watchdog = setTimeout(release, 500);
+    try {
+      await assert.rejects(result, { code: 'PLAN_TIMEOUT' });
+      await assert.rejects(service.plan(request()), { code: 'RUN_DRAINING' });
+    } finally {
+      clearTimeout(watchdog);
+      release();
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls, 0);
+    await service.plan(request());
+    assert.equal(calls, 1);
+  });
+}
+
 test('a slow provider keeps its concurrency slot after a timeout until it settles', async () => {
   let finish!: (value: unknown) => void;
   const adapter: PlannerAdapter = { id: 'demo', status: () => demo.status(), plan: () => new Promise(resolve => { finish = resolve; }) };
