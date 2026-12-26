@@ -51,8 +51,6 @@ export class PlannerService {
   private async execute(adapter: PlannerAdapter, request: PlanRequest, externalSignal?: AbortSignal): Promise<PlanResponse> {
     let provider: Promise<unknown> | undefined;
     try {
-      const status = await adapter.status();
-      if (!status.available) throw new HarnessError('RUNTIME_UNAVAILABLE', status.detail, 503);
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), Math.min(this.timeoutMs, request.budget.timeout_seconds * 1000));
       const externalAbort = () => controller.abort();
@@ -66,8 +64,11 @@ export class PlannerService {
         if (controller.signal.aborted) abort();
       });
       try {
-        provider = Promise.resolve().then(() => {
+        provider = Promise.resolve().then(async () => {
           controller.signal.throwIfAborted();
+          const status = await adapter.status();
+          controller.signal.throwIfAborted();
+          if (!status.available) throw new HarnessError('RUNTIME_UNAVAILABLE', status.detail, 503);
           return adapter.plan(request, controller.signal);
         });
         const response = await Promise.race([provider, cancelled]);
