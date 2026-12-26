@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 
 	"github.com/minimoster/photonpilot/services/control-plane/internal/poweraudit"
 )
@@ -24,7 +22,7 @@ func (a *API) auditPowerAsset(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 413, "power_asset_too_large", "请使用不超过 2 MiB 的 CSV 文件")
 		return
 	}
-	f, err := os.Open(filepath.Join(a.Config.DataDir, "assets", asset.ID))
+	f, _, err := a.openAssetFile(asset.ID)
 	if err != nil {
 		writeError(w, 404, "asset_missing", "项目中的原始 CSV 已不可用")
 		return
