@@ -77,8 +77,9 @@ def load_validated_sparam(path: Path, wavelengths_nm: list[float]) -> dict[str, 
         raise ValueError(f"Upstream .sparam '{path.name}' missing required 'frequency_axis: Hz_ascending' metadata")
     if not meta.get("ports") or not meta.get("reference_planes_um"):
         raise ValueError(f"Upstream .sparam '{path.name}' missing port order or reference_planes_um metadata")
-    if not parsed["blocks"]:
-        raise ValueError(f"Upstream .sparam '{path.name}' contains no S-parameter blocks")
+    ports = [p.strip() for p in meta["ports"].split(",") if p.strip()]
+    if not ports:
+        raise ValueError(f"Upstream .sparam '{path.name}' has no named ports")
 
     # Compute frequency/wavelength coverage across all blocks.
     f_lo = max(blk["rows"][0][0] for blk in parsed["blocks"])
@@ -96,12 +97,17 @@ def load_validated_sparam(path: Path, wavelengths_nm: list[float]) -> dict[str, 
     # Index blocks by (port_out, port_in).
     by_pair: dict[tuple[str, str], list[tuple[float, float, float]]] = {}
     for blk in parsed["blocks"]:
-        by_pair[(blk["port_out"], blk["port_in"])] = blk["rows"]
+        pair = (blk["port_out"], blk["port_in"])
+        if any(port not in ports for port in pair):
+            raise ValueError(f"Undeclared port in .sparam pair {pair}")
+        if pair in by_pair:
+            raise ValueError(f"Ambiguous .sparam port pair {pair}: multiple modes")
+        by_pair[pair] = blk["rows"]
 
     return {
         "path": str(path),
         "metadata": meta,
-        "ports": [p.strip() for p in meta["ports"].split(",") if p.strip()],
+        "ports": ports,
         "by_pair": by_pair,
         "wl_min_nm": wl_min_nm,
         "wl_max_nm": wl_max_nm,
