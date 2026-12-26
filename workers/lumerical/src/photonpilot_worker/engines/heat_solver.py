@@ -409,6 +409,15 @@ def check_heat_physics_gates(trial_data: dict[str, Any]) -> tuple[bool, list[str
     p_pi = float(trial_data["p_pi_mw"])
     bflux = float(trial_data.get("boundary_flux_ratio", 0.0))
 
+    for field, value in (
+        ("max_t_heater_k", max_t), ("min_t_k", min_t), ("r_th_k_per_mw", r_th),
+        ("delta_t_core_k", dt_core), ("p_pi_mw", p_pi), ("boundary_flux_ratio", bflux),
+    ):
+        if not math.isfinite(value):
+            issues.append(f"HEAT gate failed (non_finite): {field} must be finite.")
+    if issues:
+        return False, issues
+
     if max_t > HEATER_TEMP_CAP_K:
         issues.append(
             f"HEAT gate failed (heater_temp_cap): peak heater temperature {max_t:.1f} K exceeds {HEATER_TEMP_CAP_K:.0f} K reliability/melting cap."

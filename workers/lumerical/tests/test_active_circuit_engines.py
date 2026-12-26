@@ -349,6 +349,19 @@ class ActiveCircuitEnginesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Coordinate system mismatch"):
             read_thermal_mat(mat_path, expected_coordinate_system="3D_XYZ_mismatch")
 
+    def test_heat_gate_requires_finite_evidence(self):
+        trial = {
+            "max_t_heater_k": 750.0, "min_t_k": 300.0, "r_th_k_per_mw": 2.0,
+            "delta_t_core_k": 20.0, "p_pi_mw": 12.0, "boundary_flux_ratio": 0.05,
+        }
+        self.assertEqual(check_heat_physics_gates(trial), (True, []))
+        for field in trial:
+            for value in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(field=field, value=value):
+                    ok, issues = check_heat_physics_gates({**trial, field: value})
+                    self.assertFalse(ok)
+                    self.assertTrue(any(field in issue for issue in issues))
+
     def test_heat_physics_gates_temp_cap_boundary_flux_and_positive_rth(self):
         # Extreme heater power on short air-trench heater -> exceeds 750 K melting/reliability cap!
         hot_spec = _heat_spec(builder_id="air_trench_shifter", pitch_um=10.0, trench_width_um=2.5, heater_length_um=25.0, heater_power_mw=150.0)
