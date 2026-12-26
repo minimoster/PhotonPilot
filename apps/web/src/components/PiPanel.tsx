@@ -28,6 +28,8 @@ interface Props {
   connected: boolean;
   busy: boolean;
   seed?: ComposerSeed;
+  onSeedApplied?: (key: number) => void;
+  onDraftChange?: () => void;
   onCreate: (input: CreateRun) => Promise<void>;
   onApprove: (spec: Spec) => Promise<void>;
   onCancel: () => void;
@@ -59,6 +61,120 @@ function provenanceLabel(provenance: string): string {
   return 'Lumerical 原生结果';
 }
 
+export interface ComposerSeedPatch {
+  specVersion: '1.0' | '2.0';
+  request: string;
+  parent?: Run;
+  upstreamRefs: ArtifactRef[];
+  workflow: Workflow;
+  runtime: CreateRun['runtime'];
+  executionMode: CreateRun['execution_mode'];
+  sourceID: string;
+  maxTrials: number;
+  timeout: number;
+  devicePack?: DevicePackID;
+  engine?: EngineID;
+  sourceMode?: 'parameterized_builder' | 'uploaded_asset';
+  stackID?: StackID;
+  pendingDefaultRuntime: boolean;
+}
+
+export function defaultRuntimeForSpec(specVersion: '1.0' | '2.0', runtimes: RuntimeStatus[]): CreateRun['runtime'] {
+  const piReady = runtimes.some(r => r.id === 'pi' && r.available);
+  const demoReady = runtimes.some(r => r.id === 'demo' && r.available);
+  if (specVersion === '2.0' && piReady) return 'pi';
+  if (demoReady) return 'demo';
+  return piReady ? 'pi' : 'demo';
+}
+
+export function nextSeedPatch(
+  seed: ComposerSeed | undefined,
+  appliedSeedKey: number | undefined,
+  runtimes: RuntimeStatus[],
+): ComposerSeedPatch | null {
+  if (!seed || seed.key === appliedSeedKey) return null;
+  const nextVersion: '1.0' | '2.0' = seed.specVersion ?? (seed.parent?.spec ? (isSpecV2(seed.parent.spec) ? '2.0' : '1.0') : '2.0');
+  const patch: ComposerSeedPatch = {
+    specVersion: nextVersion,
+    request: seed.request,
+    parent: seed.parent,
+    upstreamRefs: seed.upstreamArtifacts ?? [],
+    workflow: seed.parent ? 'improve' : 'design',
+    runtime: seed.parent?.runtime || defaultRuntimeForSpec(nextVersion, runtimes),
+    executionMode: seed.parent?.execution_mode || 'demo',
+    sourceID: seed.parent?.source_asset_id || '',
+    maxTrials: seed.parent?.budget.max_trials || 12,
+    timeout: seed.parent?.budget.timeout_seconds || 300,
+    pendingDefaultRuntime: !seed.parent?.runtime && runtimes.length === 0,
+  };
+  if (nextVersion === '2.0') {
+    const nextPack = seed.devicePack ?? (isSpecV2(seed.parent?.spec) ? seed.parent.spec.device_pack : 'mmi_splitter');
+    const nextEngine = seed.engine ?? (isSpecV2(seed.parent?.spec) ? seed.parent.spec.engine : ALL_DEVICE_PACKS[nextPack].supportedEngines[0]);
+    patch.devicePack = nextPack;
+    patch.engine = nextEngine;
+    if (isSpecV2(seed.parent?.spec)) {
+      patch.sourceMode = seed.parent.spec.project_source.mode;
+      if (seed.parent.spec.project_source.stack_id) patch.stackID = seed.parent.spec.project_source.stack_id;
+    } else {
+      patch.sourceMode = nextPack === 'custom_project' ? 'uploaded_asset' : 'parameterized_builder';
+    }
+  }
+  return patch;
+}
+
+export function resolveDelayedRuntime(
+  pendingDefaultRuntime: boolean,
+  specVersion: '1.0' | '2.0',
+  runtimes: RuntimeStatus[],
+): CreateRun['runtime'] | null {
+  if (!pendingDefaultRuntime || runtimes.length === 0) return null;
+  return defaultRuntimeForSpec(specVersion, runtimes);
+}
+
+export function shouldClearDraftAfterSubmit(submittedRevision: number, currentRevision: number): boolean {
+  return submittedRevision === currentRevision;
+}
+
+export interface FocusScheduler {
+  schedule: () => void;
+  resumeIfPending: () => void;
+  cancel: () => void;
+  isPending: () => boolean;
+}
+
+export function createFocusScheduler(
+  focus: () => void,
+  scheduleTimeout: (fn: () => void, ms: number) => number = (fn, ms) => window.setTimeout(fn, ms),
+  cancelTimeout: (id: number) => void = (id) => window.clearTimeout(id),
+): FocusScheduler {
+  let timer: number | undefined;
+  let pending = false;
+
+  const schedule = () => {
+    pending = true;
+    if (timer !== undefined) cancelTimeout(timer);
+    timer = scheduleTimeout(() => {
+      timer = undefined;
+      pending = false;
+      focus();
+    }, 0);
+  };
+
+  return {
+    schedule,
+    resumeIfPending: () => {
+      if (pending && timer === undefined) schedule();
+    },
+    cancel: () => {
+      if (timer !== undefined) {
+        cancelTimeout(timer);
+        timer = undefined;
+      }
+    },
+    isPending: () => pending,
+  };
+}
+
 export default function PiPanel(props: Props) {
   const { run } = props;
   const [specVersion, setSpecVersion] = useState<'2.0' | '1.0'>('2.0');
@@ -69,7 +185,7 @@ export default function PiPanel(props: Props) {
   const [request, setRequest] = useState('使用 MODE EME 优化 SOI 220nm 1x2 MMI 分束器长度，在 1500–1600 nm 波段内控制插损 ≤ 3.6 dB、分光不平衡度 ≤ 0.4 dB。');
   const [title, setTitle] = useState('');
   const [workflow, setWorkflow] = useState<Workflow>('design');
-  const [runtime, setRuntime] = useState<CreateRun['runtime']>('demo');
+  const [runtime, setRuntime] = useState<CreateRun['runtime']>(() => defaultRuntimeForSpec('2.0', props.runtimes));
   const [executionMode, setExecutionMode] = useState<CreateRun['execution_mode']>('demo');
   const [sourceID, setSourceID] = useState('');
   const [maxTrials, setMaxTrials] = useState(12);
@@ -80,6 +196,24 @@ export default function PiPanel(props: Props) {
   const textarea = useRef<HTMLTextAreaElement>(null);
   const thread = useRef<HTMLDivElement>(null);
   const locked = useRef(false);
+  const mounted = useRef(true);
+  const draftRevision = useRef(0);
+  const appliedSeedKey = useRef<number | undefined>(undefined);
+  const pendingDefaultRuntime = useRef(props.runtimes.length === 0);
+  const runtimesRef = useRef(props.runtimes);
+  runtimesRef.current = props.runtimes;
+  const onSeedAppliedRef = useRef(props.onSeedApplied);
+  onSeedAppliedRef.current = props.onSeedApplied;
+  const onDraftChangeRef = useRef(props.onDraftChange);
+  onDraftChangeRef.current = props.onDraftChange;
+  const focusScheduler = useRef<FocusScheduler | null>(null);
+  if (!focusScheduler.current) {
+    focusScheduler.current = createFocusScheduler(() => textarea.current?.focus());
+  }
+  const markDraftChanged = () => {
+    draftRevision.current += 1;
+    onDraftChangeRef.current?.();
+  };
   const commandModifier = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
 
   const runtimeReady = !!props.runtimes.find(item => item.id === runtime)?.available;
@@ -107,40 +241,52 @@ export default function PiPanel(props: Props) {
   const events = props.events.filter(event => event.run_id === run?.id);
 
   useEffect(() => {
-    if (!props.seed) return;
-    const seed = props.seed;
-    const nextVersion: '1.0' | '2.0' = seed.specVersion ?? (seed.parent?.spec ? (isSpecV2(seed.parent.spec) ? '2.0' : '1.0') : '2.0');
-    setSpecVersion(nextVersion);
-    setRequest(seed.request);
-    setParent(seed.parent);
-    setUpstreamRefs(seed.upstreamArtifacts ?? []);
+    mounted.current = true;
+    // Resume pending focus after StrictMode's simulated unmount/remount cycle.
+    focusScheduler.current?.resumeIfPending();
+    return () => {
+      mounted.current = false;
+      focusScheduler.current?.cancel();
+    };
+  }, []);
+
+  useEffect(() => {
+    const patch = nextSeedPatch(props.seed, appliedSeedKey.current, runtimesRef.current);
+    if (!patch || !props.seed) return;
+    appliedSeedKey.current = props.seed.key;
+    pendingDefaultRuntime.current = patch.pendingDefaultRuntime;
+    markDraftChanged();
+    setSpecVersion(patch.specVersion);
+    setRequest(patch.request);
+    setParent(patch.parent);
+    setUpstreamRefs(patch.upstreamRefs);
     setTitle('');
     setFormError('');
-    setWorkflow(seed.parent ? 'improve' : 'design');
-    setRuntime(seed.parent?.runtime || (nextVersion === '2.0' && props.runtimes.find(r => r.id === 'pi')?.available ? 'pi' : 'demo'));
-    setExecutionMode(seed.parent?.execution_mode || 'demo');
-    setSourceID(seed.parent?.source_asset_id || '');
-    setMaxTrials(seed.parent?.budget.max_trials || 12);
-    setTimeoutValue(seed.parent?.budget.timeout_seconds || 300);
-    if (nextVersion === '2.0') {
-      const nextPack = seed.devicePack ?? (isSpecV2(seed.parent?.spec) ? seed.parent.spec.device_pack : 'mmi_splitter');
-      const nextEngine = seed.engine ?? (isSpecV2(seed.parent?.spec) ? seed.parent.spec.engine : ALL_DEVICE_PACKS[nextPack].supportedEngines[0]);
-      setDevicePack(nextPack);
-      setEngine(nextEngine);
-      if (isSpecV2(seed.parent?.spec)) {
-        setSourceMode(seed.parent.spec.project_source.mode);
-        if (seed.parent.spec.project_source.stack_id) setStackID(seed.parent.spec.project_source.stack_id);
-      } else {
-        setSourceMode(nextPack === 'custom_project' ? 'uploaded_asset' : 'parameterized_builder');
-      }
-    }
-    const timer = setTimeout(() => textarea.current?.focus(), 0);
-    return () => clearTimeout(timer);
-  }, [props.seed, props.runtimes]);
+    setWorkflow(patch.workflow);
+    setRuntime(patch.runtime);
+    setExecutionMode(patch.executionMode);
+    setSourceID(patch.sourceID);
+    setMaxTrials(patch.maxTrials);
+    setTimeoutValue(patch.timeout);
+    if (patch.devicePack) setDevicePack(patch.devicePack);
+    if (patch.engine) setEngine(patch.engine);
+    if (patch.sourceMode) setSourceMode(patch.sourceMode);
+    if (patch.stackID) setStackID(patch.stackID);
+    focusScheduler.current?.schedule();
+    onSeedAppliedRef.current?.(props.seed.key);
+  }, [props.seed]);
+
+  useEffect(() => {
+    const nextRuntime = resolveDelayedRuntime(pendingDefaultRuntime.current, specVersion, props.runtimes);
+    if (!nextRuntime) return;
+    pendingDefaultRuntime.current = false;
+    setRuntime(nextRuntime);
+  }, [props.runtimes, specVersion]);
 
   useEffect(() => { thread.current?.scrollTo({ top: 0 }); }, [run?.id]);
 
   const handlePackChange = (nextPack: DevicePackID) => {
+    markDraftChanged();
     setDevicePack(nextPack);
     const meta = ALL_DEVICE_PACKS[nextPack];
     if (!meta.supportedEngines.includes(engine)) setEngine(meta.supportedEngines[0]);
@@ -153,6 +299,7 @@ export default function PiPanel(props: Props) {
   };
 
   const handleEngineChange = (nextEngine: EngineID) => {
+    markDraftChanged();
     setEngine(nextEngine);
     if (sourceID && !props.assets.some(a => a.id === sourceID && assetMatchesEngine(a, nextEngine))) {
       setSourceID('');
@@ -188,6 +335,7 @@ export default function PiPanel(props: Props) {
     }
     if (targetRequest.length > 12000) { setFormError('设计目标超过 12000 字符，请缩短目标。'); return; }
 
+    const submitRevision = draftRevision.current;
     locked.current = true;
     setFormError('');
     try {
@@ -204,9 +352,11 @@ export default function PiPanel(props: Props) {
         spec_version: specVersion,
         budget: { max_trials: maxTrials, timeout_seconds: timeout },
       });
-      setRequest(''); setTitle(''); setParent(undefined); setUpstreamRefs([]);
+      if (mounted.current && shouldClearDraftAfterSubmit(submitRevision, draftRevision.current)) {
+        setRequest(''); setTitle(''); setParent(undefined); setUpstreamRefs([]);
+      }
     } catch (error) {
-      setFormError(error instanceof Error ? error.message : '生成计划失败。');
+      if (mounted.current) setFormError(error instanceof Error ? error.message : '生成计划失败。');
     } finally {
       locked.current = false;
     }
@@ -230,13 +380,13 @@ export default function PiPanel(props: Props) {
         <h3>让想法成为可验证的实验</h3>
         <p>支持 Lumerical 六大求解引擎与五类器件包（Spec v2.0），并完整兼容经典 MZI v1.0 流程。先审核计划，再排队求解。</p>
         <div className="pi-prompt-list">
-          <button onClick={() => { setSpecVersion('2.0'); setDevicePack('mmi_splitter'); setEngine('mode_eme'); setSourceMode('parameterized_builder'); setStackID('soi_220nm'); setRequest('使用 MODE EME 评估 SOI 220nm 1x2 MMI 分束器长度与工艺角点，目标 IL ≤ 3.6 dB、分光不平衡度 ≤ 0.4 dB。'); setWorkflow('design'); textarea.current?.focus(); }}>
+          <button onClick={() => { markDraftChanged(); setSpecVersion('2.0'); setDevicePack('mmi_splitter'); setEngine('mode_eme'); setSourceMode('parameterized_builder'); setStackID('soi_220nm'); setRequest('使用 MODE EME 评估 SOI 220nm 1x2 MMI 分束器长度与工艺角点，目标 IL ≤ 3.6 dB、分光不平衡度 ≤ 0.4 dB。'); setWorkflow('design'); textarea.current?.focus(); }}>
             <Layers size={14} /><span>Spec v2 · MODE EME MMI 分束器示例</span><ArrowUpRight size={13} />
           </button>
-          <button onClick={() => { setSpecVersion('2.0'); setDevicePack('thermal_phase_shifter'); setEngine('heat'); setSourceMode('parameterized_builder'); setStackID('soi_220nm'); setRequest('使用 HEAT 评估带空气隔离槽的热光移相器，在最高温度 ≤ 750 K 约束下权衡 Pπ 与邻臂热串扰，并导出温度场 .mat。'); setWorkflow('design'); textarea.current?.focus(); }}>
+          <button onClick={() => { markDraftChanged(); setSpecVersion('2.0'); setDevicePack('thermal_phase_shifter'); setEngine('heat'); setSourceMode('parameterized_builder'); setStackID('soi_220nm'); setRequest('使用 HEAT 评估带空气隔离槽的热光移相器，在最高温度 ≤ 750 K 约束下权衡 Pπ 与邻臂热串扰，并导出温度场 .mat。'); setWorkflow('design'); textarea.current?.focus(); }}>
             <Cpu size={14} /><span>Spec v2 · HEAT 热光移相器权衡</span><ArrowUpRight size={13} />
           </button>
-          <button onClick={() => { setSpecVersion('1.0'); setRequest(exampleRequest); setWorkflow('improve'); textarea.current?.focus(); }}>
+          <button onClick={() => { markDraftChanged(); setSpecVersion('1.0'); setRequest(exampleRequest); setWorkflow('improve'); textarea.current?.focus(); }}>
             <GitBranch size={14} /><span>Spec v1 · 经典 MZI 臂宽与 ±10 nm 容差</span><ArrowUpRight size={13} />
           </button>
         </div>
@@ -340,7 +490,7 @@ export default function PiPanel(props: Props) {
       {parent && <div className="composer-parent">
         <GitBranch size={12} />
         <span title={parent.title}>派生自：{parent.title} ({parent.id})</span>
-        <button type="button" className="icon-button" onClick={() => { setParent(undefined); setUpstreamRefs([]); }} aria-label="移除父实验关联"><X size={12} /></button>
+        <button type="button" className="icon-button" onClick={() => { markDraftChanged(); setParent(undefined); setUpstreamRefs([]); }} aria-label="移除父实验关联"><X size={12} /></button>
       </div>}
       {upstreamRefs.length > 0 && <div className="composer-upstream-chips">
         {upstreamRefs.map(art => <span key={art.asset_id} className="sha-chip" title={art.sha256 || art.asset_id}>
@@ -358,7 +508,7 @@ export default function PiPanel(props: Props) {
           rows={3}
           maxLength={10000}
           value={request}
-          onChange={event => { setRequest(event.target.value); setFormError(''); }}
+          onChange={event => { markDraftChanged(); setRequest(event.target.value); setFormError(''); }}
           placeholder="输入设计目标、器件参数范围或跨引擎仿真需求…"
           onKeyDown={event => { if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }}
         />
@@ -367,12 +517,13 @@ export default function PiPanel(props: Props) {
 
       <div className="composer-modes">
         <label><span className="visually-hidden">规划模式</span>
-          <select value={runtime} onChange={event => setRuntime(event.target.value as CreateRun['runtime'])}>
+          <select value={runtime} onChange={event => { markDraftChanged(); pendingDefaultRuntime.current = false; setRuntime(event.target.value as CreateRun['runtime']); }}>
             {Object.entries(runtimeNames).map(([id, label]) => <option value={id} key={id} disabled={id !== runtime && !props.runtimes.find(item => item.id === id)?.available}>{label}{!props.runtimes.find(item => item.id === id)?.available ? ' · 未就绪' : ''}</option>)}
           </select><ChevronDown size={11} />
         </label>
         <label><span className="visually-hidden">执行环境</span>
           <select value={executionMode} onChange={event => {
+            markDraftChanged();
             const nextMode = event.target.value as CreateRun['execution_mode'];
             setExecutionMode(nextMode);
             if (nextMode === 'lumerical' && sourceID && !props.assets.some(a => a.id === sourceID && (specVersion === '2.0' ? assetMatchesEngine(a, engine) : a.kind === 'fsp'))) {
@@ -389,8 +540,8 @@ export default function PiPanel(props: Props) {
 
       <div className="composer-v2-bar">
         <div className="composer-version-toggle" role="group" aria-label="实验规范协议版本">
-          <button type="button" className={specVersion === '2.0' ? 'active' : ''} onClick={() => setSpecVersion('2.0')}>Spec v2.0</button>
-          <button type="button" className={specVersion === '1.0' ? 'active' : ''} onClick={() => setSpecVersion('1.0')}>MZI v1.0</button>
+          <button type="button" className={specVersion === '2.0' ? 'active' : ''} onClick={() => { markDraftChanged(); setSpecVersion('2.0'); }}>Spec v2.0</button>
+          <button type="button" className={specVersion === '1.0' ? 'active' : ''} onClick={() => { markDraftChanged(); setSpecVersion('1.0'); }}>MZI v1.0</button>
         </div>
         <span className={'composer-worker-badge' + (matchedWorkers.length ? ' online' : '')} title="按 worker.engines 匹配在线执行器">
           <Cpu size={11} />{matchedWorkers.length ? `${matchedWorkers.length} 匹配执行器` : '暂无匹配执行器'}
@@ -427,15 +578,16 @@ export default function PiPanel(props: Props) {
           <ChevronDown size={11} />
         </summary>
         <div className="composer-settings-grid">
-          <label className="field full">实验名称 <span>选填</span><input maxLength={160} value={title} onChange={event => setTitle(event.target.value)} placeholder="根据设计目标自动命名" /></label>
+          <label className="field full">实验名称 <span>选填</span><input maxLength={160} value={title} onChange={event => { markDraftChanged(); setTitle(event.target.value); }} placeholder="根据设计目标自动命名" /></label>
           <label className="field full">工作模式
-            <select value={workflow} onChange={event => setWorkflow(event.target.value as Workflow)}>
+            <select value={workflow} onChange={event => { markDraftChanged(); setWorkflow(event.target.value as Workflow); }}>
               {Object.entries(workflowNames).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
             </select>
           </label>
           {specVersion === '2.0' && <>
             <label className="field">工程来源
               <select value={effectiveSourceMode} disabled={devicePack === 'custom_project'} onChange={event => {
+                markDraftChanged();
                 const next = event.target.value as 'parameterized_builder' | 'uploaded_asset';
                 setSourceMode(next);
                 if (next === 'parameterized_builder') setSourceID('');
@@ -446,13 +598,13 @@ export default function PiPanel(props: Props) {
             </label>
             {effectiveSourceMode === 'parameterized_builder' ? (
               <label className="field">工艺材料栈
-                <select value={stackID} onChange={event => setStackID(event.target.value as StackID)}>
+                <select value={stackID} onChange={event => { markDraftChanged(); setStackID(event.target.value as StackID); }}>
                   {packMeta.supportedStacks.map(st => <option key={st} value={st}>{STACK_LABELS[st]}</option>)}
                 </select>
               </label>
             ) : (
               <label className="field">关联工程 (.{expectedExt})
-                <select value={sourceID} onChange={event => setSourceID(event.target.value)}>
+                <select value={sourceID} onChange={event => { markDraftChanged(); setSourceID(event.target.value); }}>
                   <option value="">{executionMode === 'lumerical' ? `请选择 .${expectedExt} 工程` : '可选上传工程'}</option>
                   {allowedAssets.map(asset => <option key={asset.id} value={asset.id}>{asset.name}</option>)}
                 </select>
@@ -460,13 +612,13 @@ export default function PiPanel(props: Props) {
             )}
           </>}
           {specVersion === '1.0' && <label className="field full">关联资料
-            <select value={sourceID} onChange={event => setSourceID(event.target.value)}>
+            <select value={sourceID} onChange={event => { markDraftChanged(); setSourceID(event.target.value); }}>
               <option value="">{executionMode === 'lumerical' ? '请选择 .fsp 工程' : '无关联资料'}</option>
               {allowedAssets.map(asset => <option key={asset.id} value={asset.id}>{asset.name}</option>)}
             </select>
           </label>}
-          <label className="field">最大工况数<input type="number" min={minTrials} max={maxTrialsLimit} step={1} required value={maxTrials} onChange={event => setMaxTrials(Number(event.target.value))} /></label>
-          <label className="field">超时 / 秒<input type="number" min={5} max={86400} step={1} required value={timeout} onChange={event => setTimeoutValue(Number(event.target.value))} /></label>
+          <label className="field">最大工况数<input type="number" min={minTrials} max={maxTrialsLimit} step={1} required value={maxTrials} onChange={event => { markDraftChanged(); setMaxTrials(Number(event.target.value)); }} /></label>
+          <label className="field">超时 / 秒<input type="number" min={5} max={86400} step={1} required value={timeout} onChange={event => { markDraftChanged(); setTimeoutValue(Number(event.target.value)); }} /></label>
           <p className="full composer-source-note">
             {specVersion === '2.0'
               ? (runtime === 'demo' ? '离线演示 v2 仅提供固定 MMI 构建示例；切换 Pi Agent 后可按所选引擎、材料栈与父实验证据生成完整计划。' : '所有新提交均强制 require_review=true，Go 审核端点通过后才会进入求解队列。')
