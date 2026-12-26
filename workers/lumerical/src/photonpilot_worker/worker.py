@@ -13,6 +13,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -217,6 +218,8 @@ def terminate_tree(process: subprocess.Popen) -> None:
 
 
 class Worker:
+    heartbeat_interval = 2.0
+
     def __init__(self, client: Client, worker_id: str, mode: str, work_root: Path):
         if mode not in ("demo", "lumerical"):
             raise ValueError("WORKER_MODE must be demo or lumerical")
@@ -238,6 +241,55 @@ class Worker:
         if not isinstance(reply, dict) or not isinstance(reply.get("cancelled"), bool):
             raise ValueError("Invalid heartbeat response; lease renewal unconfirmed")
         return reply["cancelled"]
+
+    def _upload_artifacts(self, artifacts: Path, run_id: str, credentials: dict[str, str]) -> list | None:
+        paths = sorted(artifacts.iterdir())
+        if not paths:
+            return []
+        stop = threading.Event()
+        gate = threading.Lock()
+        cancelled = False
+        failure = None
+
+        def renew():
+            nonlocal cancelled, failure
+            while not stop.wait(self.heartbeat_interval):
+                with gate:
+                    try:
+                        cancelled = self._heartbeat_cancelled(f"/worker/runs/{run_id}", credentials)
+                    except Exception as exc:
+                        failure = exc
+                        return
+                    if cancelled:
+                        return
+
+        refs = []
+        upload_error = None
+        thread = threading.Thread(target=renew, name="artifact-heartbeat")
+        thread.start()
+        try:
+            for path in paths:
+                if path.is_symlink() or not path.is_file() or path.resolve().parent != artifacts.resolve():
+                    raise ValueError("Invalid artifact path")
+                # Wait for any pending renewal before admitting the next file.
+                with gate:
+                    if cancelled or failure is not None or self.stopping:
+                        break
+                refs.append(self.client.upload_artifact(run_id, self.id, credentials["lease_token"], path))
+        except Exception as exc:
+            upload_error = exc
+        finally:
+            stop.set()
+            thread.join()
+        if failure is not None:
+            raise failure
+        if cancelled:
+            return None
+        if upload_error is not None:
+            raise upload_error
+        if self.stopping:
+            raise RuntimeError("Worker stopped during artifact upload")
+        return refs
 
     def _validate_job(self, run: object, lease: object) -> None:
         if not isinstance(run, dict) or not isinstance(run.get("id"), str):
@@ -330,7 +382,7 @@ class Worker:
                         if self._heartbeat_cancelled(endpoint, {**credentials, "message": "Solver job process is active"}):
                             terminate_tree(self.active)
                             return
-                        next_heartbeat = now + 2
+                        next_heartbeat = now + self.heartbeat_interval
                     time.sleep(0.2)
                 returncode = self.active.returncode
             if self.stopping:
@@ -348,11 +400,9 @@ class Worker:
             if run.get("spec", {}).get("version") == "2.0":
                 artifacts = work_dir / "artifacts"
                 if artifacts.is_dir() and not artifacts.is_symlink():
-                    refs = []
-                    for path in sorted(artifacts.iterdir()):
-                        if path.is_symlink() or not path.is_file() or path.resolve().parent != artifacts.resolve():
-                            raise ValueError("Invalid artifact path")
-                        refs.append(self.client.upload_artifact(run_id, self.id, lease, path))
+                    refs = self._upload_artifacts(artifacts, run_id, credentials)
+                    if refs is None:
+                        return
                     if refs:
                         submit_result = {**submit_result, "produced_artifacts": refs}
                 # Per v2 contract, omit local evidence_bundle on initial submission so Go seals

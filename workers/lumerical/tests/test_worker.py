@@ -27,6 +27,63 @@ class FakeClient:
 
 
 class WorkerProtocolTests(unittest.TestCase):
+    def test_artifact_upload_lease(self):
+        run = {"id": "run_upload", "execution_mode": "demo", "spec": {"version": "2.0"},
+               "budget": {"timeout_seconds": 30}}
+        for case in ("fast", "slow", "cancel", "cancel_error", "invalid", "disconnect", "upload_error"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                client = FakeClient()
+                worker = Worker(client, "test-worker", "demo", Path(directory))
+                worker.heartbeat_interval = 60 if case == "fast" else 0.01
+                actions, uploads, beats = [], [], []
+                renewed = threading.Event()
+                cancelled = case in ("cancel", "cancel_error")
+
+                def post(path, body):
+                    action = path.rsplit("/", 1)[-1]
+                    actions.append(action)
+                    if action == "events":
+                        root = next(Path(directory).rglob("job.json")).parent
+                        (root / "result.json").write_text('{"result": {}}', encoding="utf-8")
+                        (root / "artifacts").mkdir()
+                        for name in ("a.mat", "b.mat"):
+                            (root / "artifacts" / name).touch()
+                    if action == "heartbeat" and uploads:
+                        beats.append(threading.current_thread())
+                        if len(beats) >= 2:
+                            renewed.set()
+                            if case == "disconnect":
+                                raise TimeoutError()
+                            if case == "invalid":
+                                return {"cancelled": 0}
+                            return {"cancelled": cancelled}
+                    return {"cancelled": False}
+
+                def upload(run_id, worker_id, lease, path):
+                    uploads.append(path.name)
+                    if len(uploads) == 1 and case != "fast":
+                        renewed.wait(2)
+                        if case in ("upload_error", "cancel_error"):
+                            raise OSError("upload failed")
+                    return {"asset_id": path.name}
+
+                client.post = post
+                client.upload_artifact = upload
+                with patch("photonpilot_worker.worker.subprocess.Popen") as spawn, \
+                     patch("photonpilot_worker.worker.terminate_tree"):
+                    spawn.return_value.poll.return_value = spawn.return_value.returncode = 0
+                    worker.run_job(run, "lease")
+                success = case in ("fast", "slow")
+                self.assertEqual(uploads, ["a.mat", "b.mat"] if success else ["a.mat"])
+                terminal = [a for a in actions if a in ("complete", "fail")]
+                self.assertEqual(terminal, ["complete"] if success else [] if cancelled else ["fail"])
+                self.assertIsNone(worker.active)
+                if case == "fast":
+                    self.assertEqual(actions, ["events", "heartbeat", "complete"])
+                else:
+                    self.assertTrue(renewed.is_set())
+                    self.assertFalse(any(t.is_alive() for t in beats))
+
     def test_completion_response_errors_only_report_validation_rejection(self):
         run = {"id": "run_check", "execution_mode": "demo", "budget": {"timeout_seconds": 30}}
         for error in (TimeoutError(), ConnectionResetError(), APIError(503, "busy"), APIError(400, "invalid result")):
