@@ -65,10 +65,10 @@ func (a *API) planningManifest(st State, run Run) map[string]any {
 		return nil
 	}
 	for _, asset := range projectAssets(st, run.ProjectID) {
-		if asset.Name != "project_manifest.json" || asset.Size > 262144 || !filepath.IsLocal(asset.ID) || filepath.Base(asset.ID) != asset.ID {
+		if asset.Name != "project_manifest.json" || asset.Size > 262144 {
 			continue
 		}
-		f, err := os.Open(filepath.Join(a.Config.DataDir, "assets", asset.ID))
+		f, _, err := a.openAssetFile(asset.ID)
 		if err != nil {
 			continue
 		}
@@ -162,8 +162,17 @@ func (a *API) storeUpload(w http.ResponseWriter, r *http.Request, projectID, run
 		return
 	}
 	id := newID("asset")
-	dst := filepath.Join(a.Config.DataDir, "assets", id)
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if !validAssetFileID(id) {
+		handleError(w, errAssetPathInvalid)
+		return
+	}
+	assetsRoot, _, err := a.openAssetsRoot()
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	defer assetsRoot.Close()
+	out, err := assetsRoot.OpenFile(id, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		handleError(w, err)
 		return
@@ -173,7 +182,7 @@ func (a *API) storeUpload(w http.ResponseWriter, r *http.Request, projectID, run
 	syncErr := out.Sync()
 	closeErr := out.Close()
 	if copyErr != nil || syncErr != nil || closeErr != nil || n > maxBytes {
-		_ = os.Remove(dst)
+		_ = assetsRoot.Remove(id)
 		if n > maxBytes {
 			writeError(w, 413, "file_too_large", "File exceeds MAX_ASSET_BYTES")
 		} else {
@@ -192,24 +201,19 @@ func (a *API) storeUpload(w http.ResponseWriter, r *http.Request, projectID, run
 		s.Assets[id] = asset
 		return nil
 	}); err != nil {
-		_ = os.Remove(dst)
+		_ = assetsRoot.Remove(id)
 		handleError(w, err)
 		return
 	}
 	writeJSON(w, 201, asset)
 }
 func (a *API) serveAsset(w http.ResponseWriter, r *http.Request, asset Asset) {
-	f, err := os.Open(filepath.Join(a.Config.DataDir, "assets", asset.ID))
+	f, info, err := a.openAssetFile(asset.ID)
 	if err != nil {
 		writeError(w, 404, "asset_missing", "Asset content is unavailable")
 		return
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		handleError(w, err)
-		return
-	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": asset.Name}))
 	w.Header().Set("X-Content-SHA256", asset.SHA256)
