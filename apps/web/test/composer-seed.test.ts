@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { canToggleCommandPalette } from '../src/App.tsx';
+import { canToggleCommandPalette, shouldResetComposerOnProjectChange } from '../src/App.tsx';
 import PiPanel, {
+  createFocusScheduler,
   defaultRuntimeForSpec,
   nextSeedPatch,
   resolveDelayedRuntime,
+  shouldClearDraftAfterSubmit,
   type ComposerSeed,
 } from '../src/components/PiPanel.tsx';
 import type { Run, RuntimeStatus, Spec, SpecV2 } from '../src/types.ts';
@@ -174,4 +176,79 @@ test('PiPanel renders initial default runtime from available runtimes on SSR mou
     onClose: noop,
   }));
   assert.match(html, /<option value="pi" selected="">Pi Agent<\/option>/);
+});
+
+test('cold-start project resolution preserves mounted composer while explicit switches and server removals reset it', () => {
+  // Cold start without local preference ('' -> prj_1) must not remount PiPanel
+  assert.equal(shouldResetComposerOnProjectChange('', 'prj_1'), false);
+  // Same project across polling must not remount
+  assert.equal(shouldResetComposerOnProjectChange('prj_1', 'prj_1'), false);
+  // Explicit project switch must remount to clear old project parent/source state
+  assert.equal(shouldResetComposerOnProjectChange('prj_1', 'prj_2', true), true);
+  assert.equal(shouldResetComposerOnProjectChange('', 'prj_new', true), true);
+  assert.equal(shouldResetComposerOnProjectChange('prj_1', 'prj_1', true), false);
+  // Confirmed project removed on server falling back to another project resets composer
+  assert.equal(shouldResetComposerOnProjectChange('prj_1', 'prj_2', false), true);
+  assert.equal(shouldResetComposerOnProjectChange('prj_1', '', false), true);
+});
+
+test('slow submit only clears composer draft when draft revision has not advanced in flight', () => {
+  assert.equal(shouldClearDraftAfterSubmit(3, 3), true);
+  assert.equal(shouldClearDraftAfterSubmit(3, 4), false);
+});
+
+test('focus scheduler survives StrictMode double-invoke without dangling timers and cancels on real unmount', () => {
+  let nextId = 0;
+  const active = new Map<number, () => void>();
+  let scheduled = 0;
+  let cancelled = 0;
+  let focused = 0;
+
+  const scheduler = createFocusScheduler(
+    () => { focused += 1; },
+    (fn) => {
+      scheduled += 1;
+      const id = ++nextId;
+      active.set(id, fn);
+      return id;
+    },
+    (id) => {
+      if (active.delete(id)) cancelled += 1;
+    },
+  );
+
+  // StrictMode pass 1: seed schedules focus
+  scheduler.schedule();
+  assert.equal(scheduler.isPending(), true);
+  assert.equal(scheduled, 1);
+
+  // StrictMode simulated unmount: cancels pending timer, retains pending intent
+  scheduler.cancel();
+  assert.equal(cancelled, 1);
+  assert.equal(active.size, 0);
+  assert.equal(scheduler.isPending(), true);
+
+  // StrictMode pass 2: mount effect resumes pending focus
+  scheduler.resumeIfPending();
+  assert.equal(scheduled, 2);
+  assert.equal(active.size, 1);
+
+  // Timer fires once and clears pending state
+  const [cb] = [...active.values()];
+  active.clear();
+  cb();
+  assert.equal(focused, 1);
+  assert.equal(scheduler.isPending(), false);
+
+  // Rapid re-schedule supersedes earlier timer without leaking
+  scheduler.schedule();
+  scheduler.schedule();
+  assert.equal(active.size, 1);
+  assert.equal(cancelled, 2);
+
+  // Real unmount cancels active timer and never fires focus
+  scheduler.cancel();
+  assert.equal(active.size, 0);
+  assert.equal(cancelled, 3);
+  assert.equal(focused, 1);
 });

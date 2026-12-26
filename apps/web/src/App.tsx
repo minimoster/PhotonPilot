@@ -49,6 +49,15 @@ export function canToggleCommandPalette(
   return !isComposing && !dialogOpen && (commandOpen || !hasOtherOpenDialog);
 }
 
+export function shouldResetComposerOnProjectChange(
+  confirmedProjectID: string,
+  nextProjectID: string,
+  explicitSwitch = false,
+): boolean {
+  if (explicitSwitch) return confirmedProjectID !== nextProjectID;
+  return Boolean(confirmedProjectID) && confirmedProjectID !== nextProjectID;
+}
+
 export default function App() {
   const [theme, setTheme] = useState<Theme>(() => readPreference('photonpilot-theme', 'dark') === 'light' ? 'light' : 'dark');
   const [treeOpen, setTreeOpen] = useState(() => window.innerWidth >= 760);
@@ -94,15 +103,19 @@ export default function App() {
   const [busy, setBusy] = useState('');
   const [refreshKey, setRefreshKey] = useState(0);
   const [composerSeed, setComposerSeed] = useState<ComposerSeed>();
+  const [composerScope, setComposerScope] = useState(0);
   const seedSeq = useRef(0);
+  const draftSeq = useRef(0);
   const nextSeedKey = () => { seedSeq.current += 1; return seedSeq.current; };
   const consumeComposerSeed = useCallback((key: number) => {
     setComposerSeed(current => current?.key === key ? undefined : current);
   }, []);
+  const markComposerDraftChanged = useCallback(() => { draftSeq.current += 1; }, []);
   const uploadInput = useRef<HTMLInputElement>(null);
   const commandModifier = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
   const projectRef = useRef(projectID);
   projectRef.current = projectID;
+  const confirmedProjectRef = useRef('');
   const mutationLock = useRef(false);
   const newlyCreatedProjects = useRef(new Map<string, Project>());
   const selectedRun = screen !== 'run' ? undefined : runs.find(run => run.id === runID && run.project_id === projectID) || runs.find(run => run.project_id === projectID);
@@ -172,7 +185,16 @@ export default function App() {
       received.forEach(item => newlyCreatedProjects.current.delete(item.id));
       const list = [...received, ...newlyCreatedProjects.current.values()];
       setProjects(list);
-      setProjectID(current => list.some(item => item.id === current) ? current : list[0]?.id || '');
+      const currentProjectID = projectRef.current;
+      const nextProjectID = list.some(item => item.id === currentProjectID) ? currentProjectID : list[0]?.id || '';
+      const resetComposer = shouldResetComposerOnProjectChange(confirmedProjectRef.current, nextProjectID);
+      projectRef.current = nextProjectID;
+      confirmedProjectRef.current = nextProjectID;
+      setProjectID(nextProjectID);
+      if (resetComposer) {
+        setComposerSeed(undefined);
+        setComposerScope(scope => scope + 1);
+      }
       setRuntimes(runtimeResult.status === 'fulfilled' ? runtimeResult.value || [] : []);
       setWorkers(workerResult.status === 'fulfilled' ? workerResult.value || [] : []);
       setConnected(true);
@@ -216,7 +238,14 @@ export default function App() {
   }, [latestEvent, selectedRun?.id, receiveRun]);
 
   const refresh = () => { void loadGlobal(); setRefreshKey(key => key + 1); };
-  const selectProject = (id: string) => { setScreen('run'); setProjectID(id); setRuns([]); setAssets([]); setRunID(''); setCompareID(''); setComposerSeed(undefined); if (narrow) setTreeOpen(false); };
+  const selectProject = (id: string) => {
+    const switched = shouldResetComposerOnProjectChange(projectRef.current, id, true);
+    projectRef.current = id;
+    confirmedProjectRef.current = id;
+    setScreen('run'); setProjectID(id); setRuns([]); setAssets([]); setRunID(''); setCompareID(''); setComposerSeed(undefined);
+    if (switched) setComposerScope(scope => scope + 1);
+    if (narrow) setTreeOpen(false);
+  };
   const selectRun = (id: string, comparing = false) => {
     setScreen('run');
     if (comparing && selectedRun && id !== selectedRun.id) {
@@ -256,6 +285,8 @@ export default function App() {
     if (!connected || loading || projectLoading) throw new Error('请等待项目数据就绪后重试。');
     if (mutationLock.current) throw new Error('另一个请求正在提交，请稍候。');
     const originProjectID = projectRef.current;
+    const originSeedSeq = seedSeq.current;
+    const originDraftSeq = draftSeq.current;
     mutationLock.current = true; setBusy('plan'); setError('');
     try {
       let target = project;
@@ -267,8 +298,11 @@ export default function App() {
       const created = await post<Run>('/projects/' + target.id + '/runs', { ...input, require_review: true });
       if (projectRef.current === originProjectID) {
         projectRef.current = target.id;
+        confirmedProjectRef.current = target.id;
         setProjectID(target.id); setRuns(previous => mergeRuns([created], previous, target!.id)); setRunID(created.id); setCompareID(''); setTab('spectra'); setScreen('run'); setPiOpen(true);
-        setComposerSeed(originProjectID !== target.id ? { key: nextSeedKey(), request: '' } : undefined);
+        if (seedSeq.current === originSeedSeq && draftSeq.current === originDraftSeq) {
+          setComposerSeed(originProjectID !== target.id ? { key: nextSeedKey(), request: '' } : undefined);
+        }
         setToast('正在生成待审计划，确认前不会进入执行队列');
       } else {
         setToast('已在「' + target.name + '」创建实验计划，当前项目保持不变');
@@ -339,7 +373,7 @@ export default function App() {
         target = await post<Project>('/projects', { name: '器件光谱复核', description: '导入的归一化功率与来源记录。' });
         newlyCreatedProjects.current.set(target.id, target);
         setProjects(previous => [target!, ...previous]);
-        if (projectRef.current === origin) { projectRef.current = target.id; setProjectID(target.id); }
+        if (projectRef.current === origin) { projectRef.current = target.id; confirmedProjectRef.current = target.id; setProjectID(target.id); }
       }
       const body = new FormData(); body.append('file', file);
       const asset = await api<Asset>('/projects/' + target.id + '/assets', { method: 'POST', body });
@@ -432,7 +466,7 @@ export default function App() {
         {(loading || projectLoading) && !selectedRun && screen !== 'audit' && <div className="canvas-loading" role="status"><LoaderCircle size={22} className="spin" /><span>正在连接实验工作台…</span></div>}
       </main>
       {piOpen && <button className="pane-scrim pi-scrim" onClick={closePi} aria-label="关闭 Pi 面板" />}
-      <PiPanel key={projectID || 'new-project'} hidden={!piOpen} run={selectedRun} assets={assets} runtimes={runtimes} workers={workers} events={eventStream.events} eventsConnected={eventStream.connected} eventsFinished={eventStream.finished} connected={connected} busy={!!busy} seed={composerSeed} onSeedApplied={consumeComposerSeed} onCreate={createPlan} onApprove={approvePlan} onCancel={() => void cancelRun()} onIterate={iterate} onEnvironment={() => setDialog('environment')} onUpload={openUpload} onCommand={() => setCommandOpen(true)} onClose={closePi} />
+      <PiPanel key={composerScope} hidden={!piOpen} run={selectedRun} assets={assets} runtimes={runtimes} workers={workers} events={eventStream.events} eventsConnected={eventStream.connected} eventsFinished={eventStream.finished} connected={connected} busy={!!busy} seed={composerSeed} onSeedApplied={consumeComposerSeed} onDraftChange={markComposerDraftChanged} onCreate={createPlan} onApprove={approvePlan} onCancel={() => void cancelRun()} onIterate={iterate} onEnvironment={() => setDialog('environment')} onUpload={openUpload} onCommand={() => setCommandOpen(true)} onClose={closePi} />
       {!piOpen && <aside className="pi-rail"><button className="icon-button" onClick={() => setPiOpen(true)} aria-label="展开 Pi 副驾驶" title="展开 Pi 副驾驶"><PanelRightOpen size={16} /></button><button className="pi-rail-label" onClick={() => setPiOpen(true)}><Sparkles size={15} />Pi 副驾驶{reviewCount > 0 && <b>{reviewCount}</b>}</button></aside>}
     </div>
     <footer className="lab-statusbar">
