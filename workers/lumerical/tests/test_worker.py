@@ -10,7 +10,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from photonpilot_worker.worker import APIError, Client, Worker, terminate_tree
 from test_science import spec
@@ -27,6 +27,36 @@ class FakeClient:
 
 
 class WorkerProtocolTests(unittest.TestCase):
+    def test_completion_response_errors_only_report_validation_rejection(self):
+        run = {"id": "run_check", "execution_mode": "demo", "budget": {"timeout_seconds": 30}}
+        for error in (TimeoutError(), ConnectionResetError(), APIError(503, "busy"), APIError(400, "invalid result")):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
+                client = Client("http://127.0.0.1", "test")
+                worker = Worker(client, "test-worker", "demo", Path(directory))
+                paths = []
+
+                def respond(request, **kwargs):
+                    action = request.full_url.rsplit("/", 1)[-1]
+                    paths.append(action)
+                    if action == "events":
+                        job = next(Path(directory).rglob("job.json"))
+                        job.with_name("result.json").write_text('{"result": {}}', encoding="utf-8")
+                    if action == "complete":
+                        response = MagicMock()
+                        response.__enter__.return_value.read.side_effect = error
+                        return response
+                    return io.BytesIO(b'{"cancelled": false}')
+
+                with patch.object(client.opener, "open", side_effect=respond), \
+                     patch("photonpilot_worker.worker.subprocess.Popen") as spawn, \
+                     patch("photonpilot_worker.worker.terminate_tree"):
+                    spawn.return_value.poll.return_value = spawn.return_value.returncode = 0
+                    worker.run_job(run, "lease")
+                expected = ["events", "heartbeat", "complete"]
+                if isinstance(error, APIError) and error.status == 400:
+                    expected.append("fail")
+                self.assertEqual(paths, expected)
+
     def test_invalid_heartbeat_fences_running_and_finished_jobs(self):
         run = {"id": "run_check", "execution_mode": "demo", "budget": {"timeout_seconds": 30}}
         for running, response in ((True, b""), (False, b"{}"), (False, b'{"cancelled":0}')):

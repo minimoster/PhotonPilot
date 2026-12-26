@@ -259,6 +259,7 @@ class Worker:
         work_dir.mkdir(parents=True, exist_ok=True)
         credentials = {"worker_id": self.id, "lease_token": lease}
         endpoint = f"/worker/runs/{run_id}"
+        submitting = False
         try:
             source = work_dir / "source.fsp"
             if self.mode == "lumerical" and run.get("spec", {}).get("project_source", {}).get("mode") != "parameterized_builder":
@@ -357,9 +358,14 @@ class Worker:
                 # Per v2 contract, omit local evidence_bundle on initial submission so Go seals
                 # the canonical SHA-256 over Go's typed JSON including produced_artifacts.
                 submit_result = {k: v for k, v in submit_result.items() if k != "evidence_bundle"}
+            submitting = True
             self.client.post(endpoint + "/complete", {**credentials, "result": submit_result})
             print(f"Completed {run_id} ({self.mode})", flush=True)
         except Exception as exc:
+            # Only a validation rejection confirms that completion did not commit.
+            if submitting and not (isinstance(exc, APIError) and exc.status == 400):
+                print(f"Completion unconfirmed for {run_id}: {type(exc).__name__}", file=sys.stderr, flush=True)
+                return
             if self.active is not None:
                 terminate_tree(self.active)
             try:
