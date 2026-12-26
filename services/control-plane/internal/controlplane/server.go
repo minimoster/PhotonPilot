@@ -126,8 +126,13 @@ func New(c Config) (*API, error) {
 	go a.reaper()
 	return a, nil
 }
+
+// BeginShutdown releases streams before HTTP drains. Close waits for workers
+// after request handlers have finished registering background work.
+func (a *API) BeginShutdown() { a.cancel() }
+
 func (a *API) Close() {
-	a.cancel()
+	a.BeginShutdown()
 	a.planningMu.Lock()
 	for _, cancel := range a.planning {
 		cancel()

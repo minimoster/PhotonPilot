@@ -24,15 +24,25 @@ func main() {
 	server := &http.Server{Addr: cfg.Addr, Handler: api.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 << 10}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = server.Shutdown(shutdown)
+		if err := shutdownServer(shutdown, server, api); err != nil {
+			slog.Error("HTTP shutdown failed", "error", err)
+		}
 	}()
 	slog.Info("PhotonPilot control plane listening", "address", cfg.Addr, "store", "single-process file")
 	if err = server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("HTTP server failed", "error", err)
 		os.Exit(1)
 	}
+	<-done
+}
+
+func shutdownServer(ctx context.Context, s *http.Server, api *controlplane.API) error {
+	api.BeginShutdown()
+	return s.Shutdown(ctx)
 }
