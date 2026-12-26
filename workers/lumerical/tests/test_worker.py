@@ -69,7 +69,7 @@ class WorkerProtocolTests(unittest.TestCase):
 
                 client.post = post
                 client.upload_artifact = upload
-                with patch("photonpilot_worker.worker.subprocess.Popen") as spawn, \
+                with patch("photonpilot_worker.worker.start_job") as spawn, \
                      patch("photonpilot_worker.worker.terminate_tree"):
                     spawn.return_value.poll.return_value = spawn.return_value.returncode = 0
                     worker.run_job(run, "lease")
@@ -105,7 +105,7 @@ class WorkerProtocolTests(unittest.TestCase):
                     return io.BytesIO(b'{"cancelled": false}')
 
                 with patch.object(client.opener, "open", side_effect=respond), \
-                     patch("photonpilot_worker.worker.subprocess.Popen") as spawn, \
+                     patch("photonpilot_worker.worker.start_job") as spawn, \
                      patch("photonpilot_worker.worker.terminate_tree"):
                     spawn.return_value.poll.return_value = spawn.return_value.returncode = 0
                     worker.run_job(run, "lease")
@@ -131,7 +131,7 @@ class WorkerProtocolTests(unittest.TestCase):
                     return io.BytesIO(response if action == "heartbeat" else b"{}")
 
                 with patch.object(client.opener, "open", side_effect=respond), \
-                     patch("photonpilot_worker.worker.subprocess.Popen") as spawn, \
+                     patch("photonpilot_worker.worker.start_job") as spawn, \
                      patch("photonpilot_worker.worker.terminate_tree") as terminate:
                     spawn.return_value.poll.side_effect = [None, 0] if running else [0]
                     spawn.return_value.returncode = 0
