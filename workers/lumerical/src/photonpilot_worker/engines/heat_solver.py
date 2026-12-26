@@ -83,19 +83,35 @@ def _solve_2d_fvm_demo(
 
     Returns physical Kelvin field, thermal resistance, P_pi, crosstalk_ratio, tau_us, and boundary sensitivity.
     """
-    if waveguide_width_um <= 0 or heater_width_um <= 0 or heater_length_um <= 0:
-        raise ValueError("Thermal geometry dimensions must be positive")
+    for name, value in (
+        ("ambient_k", ambient_k),
+        ("waveguide_width_um", waveguide_width_um),
+        ("heater_width_um", heater_width_um),
+        ("heater_length_um", heater_length_um),
+        ("cladding_thickness_um", cladding_thickness_um),
+        ("pitch_um", pitch_um),
+    ):
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be finite and positive")
+    if heater_power_mw is not None and (not math.isfinite(heater_power_mw) or heater_power_mw < 0):
+        raise ValueError("heater_power_mw must be finite and non-negative")
     if pitch_um <= max(waveguide_width_um, 2.0):
         raise ValueError("pitch_um must exceed waveguide_width_um and minimum 2.0 um spacing")
-    if trench_width_um < 0.0 or cladding_thickness_um <= 0.0:
-        raise ValueError("trench_width_um must be >= 0 and cladding_thickness_um > 0")
+    if not math.isfinite(trench_width_um) or trench_width_um < 0:
+        raise ValueError("trench_width_um must be finite and non-negative")
 
     is_doped = builder_id == "doped_si_heater"
     eff_clad = min(cladding_thickness_um, 0.25) if is_doped else cladding_thickness_um
     eff_heater_w = min(heater_width_um, waveguide_width_um + 1.2) if is_doped else heater_width_um
     dn_dt = DN_DT_BY_STACK.get(stack_id, 1.86e-4)
 
-    margin = 14.0 + max(0.0, trench_width_um)
+    margin = 14.0 + trench_width_um
+    if eff_heater_w / 2 > min(margin, pitch_um - waveguide_width_um / 2):
+        raise ValueError("heater_width_um extends outside the domain or into the adjacent waveguide")
+    clearance = max(0.5 * waveguide_width_um, 0.5 * eff_heater_w) + 0.45
+    inner_max_w = max(0.0, pitch_um - 0.5 * waveguide_width_um - clearance - 0.3)
+    if trench_width_um > inner_max_w or (trench_width_um > 0 and clearance + trench_width_um > margin):
+        raise ValueError("trench_width_um exceeds the available inner gap or outer domain")
     y_bot_dom = -4.0
     y_top_dom = max(2.0, eff_clad + 1.0)
     span_x = pitch_um + 2.0 * margin
@@ -118,12 +134,9 @@ def _solve_2d_fvm_demo(
     core_hot = [[0.0 for _ in range(nx)] for _ in range(ny)]
     src = [[0.0 for _ in range(nx)] for _ in range(ny)]
 
-    clearance = max(0.5 * waveguide_width_um, 0.5 * eff_heater_w) + 0.45
-    inner_max_w = max(0.0, pitch_um - 0.5 * waveguide_width_um - clearance - 0.3)
-    tw_in = min(trench_width_um, inner_max_w)
     trench_y_lo = max(y_bot_dom + 0.25, eff_clad - 3.5)
     x_in_hi = centers[1] - clearance
-    x_in_lo = max(centers[0] + 0.5 * waveguide_width_um + 0.3, x_in_hi - tw_in)
+    x_in_lo = max(centers[0] + 0.5 * waveguide_width_um + 0.3, x_in_hi - trench_width_um)
     x_out_lo = centers[1] + clearance
     x_out_hi = x_out_lo + trench_width_um
 
@@ -140,7 +153,7 @@ def _solve_2d_fvm_demo(
             k_val = K_SIO2 + (K_SI - K_SIO2) * min(1.0, c0 + c1)
             if trench_width_um > 0.0 and fy_tr > 0.0:
                 tr = 0.0
-                if tw_in > 0.05 and x_in_hi > x_in_lo:
+                if trench_width_um > 0.05 and x_in_hi > x_in_lo:
                     tr = max(tr, _cell_overlap(x, dx, x_in_lo, x_in_hi) * fy_tr)
                 tr = max(tr, _cell_overlap(x, dx, x_out_lo, x_out_hi) * fy_tr)
                 tr *= max(0.0, 1.0 - min(1.0, c0 + c1))
