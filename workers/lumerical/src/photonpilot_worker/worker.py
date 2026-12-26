@@ -223,6 +223,12 @@ class Worker:
         if self.active is not None:
             terminate_tree(self.active)
 
+    def _heartbeat_cancelled(self, endpoint: str, body: dict[str, Any]) -> bool:
+        reply = self.client.post(endpoint + "/heartbeat", body)
+        if not isinstance(reply, dict) or not isinstance(reply.get("cancelled"), bool):
+            raise ValueError("Invalid heartbeat response; lease renewal unconfirmed")
+        return reply["cancelled"]
+
     def run_job(self, run: dict[str, Any], lease: str) -> None:
         run_id = run["id"]
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", run_id):
@@ -301,8 +307,7 @@ class Worker:
                         raise TimeoutError("Authorized solver time budget exhausted")
                     if now >= next_heartbeat:
                         # On a lost control connection, stop instead of executing beyond an uncertain lease.
-                        reply = self.client.post(endpoint + "/heartbeat", {**credentials, "message": "Solver job process is active"})
-                        if reply.get("cancelled"):
+                        if self._heartbeat_cancelled(endpoint, {**credentials, "message": "Solver job process is active"}):
                             terminate_tree(self.active)
                             return
                         next_heartbeat = now + 2
@@ -310,8 +315,7 @@ class Worker:
                 returncode = self.active.returncode
             if self.stopping:
                 raise RuntimeError("Worker stopped before result submission")
-            heartbeat = self.client.post(endpoint + "/heartbeat", credentials)
-            if heartbeat.get("cancelled"):
+            if self._heartbeat_cancelled(endpoint, credentials):
                 return
             if not result_file.exists():
                 raise RuntimeError(f"Solver process exited {returncode} without a result envelope")

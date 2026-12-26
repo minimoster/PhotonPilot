@@ -27,6 +27,33 @@ class FakeClient:
 
 
 class WorkerProtocolTests(unittest.TestCase):
+    def test_invalid_heartbeat_fences_running_and_finished_jobs(self):
+        run = {"id": "run_check", "execution_mode": "demo", "budget": {"timeout_seconds": 30}}
+        for running, response in ((True, b""), (False, b"{}"), (False, b'{"cancelled":0}')):
+            with self.subTest(running=running, response=response), tempfile.TemporaryDirectory() as directory:
+                client = Client("http://127.0.0.1", "test")
+                worker = Worker(client, "test-worker", "demo", Path(directory))
+                paths = []
+
+                def respond(request, **kwargs):
+                    action = request.full_url.rsplit("/", 1)[-1]
+                    paths.append(action)
+                    if action == "events":
+                        job = next(Path(directory).rglob("job.json"))
+                        job.with_name("result.json").write_text('{"result": {}}', encoding="utf-8")
+                    return io.BytesIO(response if action == "heartbeat" else b"{}")
+
+                with patch.object(client.opener, "open", side_effect=respond), \
+                     patch("photonpilot_worker.worker.subprocess.Popen") as spawn, \
+                     patch("photonpilot_worker.worker.terminate_tree") as terminate:
+                    spawn.return_value.poll.side_effect = [None, 0] if running else [0]
+                    spawn.return_value.returncode = 0
+                    worker.run_job(run, "lease")
+                    self.assertEqual(paths, ["events", "heartbeat", "fail"])
+                    if running:
+                        terminate.assert_called_once_with(spawn.return_value)
+                    self.assertIsNone(worker.active)
+
     def test_authenticated_source_redirects_are_not_followed(self):
         seen = []
 
