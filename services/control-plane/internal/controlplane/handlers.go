@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -542,7 +543,7 @@ func (a *API) streamEvents(w http.ResponseWriter, r *http.Request) {
 		handleError(w, notFound())
 		return
 	}
-	flusher, ok := w.(http.Flusher)
+	_, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, 500, "stream_unavailable", "Streaming unsupported")
 		return
@@ -550,31 +551,52 @@ func (a *API) streamEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(200)
-	flusher.Flush()
+	controller := http.NewResponseController(w)
+	send := func(format string, args ...any) (err error) {
+		deadlineErr := controller.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if deadlineErr == nil {
+			defer func() {
+				clearErr := controller.SetWriteDeadline(time.Time{})
+				if err == nil {
+					err = clearErr
+				}
+			}()
+		} else if !errors.Is(deadlineErr, errors.ErrUnsupported) {
+			return deadlineErr
+		}
+		if format == "" {
+			w.WriteHeader(http.StatusOK)
+		} else if _, err = fmt.Fprintf(w, format, args...); err != nil {
+			return err
+		}
+		return controller.Flush()
+	}
+	if send("") != nil {
+		return
+	}
 	ticker := time.NewTicker(300 * time.Millisecond)
 	defer ticker.Stop()
 	lastPing := time.Now()
 	for {
 		events, status, _ := a.Store.eventsAfter(id, after)
 		for _, e := range events {
+			if r.Context().Err() != nil || a.ctx.Err() != nil {
+				return
+			}
 			b, _ := json.Marshal(e)
-			if _, err := fmt.Fprintf(w, "id: %d\nevent: run_event\ndata: %s\n\n", e.ID, b); err != nil {
+			if send("id: %d\nevent: run_event\ndata: %s\n\n", e.ID, b) != nil {
 				return
 			}
 			after = e.ID
-		}
-		if len(events) > 0 {
-			flusher.Flush()
 		}
 		if terminal(status) {
 			return
 		}
 		if time.Since(lastPing) > 10*time.Second {
-			if _, err := fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
+			if send(": heartbeat\n\n") != nil {
 				return
 			}
-			flusher.Flush()
+
 			lastPing = time.Now()
 		}
 		select {
