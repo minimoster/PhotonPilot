@@ -92,7 +92,7 @@ func (a *API) openAssetFile(id string) (*os.File, os.FileInfo, error) {
 	if !pathWithinDir(realAssetsDir, resolved) {
 		return nil, nil, errAssetPathInvalid
 	}
-	f, err := root.Open(id)
+	f, err := root.OpenFile(id, assetOpenReadFlags, 0)
 	if err != nil {
 		return nil, nil, err
 	}
