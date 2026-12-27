@@ -120,14 +120,24 @@ def suggest_vectors(history,budget,bounds,seed=42,*,local_center=None,local_radi
     norm=lambda a:tuple((x-lo)/d for x,(lo,_),d in zip(a,bounds,span))
     def denorm(batch):
         # Keep six decimals unless they lose resolution or cross an axis bound.
-        axes = []
+        axes, raw_axes = [], []
         for j, ((lo, hi), d) in enumerate(zip(bounds, span)):
-            raw = [min(hi, max(lo, lo + d * x[j])) for x in batch]
+            lower, upper = lo, hi
+            if local_center is not None:
+                lower = max(lo, local_center[j] - local_radius * d)
+                upper = min(hi, local_center[j] + local_radius * d)
+            raw = [min(upper, max(lower, lo + d * x[j])) for x in batch]
             rounded = [round(v, 6) for v in raw]
-            if len(set(rounded)) < len(set(raw)) or any(v < lo or v > hi for v in rounded):
+            raw_axes.append(raw)
+            if (upper - lower <= 1e-6 or len(set(rounded)) < len(set(raw))
+                    or any(not lower <= r <= upper for r in rounded)):
                 axes.append(raw)
             else:
                 axes.append(rounded)
+        # A shared coordinate alone is not a repeated experiment.
+        seen = {tuple(row["x"]) for row in history}
+        if any(x in seen and x != raw for x, raw in zip(zip(*axes), zip(*raw_axes))):
+            axes = raw_axes
         return [list(x) for x in zip(*axes)]
     points={}
     for row in history:
