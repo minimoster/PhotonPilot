@@ -1,5 +1,6 @@
 import hashlib
 import io
+import json
 import os
 import signal
 import subprocess
@@ -27,6 +28,51 @@ class FakeClient:
 
 
 class WorkerProtocolTests(unittest.TestCase):
+    def test_completion_wire_limit(self):
+        limit = 25165824
+        run = {"id": "size", "execution_mode": "demo", "budget": {"timeout_seconds": 30}}
+        envelope = {"worker_id": "test-worker", "lease_token": "lease", "result": {"text": "光"}}
+        overhead = len(json.dumps(envelope, allow_nan=False).encode())
+        for delta, state in ((-1, "ok"), (0, "ok"), (1, "ok"), (1, "cancel"), (1, "expired")):
+            with self.subTest(delta=delta, state=state), tempfile.TemporaryDirectory() as directory:
+                client = Client("http://127.0.0.1", "test")
+                worker = Worker(client, "test-worker", "demo", Path(directory))
+                actions = []
+                sizes, errors = [], []
+                size = limit + delta
+
+                def respond(request, **kwargs):
+                    action = request.full_url.rsplit("/", 1)[-1]
+                    actions.append(action)
+                    if action == "events":
+                        job = next(Path(directory).rglob("job.json"))
+                        result = {"text": "光" + "x" * (size - overhead)}
+                        job.with_name("result.json").write_text(json.dumps({"result": result}), encoding="utf-8")
+                    if action == "heartbeat" and actions.count(action) == 2:
+                        if state == "cancel":
+                            return io.BytesIO(b'{"cancelled": true}')
+                        if state == "expired":
+                            raise APIError(409, "expired")
+                    if action == "complete":
+                        sizes.append(len(request.data))
+                    if action == "fail":
+                        errors.append(json.loads(request.data)["error"])
+                    return io.BytesIO(b'{"cancelled": false}')
+
+                with patch.object(client.opener, "open", side_effect=respond), \
+                     patch("photonpilot_worker.worker.start_job") as spawn, \
+                     patch("photonpilot_worker.worker.terminate_tree"):
+                    spawn.return_value.poll.return_value = spawn.return_value.returncode = 0
+                    worker.run_job(run, "lease")
+                expected = ["events", "heartbeat", "complete" if delta <= 0 else "heartbeat"]
+                if delta > 0 and state == "ok":
+                    expected.append("fail")
+                self.assertEqual(actions, expected)
+                self.assertEqual(sizes, [size] if delta <= 0 else [])
+                message = f"Completion request too large ({size} bytes, limit {limit} bytes)"
+                self.assertEqual(errors, [message] if "fail" in expected else [])
+
+
     def test_artifact_upload_lease(self):
         run = {"id": "run_upload", "execution_mode": "demo", "spec": {"version": "2.0"},
                "budget": {"timeout_seconds": 30}}
