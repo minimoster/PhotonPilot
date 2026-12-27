@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, BookOpen, Check, Download, FileChartColumn, Focus, FolderPlus, GitBranch, GitCompareArrows, Grid2X2, LoaderCircle, Moon, Network, PanelLeft, PanelRightOpen, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, Sparkles, Sun, Upload, Waves, Wifi, WifiOff, X } from 'lucide-react';
 import { api, APIError, download, post } from './api';
-import type { ArtifactRef, Asset, CreateRun, Project, Run, RuntimeStatus, Spec, WorkerStatus } from './types';
-import { ENGINE_META, isActive, isPending, isSpecV2, statusNames, workerSupportsEngine } from './types';
+import type { ArtifactRef, Asset, CreateRun, EngineID, ExecutionMode, Metric, Project, Run, RuntimeStatus, Spec, Spectrum, WorkerStatus } from './types';
+import { asText, engineShortLabel, isActive, isPending, isSpecV2, normalizedProvenance, objectItems, statusNames, workerSupportsEngine } from './types';
 import ExperimentCanvas from './components/ExperimentCanvas';
 import type { CanvasTab } from './components/ExperimentCanvas';
 import ExperimentTree from './components/ExperimentTree';
@@ -88,6 +88,15 @@ export async function applyCancellation(
 
 export function isLatestGlobalLoad(requestSeq: number, latestSeq: number): boolean {
   return requestSeq === latestSeq;
+}
+
+export function formatStatusSource(run?: Pick<Run, 'result'>, mode: ExecutionMode = 'demo', activeEngine?: EngineID): string {
+  if (run?.result) {
+    const provenance = normalizedProvenance(run.result.provenance);
+    return provenance ? provenance.toUpperCase() : 'UNKNOWN PROVENANCE';
+  }
+  if (activeEngine) return `LUMERICAL ${engineShortLabel(activeEngine)}`;
+  return mode === 'demo' ? 'DEMO WORKSPACE' : 'LUMERICAL FDTD';
 }
 
 export default function App() {
@@ -202,9 +211,10 @@ export default function App() {
   useEffect(() => { setSelectedWidths([]); setCornerNm(0); }, [selectedRun?.id]);
   useEffect(() => {
     if (isSpecV2(selectedRun?.spec)) return;
-    const widths = selectedRun?.spec?.widths_um || selectedRun?.result?.metrics?.map(metric => metric.width_um) || [];
+    const widths = Array.isArray(selectedRun?.spec?.widths_um) ? selectedRun.spec.widths_um : objectItems<Metric>(selectedRun?.result?.metrics).map(metric => metric.width_um);
     setSelectedWidths(previous => previous.filter(width => widths.some(candidate => Math.abs(candidate - width) < 1e-5)));
-    const corners = selectedRun?.result?.spectra?.map(spectrum => spectrum.corner_nm) || [0];
+    const rawCorners = objectItems<Spectrum>(selectedRun?.result?.spectra).map(spectrum => spectrum.corner_nm);
+    const corners = rawCorners.length ? rawCorners : [0];
     setCornerNm(previous => corners.includes(previous) ? previous : 0);
   }, [selectedRun?.spec, selectedRun?.result]);
 
@@ -306,8 +316,8 @@ export default function App() {
   const derive = () => {
     if (selectedRun?.spec && isSpecV2(selectedRun.spec)) {
       iterate(
-        `基于运行 ${selectedRun.id}（${ENGINE_META[selectedRun.spec.engine].shortLabel} / ${selectedRun.spec.device_pack}）继续优化候选参数或修正仿真设置，请生成下一轮待审计划。`,
-        { parent: selectedRun, specVersion: '2.0', engine: selectedRun.spec.engine, devicePack: selectedRun.spec.device_pack, upstreamArtifacts: selectedRun.result?.produced_artifacts },
+        `基于运行 ${selectedRun.id}（${engineShortLabel(selectedRun.spec.engine)} / ${selectedRun.spec.device_pack}）继续优化候选参数或修正仿真设置，请生成下一轮待审计划。`,
+        { parent: selectedRun, specVersion: '2.0', engine: selectedRun.spec.engine, devicePack: selectedRun.spec.device_pack, upstreamArtifacts: objectItems<ArtifactRef>(selectedRun.result?.produced_artifacts) },
       );
       return;
     }
@@ -446,18 +456,18 @@ export default function App() {
     { id: 'token', label: '配置控制面访问令牌', group: '设置', icon: Settings2, run: () => setDialog('token') },
     { id: 'refresh', label: '刷新工作台数据', group: '设置', icon: RefreshCw, run: refresh },
     { id: 'guide', label: '打开使用指南', group: '设置', icon: BookOpen, run: () => setDialog('guide') },
-    ...projects.map(item => ({ id: 'project-' + item.id, label: item.name, detail: item.description, group: '项目', icon: FolderPlus, run: () => selectProject(item.id) })),
-    ...runs.map(item => ({ id: 'run-' + item.id, label: item.title, detail: statusNames[item.status] + ' · ' + formatTime(item.created_at, true), group: '本项目实验', icon: GitBranch, run: () => selectRun(item.id) })),
+    ...projects.map(item => ({ id: 'project-' + asText(item.id), label: asText(item.name), detail: asText(item.description), group: '项目', icon: FolderPlus, run: () => selectProject(item.id) })),
+    ...runs.map(item => ({ id: 'run-' + asText(item.id), label: asText(item.title), detail: (statusNames[item.status] ?? asText(item.status)) + ' · ' + formatTime(asText(item.created_at), true), group: '本项目实验', icon: GitBranch, run: () => selectRun(item.id) })),
   ], [selectedRun, runs, compareRun, busy, connected, theme, narrow, treeOpen, piOpen, projects, selectedWidths, project]);
 
-  const envLabel = activeEngine ? ENGINE_META[activeEngine].shortLabel : mode === 'demo' ? 'DEMO' : 'FDTD';
+  const envLabel = activeEngine ? engineShortLabel(activeEngine) : mode === 'demo' ? 'DEMO' : 'FDTD';
 
   return <div className={'lab-app' + (!treeOpen ? ' tree-collapsed' : '') + (!piOpen ? ' pi-collapsed' : '')} data-theme={theme}>
     <header className="lab-toolbar">
       <button ref={treeToggle} className="icon-button tree-toggle" onClick={toggleTree} aria-label={treeOpen ? '收起实验谱系' : '打开实验谱系'} aria-expanded={treeOpen}><PanelLeft size={17} /></button>
       <div className="lab-brand"><Waves size={23} /><strong>PhotonPilot</strong></div>
       <span className="toolbar-divider" />
-      <div className="toolbar-context"><span>{project?.name || '光子实验工作台'}</span>{selectedRun && <><ChevronSeparator /><strong title={selectedRun.title}>{selectedRun.title}</strong></>}</div>
+      <div className="toolbar-context"><span>{asText(project?.name) || '光子实验工作台'}</span>{selectedRun && <><ChevronSeparator /><strong title={asText(selectedRun.title)}>{asText(selectedRun.title)}</strong></>}</div>
       <nav className="lab-view-switch" role="tablist" aria-label="实验画布视图">
         {canvasViews.map((view, index) => <button key={view.id} id={'lab-view-' + view.id} role="tab" aria-selected={screen === 'run' && tab === view.id} aria-controls="lab-canvas-panel" tabIndex={tab === view.id ? 0 : -1} onClick={() => { setScreen('run'); setTab(view.id); }} onKeyDown={event => {
           let next = index;
@@ -515,10 +525,10 @@ export default function App() {
     <footer className="lab-statusbar">
       <button className={'status-connection' + (connected ? ' online' : '')} onClick={() => setDialog('token')}>{connected ? <Wifi size={11} /> : <WifiOff size={11} />}<span>{connected ? '控制面已连接' : '控制面未连接'}</span></button>
       <span className="status-separator" />
-      <span className="status-current">{screen === 'audit' ? '光谱复核' : selectedRun ? statusNames[selectedRun.status] + (selectedRun.spec ? ' · ' + selectedRun.spec.max_trials + ' 个工况' : '') : '等待新实验'}</span>
+      <span className="status-current">{screen === 'audit' ? '光谱复核' : selectedRun ? (statusNames[selectedRun.status] ?? asText(selectedRun.status)) + (selectedRun.spec ? ' · ' + selectedRun.spec.max_trials + ' 个工况' : '') : '等待新实验'}</span>
       <span className="statusbar-spacer" />
       <span className="project-running"><Activity size={11} />本项目 {runningCount} 运行 · {reviewCount} 待确认</span>
-      <span className="status-source">{selectedRun?.result ? selectedRun.result.provenance.toUpperCase() : activeEngine ? `LUMERICAL ${ENGINE_META[activeEngine].shortLabel}` : mode === 'demo' ? 'DEMO WORKSPACE' : 'LUMERICAL FDTD'}</span>
+      <span className="status-source">{formatStatusSource(selectedRun, mode, activeEngine)}</span>
       <button className="status-help" onClick={() => setDialog('guide')}>帮助</button>
       {compareRun && <button className="status-help exit-comparison" onClick={() => setCompareID('')}>退出比较</button>}
     </footer>

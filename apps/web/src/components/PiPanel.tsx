@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, Bot, Check, ChevronDown, CircleDashed, Cpu, GitBranch, Info, Layers, LoaderCircle, Paperclip, PanelRightClose, Send, SlidersHorizontal, Sparkles, Square, UserRound, X } from 'lucide-react';
 import type { ArtifactRef, Asset, CreateRun, DevicePackID, EngineID, Run, RunEvent, RuntimeStatus, Spec, StackID, WorkerStatus, Workflow } from '../types';
-import { ALL_DEVICE_PACKS, ALL_ENGINES, assetMatchesEngine, DEVICE_PACK_FAMILIES, ENGINE_META, isPending, isSpecV2, runtimeNames, STACK_LABELS, workerSupportsEngine, workflowNames } from '../types';
+import { ALL_DEVICE_PACKS, ALL_ENGINES, asText, assetMatchesEngine, DEVICE_PACK_FAMILIES, ENGINE_META, engineShortLabel, isPending, isSpecV2, normalizedProvenance, objectItems, runtimeNames, STACK_LABELS, stringItems, workerSupportsEngine, workflowNames } from '../types';
 import { exampleRequest } from './Dialogs';
 import { formatTime, StatusBadge } from './RunStatus';
 import SpecReview, { PlanSummary } from './SpecReview';
@@ -54,11 +54,14 @@ const eventTitles: Record<string, string> = {
   cancelled: '任务已取消',
 };
 
-function provenanceLabel(provenance: string): string {
-  if (provenance === 'analytic-demo') return '解析演示结果 (analytic-demo)';
-  if (provenance === 'compact-physics-l0') return '紧凑模型 L0 演示';
-  if (provenance === 'l1-fdms-tmm' || provenance === 'open-numerical') return '开源 L1 数值结果';
-  return 'Lumerical 原生结果';
+function provenanceLabel(provenance?: unknown): string {
+  const prov = normalizedProvenance(provenance);
+  if (!prov) return '来源未记录';
+  if (prov === 'analytic-demo') return '解析演示结果 (analytic-demo)';
+  if (prov === 'compact-physics-l0') return '紧凑模型 L0 演示';
+  if (prov === 'l1-fdms-tmm' || prov === 'open-numerical') return '开源 L1 数值结果';
+  if (prov === 'lumerical') return 'Lumerical 原生结果';
+  return `结果来源 (${prov})`;
 }
 
 export interface ComposerSeedPatch {
@@ -233,7 +236,7 @@ export default function PiPanel(props: Props) {
     if (specVersion === '2.0' && effectiveSourceMode === 'uploaded_asset') {
       return executionMode === 'lumerical' ? props.assets.filter(a => assetMatchesEngine(a, engine)) : props.assets;
     }
-    return executionMode === 'lumerical' ? props.assets.filter(a => a.kind === 'fsp' || a.name.toLowerCase().endsWith('.fsp')) : props.assets;
+    return executionMode === 'lumerical' ? props.assets.filter(a => a.kind === 'fsp' || asText(a.name).toLowerCase().endsWith('.fsp')) : props.assets;
   }, [props.assets, specVersion, effectiveSourceMode, executionMode, engine]);
 
   const requiresAsset = executionMode === 'lumerical' && (specVersion === '1.0' || effectiveSourceMode === 'uploaded_asset');
@@ -363,7 +366,7 @@ export default function PiPanel(props: Props) {
   };
 
   const runBadgeText = run?.spec && isSpecV2(run.spec)
-    ? `${ENGINE_META[run.spec.engine].shortLabel} · ${run.execution_mode === 'demo' ? 'DEMO' : 'NATIVE'}`
+    ? `${engineShortLabel(run.spec.engine)} · ${run.execution_mode === 'demo' ? 'DEMO' : 'NATIVE'}`
     : run?.execution_mode === 'demo' ? 'DEMO' : 'FDTD';
 
   return <aside className="pi-panel" hidden={props.hidden} aria-label="Pi 实验规划与结果解析">
@@ -398,8 +401,8 @@ export default function PiPanel(props: Props) {
         <div className="pi-message">
           <span className="message-avatar user"><UserRound size={16} /></span>
           <div>
-            <header><strong>我</strong><time>{formatTime(run.created_at)}</time></header>
-            <div className="user-message">{run.request.length > 500 ? <details><summary>{run.request.slice(0, 180)}…</summary><p>{run.request}</p></details> : run.request}</div>
+            <header><strong>我</strong><time>{formatTime(asText(run.created_at))}</time></header>
+            <div className="user-message">{(() => { const req = asText(run.request); return req.length > 500 ? <details><summary>{req.slice(0, 180)}…</summary><p>{req}</p></details> : req; })()}</div>
           </div>
         </div>
         <div className="pi-message">
@@ -421,7 +424,7 @@ export default function PiPanel(props: Props) {
             </p>
           </div>
         </div>
-        {run.error && <div className="form-error run-error" role="alert">{run.error}</div>}
+        {asText(run.error) && <div className="form-error run-error" role="alert">{asText(run.error)}</div>}
         {run.status === 'awaiting_review' && run.spec ? (
           <SpecReview
             key={run.id}
@@ -435,12 +438,12 @@ export default function PiPanel(props: Props) {
         ) : <>
           <div className="pi-run-state">
             <StatusBadge status={run.status} />
-            <span>{run.spec ? `${run.spec.max_trials} 个工况 · v${run.spec.version}` : `预算 ${run.budget.max_trials} 个工况`}</span>
+            <span>{run.spec ? `${run.spec.max_trials} 个工况 · v${asText(run.spec.version)}` : `预算 ${run.budget.max_trials} 个工况`}</span>
           </div>
           {run.spec && <details className="pi-details readonly-plan">
-            <summary>实验计划 <span>v{run.spec.version} · 只读</span></summary>
+            <summary>实验计划 <span>v{asText(run.spec.version)} · 只读</span></summary>
             <PlanSummary spec={run.spec} />
-            {!!run.spec.assumptions?.length && <ul className="assumption-list">{run.spec.assumptions.map((item, index) => <li key={index}>{item}</li>)}</ul>}
+            {!!stringItems(run.spec.assumptions).length && <ul className="assumption-list">{stringItems(run.spec.assumptions).map((item, index) => <li key={index}>{item}</li>)}</ul>}
             <details className="raw-spec"><summary>查看完整规范 JSON</summary><pre>{JSON.stringify(run.spec, null, 2)}</pre></details>
           </details>}
           {run.result && <div className="pi-result-note">
@@ -451,14 +454,14 @@ export default function PiPanel(props: Props) {
                 {run.result.physics_status === 'physically_invalid' ? 'PHYSICALLY INVALID' : run.result.validation_status === 'demo_only' ? 'DEMO ONLY' : 'NEEDS REVIEW'}
               </span>
             </header>
-            <p>{run.result.summary}</p>
+            {asText(run.result.summary) && <p>{asText(run.result.summary)}</p>}
             <button
               className="button button-small"
               onClick={() => {
                 if (isSpecV2(run.spec)) {
                   props.onIterate(
-                    `基于运行 ${run.id}（${ENGINE_META[run.spec.engine].shortLabel} / ${run.spec.device_pack}）的已归档结果与门禁状态，继续优化候选参数或修正仿真设置，请给出待审计划。`,
-                    { parent: run, specVersion: '2.0', engine: run.spec.engine, devicePack: run.spec.device_pack, upstreamArtifacts: run.result?.produced_artifacts },
+                    `基于运行 ${run.id}（${engineShortLabel(run.spec.engine)} / ${run.spec.device_pack}）的已归档结果与门禁状态，继续优化候选参数或修正仿真设置，请给出待审计划。`,
+                    { parent: run, specVersion: '2.0', engine: run.spec.engine, devicePack: run.spec.device_pack, upstreamArtifacts: objectItems<ArtifactRef>(run.result?.produced_artifacts) },
                   );
                 } else {
                   props.onIterate('基于当前实验结果，继续优化候选臂宽，降低工艺偏差引起的 ER 变化。', { parent: run, specVersion: '1.0' });
@@ -472,14 +475,17 @@ export default function PiPanel(props: Props) {
         <details className="pi-details event-details" open={run.status === 'failed'}>
           <summary>执行事件 <span>{events.length}</span><i className={'stream-dot' + (props.eventsConnected ? ' online' : '')} /></summary>
           <div className="event-list">
-            {events.length ? events.map(event => <div className={'event-item event-' + event.type} key={event.id}>
+            {events.length ? events.map((event, idx) => {
+              const evType = asText(event.type);
+              return <div className={'event-item event-' + evType} key={event.id ?? idx}>
               <CircleDashed size={11} />
               <div>
-                <header><strong>{eventTitles[event.type] || event.type}</strong><time>{formatTime(event.created_at)}</time></header>
-                <p>{event.message}</p>
+                <header><strong>{eventTitles[evType] || evType}</strong><time>{formatTime(asText(event.created_at))}</time></header>
+                <p>{asText(event.message)}</p>
                 {event.data != null && <details className="event-data"><summary>事件数据</summary><pre>{JSON.stringify(event.data, null, 2)}</pre></details>}
               </div>
-            </div>) : <p className="empty-copy">正在连接执行记录…</p>}
+            </div>;
+            }) : <p className="empty-copy">正在连接执行记录…</p>}
           </div>
           <div className="event-stream-label">{props.eventsFinished ? '记录已归档' : props.eventsConnected ? '实时事件流' : '正在连接事件流'}</div>
         </details>
@@ -489,13 +495,17 @@ export default function PiPanel(props: Props) {
     <form className="pi-composer" onSubmit={event => void submit(event)}>
       {parent && <div className="composer-parent">
         <GitBranch size={12} />
-        <span title={parent.title}>派生自：{parent.title} ({parent.id})</span>
+        <span title={asText(parent.title)}>派生自：{asText(parent.title)} ({asText(parent.id)})</span>
         <button type="button" className="icon-button" onClick={() => { markDraftChanged(); setParent(undefined); setUpstreamRefs([]); }} aria-label="移除父实验关联"><X size={12} /></button>
       </div>}
-      {upstreamRefs.length > 0 && <div className="composer-upstream-chips">
-        {upstreamRefs.map(art => <span key={art.asset_id} className="sha-chip" title={art.sha256 || art.asset_id}>
-          {art.role} · {art.asset_id.slice(0, 12)}{art.sha256 ? ` · ${art.sha256.slice(0, 8)}` : ''}
-        </span>)}
+      {objectItems<ArtifactRef>(upstreamRefs).length > 0 && <div className="composer-upstream-chips">
+        {objectItems<ArtifactRef>(upstreamRefs).map((art, idx) => {
+          const assetId = asText(art.asset_id);
+          const sha = asText(art.sha256);
+          return <span key={assetId || idx} className="sha-chip" title={sha || assetId}>
+            {asText(art.role)} · {assetId.slice(0, 12)}{sha ? ` · ${sha.slice(0, 8)}` : ''}
+          </span>;
+        })}
       </div>}
       {parent && runtime === 'pi' && <p className="composer-source-note">Pi 将读取父实验的已归档指标与物理门禁状态，进行两级诊断后再生成待审计划。</p>}
 

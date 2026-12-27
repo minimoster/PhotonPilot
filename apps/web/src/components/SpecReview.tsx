@@ -1,14 +1,24 @@
 import { useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, CircleDashed, ClipboardCheck, Cpu, FileCode2, LockKeyhole, Pencil, Play, Plus, Trash2, TriangleAlert, Undo2 } from 'lucide-react';
 import {
+  asText,
   ENGINE_META,
+  engineShortLabel,
+  isRecord,
   isSpecV2,
+  normalizedProvenance,
+  objectItems,
+  recordEntries,
   STACK_LABELS,
   statusNames,
+  validGateIds,
   workerSupportsEngine,
+  type ArtifactRef,
+  type CandidateResult,
   type CandidateTuple,
   type CornerDef,
   type GoalV2,
+  type Metric,
   type ParameterDef,
   type ParentEvidence,
   type Run,
@@ -43,31 +53,40 @@ function reviewedSpec(original: Spec, fields: Fields, budget: number): { spec?: 
 
 export function PlanSummary({ spec }: { spec: Spec }) {
   if (isSpecV2(spec)) {
-    const src = spec.project_source;
-    const sourceText = src.mode === 'uploaded_asset'
-      ? `上传工程 ${src.asset_id}`
-      : `${src.builder_id}${src.stack_id ? ' · ' + (STACK_LABELS[src.stack_id] || src.stack_id) : ''}`;
-    const settingsEntries = Object.entries(spec.solver_settings ?? {}).filter(([, v]) => v !== undefined && v !== '');
+    const src = isRecord(spec.project_source) ? spec.project_source : undefined;
+    const sourceText = src?.mode === 'uploaded_asset'
+      ? `上传工程 ${asText(src.asset_id)}`
+      : `${asText(src?.builder_id, '—')}${typeof src?.stack_id === 'string' && src.stack_id ? ' · ' + (STACK_LABELS[src.stack_id as keyof typeof STACK_LABELS] || src.stack_id) : ''}`;
+    const settingsEntries = Object.entries(recordEntries(spec.solver_settings)).filter(([, v]) => v !== undefined && v !== '');
+    const params = objectItems<ParameterDef>(spec.parameters);
+    const cands = objectItems<CandidateTuple>(spec.candidates);
+    const corners = objectItems<CornerDef>(spec.corners);
+    const goals = objectItems<GoalV2>(spec.goals_v2);
+    const upstream = objectItems<ArtifactRef>(spec.upstream_artifacts);
     return <dl className="plan-summary">
-      <div><dt>求解引擎</dt><dd>{ENGINE_META[spec.engine].label}</dd></div>
-      <div><dt>器件包</dt><dd>{spec.device_pack}</dd></div>
+      <div><dt>求解引擎</dt><dd>{ENGINE_META[spec.engine]?.label ?? asText(spec.engine, 'v2')}</dd></div>
+      <div><dt>器件包</dt><dd>{asText(spec.device_pack)}</dd></div>
       <div><dt>工程来源</dt><dd>{sourceText}</dd></div>
       {spec.wavelength_nm && <div><dt>波长网格</dt><dd>{spec.wavelength_nm.start}–{spec.wavelength_nm.stop}<small>nm</small> · {spec.wavelength_nm.points} 点</dd></div>}
-      <div><dt>参数 / 候选</dt><dd>{spec.parameters.map(p => `${p.name}(${p.unit})`).join(', ')} · {spec.candidates.length} 组</dd></div>
-      <div><dt>工况数量</dt><dd>{spec.candidates.length} × {spec.corners.length} = {spec.max_trials}{spec.fidelity_tier ? ` · ${spec.fidelity_tier}` : ''}</dd></div>
-      <div><dt>工艺角点</dt><dd>{spec.corners.map(c => c.id).join(' / ')}</dd></div>
+      <div><dt>参数 / 候选</dt><dd>{params.map(p => `${asText(p.name)}(${asText(p.unit)})`).join(', ')} · {cands.length} 组</dd></div>
+      <div><dt>工况数量</dt><dd>{cands.length} × {corners.length} = {spec.max_trials}{asText(spec.fidelity_tier) ? ` · ${asText(spec.fidelity_tier)}` : ''}</dd></div>
+      <div><dt>工艺角点</dt><dd>{corners.map(c => asText(c.id)).join(' / ')}</dd></div>
       {settingsEntries.length > 0 && <div><dt>求解器设置</dt><dd>{settingsEntries.map(([k, v]) => `${k}=${v}`).join(' · ')}</dd></div>}
-      <div><dt>性能目标</dt><dd>{spec.goals_v2.map(g => `${g.metric} ${g.comparator === 'lte' ? '≤' : '≥'} ${g.threshold}${g.unit ? ' ' + g.unit : ''}`).join(' · ')}</dd></div>
-      {!!spec.upstream_artifacts?.length && <div><dt>上游产物</dt><dd className="sha-list">{spec.upstream_artifacts.map(a => <span key={a.asset_id} className="sha-chip" title={a.sha256 || a.asset_id}>{a.role} · {a.asset_id.slice(0, 10)}{a.sha256 ? ` · ${a.sha256.slice(0, 8)}` : ''}</span>)}</dd></div>}
+      <div><dt>性能目标</dt><dd>{goals.map(g => `${asText(g.metric)} ${g.comparator === 'lte' ? '≤' : '≥'} ${g.threshold}${asText(g.unit) ? ' ' + asText(g.unit) : ''}`).join(' · ')}</dd></div>
+      {!!upstream.length && <div><dt>上游产物</dt><dd className="sha-list">{upstream.map((a, idx) => {
+        const assetId = asText(a.asset_id);
+        const sha = asText(a.sha256);
+        return <span key={assetId || idx} className="sha-chip" title={sha || assetId}>{asText(a.role)} · {assetId.slice(0, 10)}{sha ? ` · ${sha.slice(0, 8)}` : ''}</span>;
+      })}</dd></div>}
     </dl>;
   }
   return <dl className="plan-summary">
-    <div><dt>波长范围</dt><dd>{spec.wavelength_nm.start}–{spec.wavelength_nm.stop}<small>nm</small></dd></div>
-    <div><dt>臂宽候选</dt><dd>{spec.widths_um.join(' / ')}<small>μm</small></dd></div>
+    <div><dt>波长范围</dt><dd>{spec.wavelength_nm?.start}–{spec.wavelength_nm?.stop}<small>nm</small></dd></div>
+    <div><dt>臂宽候选</dt><dd>{(Array.isArray(spec.widths_um) ? spec.widths_um : []).join(' / ')}<small>μm</small></dd></div>
     <div><dt>干涉臂长</dt><dd>{spec.arm_length_um}<small>μm</small></dd></div>
-    <div><dt>模式 / 偏差</dt><dd>{spec.input_mode} · ±{spec.width_error_nm}<small>nm</small></dd></div>
-    <div><dt>工况数量</dt><dd>{spec.widths_um.length} × 3 = {spec.max_trials}</dd></div>
-    <div><dt>驱动方式</dt><dd>{spec.drive_policy === 'fixed_nominal' ? '固定名义驱动' : spec.drive_policy}</dd></div>
+    <div><dt>模式 / 偏差</dt><dd>{asText(spec.input_mode)} · ±{spec.width_error_nm}<small>nm</small></dd></div>
+    <div><dt>工况数量</dt><dd>{(Array.isArray(spec.widths_um) ? spec.widths_um : []).length} × 3 = {spec.max_trials}</dd></div>
+    <div><dt>驱动方式</dt><dd>{spec.drive_policy === 'fixed_nominal' ? '固定名义驱动' : asText(spec.drive_policy)}</dd></div>
     <div><dt>性能目标</dt><dd>ER ≥ {spec.goals.nominal_er_db}<small>dB</small></dd></div>
     <div><dt>变化 / 插损</dt><dd>ΔER ≤ {spec.goals.max_delta_er_db} · IL ≤ {spec.goals.max_il_db}<small>dB</small></dd></div>
   </dl>;
@@ -95,37 +114,48 @@ function PlanNoteCard({ summary }: { summary: string }) {
 }
 
 export function ParentResult({ evidence }: { evidence: ParentEvidence }) {
+  const fmtMetric = (value: unknown, digits = 2) => typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '—';
   if (evidence.engine || evidence.candidate_results) {
-    const rows = evidence.candidate_results ?? [];
-    const keys = [...new Set(rows.flatMap(r => Object.keys(r.metrics_map)))].slice(0, 4);
+    const rows = objectItems<CandidateResult>(evidence.candidate_results);
+    const keys = [...new Set(rows.flatMap(r => Object.keys(recordEntries(r.metrics_map))))].slice(0, 4);
+    const prov = normalizedProvenance(evidence.provenance);
+    const metaLine = [prov, asText(evidence.validation_status)].filter(Boolean).join(' · ');
     return <details className="pi-details parent-result">
       <summary>父实验依据 (v2) <span>{rows.length ? `${rows.length} 条试验行` : '派生时无指标'}</span></summary>
-      <p><code>{evidence.run_id}</code> · {statusNames[evidence.status]} · {evidence.engine ? ENGINE_META[evidence.engine].shortLabel : '—'} / {evidence.device_pack || '—'}</p>
-      {evidence.provenance && <p>{evidence.provenance} · {evidence.validation_status}</p>}
+      <p><code>{asText(evidence.run_id, '—')}</code> · {statusNames[evidence.status] ?? asText(evidence.status)} · {evidence.engine ? engineShortLabel(evidence.engine) : '—'} / {asText(evidence.device_pack) || '—'}</p>
+      {metaLine && <p>{metaLine}</p>}
       {rows.length > 0 ? <div className="parent-metrics"><table aria-label="父实验 v2 候选指标">
         <thead><tr><th>候选</th><th>角点</th>{keys.map(k => <th key={k}>{k}</th>)}<th>门禁</th></tr></thead>
-        <tbody>{rows.map(row => <tr key={`${row.candidate_id}-${row.corner_id}`}>
-          <th scope="row">{row.candidate_id}</th>
-          <td>{row.corner_id}</td>
-          {keys.map(k => <td key={k}>{Number.isFinite(row.metrics_map[k]) ? row.metrics_map[k].toFixed(3) : '—'}</td>)}
-          <td>{row.failed_gates.length ? `否决(${row.failed_gates.length})` : row.numeric_passes ? '数值达标' : '未达标'}</td>
-        </tr>)}</tbody>
+        <tbody>{rows.map((row, idx) => {
+          const rm = recordEntries<number>(row.metrics_map);
+          const failedGates = validGateIds(row.failed_gates);
+          const candId = asText(row.candidate_id, '—');
+          const cornerId = asText(row.corner_id, '—');
+          return <tr key={`${asText(row.candidate_id) || idx}-${asText(row.corner_id)}`}>
+            <th scope="row">{candId}</th>
+            <td>{cornerId}</td>
+            {keys.map(k => <td key={k}>{fmtMetric(rm[k], 3)}</td>)}
+            <td>{failedGates.length ? `否决(${failedGates.length})` : row.numeric_passes ? '数值达标' : '未达标'}</td>
+          </tr>;
+        })}</tbody>
       </table></div> : <p>创建此计划时，父实验没有已归档的候选指标。</p>}
     </details>;
   }
   const { result, conditions } = evidence;
+  const v1Result = isRecord(result) ? result : undefined;
+  const v1Metrics = objectItems<Metric>(v1Result?.metrics);
   return <details className="pi-details parent-result">
-    <summary>父实验依据 <span>{result ? result.metrics.length + ' 个候选宽度' : '派生时无指标'}</span></summary>
-    <p><code>{evidence.run_id}</code> · {statusNames[evidence.status]}</p>
-    {conditions && <>
+    <summary>父实验依据 <span>{v1Result ? v1Metrics.length + ' 个候选宽度' : '派生时无指标'}</span></summary>
+    <p><code>{asText(evidence.run_id, '—')}</code> · {statusNames[evidence.status] ?? asText(evidence.status)}</p>
+    {isRecord(conditions) && isRecord(conditions.wavelength_nm) && isRecord(conditions.goals) && <>
       <p>{conditions.wavelength_nm.start}–{conditions.wavelength_nm.stop} nm（{conditions.wavelength_nm.points} 点） · 臂长 {conditions.arm_length_um} μm · 单臂偏差 ±{conditions.width_error_nm} nm</p>
       <p>父实验门槛（dB）　对比度 ≥ {conditions.goals.nominal_er_db}，变化 ≤ {conditions.goals.max_delta_er_db}，IL ≤ {conditions.goals.max_il_db}</p>
     </>}
-    {result ? <>
-      <p>{result.provenance} · {result.validation_status}</p>
+    {v1Result ? <>
+      <p>{normalizedProvenance(v1Result.provenance) ?? '来源未记录'} · {asText(v1Result.validation_status) || '状态未记录'}</p>
       <div className="parent-metrics"><table aria-label="父实验候选指标">
         <thead><tr><th>宽度 μm</th><th>最低对比度</th><th>最大变化</th><th>最大 IL</th><th>达标</th></tr></thead>
-        <tbody>{result.metrics.map(m => <tr key={m.width_um}><th scope="row">{m.width_um}</th><td>{m.er_min_db.toFixed(2)}</td><td>{m.er_change_max_db.toFixed(2)}</td><td>{m.il_max_db.toFixed(2)}</td><td>{m.passes ? '是' : '否'}</td></tr>)}</tbody>
+        <tbody>{v1Metrics.map((m, idx) => <tr key={typeof m.width_um === 'number' ? m.width_um : idx}><th scope="row">{typeof m.width_um === 'number' && Number.isFinite(m.width_um) ? m.width_um : '—'}</th><td>{fmtMetric(m.er_min_db)}</td><td>{fmtMetric(m.er_change_max_db)}</td><td>{fmtMetric(m.il_max_db)}</td><td>{m.passes ? '是' : '否'}</td></tr>)}</tbody>
       </table></div>
     </> : <p>创建此计划时，父实验没有已归档的候选指标。</p>}
   </details>;
@@ -142,7 +172,7 @@ function cleanSolverSettings(ss?: SolverSettings): SolverSettings | undefined {
   if (ss.simulation_time_fs !== undefined && Number.isFinite(ss.simulation_time_fs)) out.simulation_time_fs = ss.simulation_time_fs;
   if (ss.auto_shutoff_min !== undefined && Number.isFinite(ss.auto_shutoff_min)) out.auto_shutoff_min = ss.auto_shutoff_min;
   if (ss.num_modes !== undefined && Number.isFinite(ss.num_modes)) out.num_modes = ss.num_modes;
-  if (ss.boundary_condition && ss.boundary_condition.trim()) out.boundary_condition = ss.boundary_condition.trim();
+  if (typeof ss.boundary_condition === 'string' && ss.boundary_condition.trim()) out.boundary_condition = ss.boundary_condition.trim();
   return Object.keys(out).length ? out : undefined;
 }
 
@@ -425,16 +455,20 @@ function SpecReviewV2({ run, planSummary, workers, busy, connected, onApprove }:
           </div>)}</div>
         </fieldset>
 
-        {!!draft.upstream_artifacts?.length && <fieldset className="v2-section">
-          <legend><FileCode2 size={12} /> 上游产物 SHA-256 锁定 ({draft.upstream_artifacts.length})</legend>
-          <div className="sha-list">{draft.upstream_artifacts.map(a => <span key={a.asset_id} className="sha-chip" title={a.sha256 || a.asset_id}>
-            <strong>{a.role}</strong> · {a.asset_id}{a.sha256 ? ` · ${a.sha256.slice(0, 12)}` : ''}
-          </span>)}</div>
+        {!!objectItems<ArtifactRef>(draft.upstream_artifacts).length && <fieldset className="v2-section">
+          <legend><FileCode2 size={12} /> 上游产物 SHA-256 锁定 ({objectItems<ArtifactRef>(draft.upstream_artifacts).length})</legend>
+          <div className="sha-list">{objectItems<ArtifactRef>(draft.upstream_artifacts).map((a, idx) => {
+            const assetId = asText(a.asset_id);
+            const sha = asText(a.sha256);
+            return <span key={assetId || idx} className="sha-chip" title={sha || assetId}>
+              <strong>{asText(a.role)}</strong> · {assetId}{sha ? ` · ${sha.slice(0, 12)}` : ''}
+            </span>;
+          })}</div>
         </fieldset>}
 
         <div className="plan-fixed">
           <LockKeyhole size={12} />
-          <span>{ENGINE_META[original.engine].shortLabel} · {original.device_pack} · {original.execution_mode === 'demo' ? '离线/开源模型' : 'Lumerical 原生'}<br />执行模式与已授权源工程不可在审核阶段修改。</span>
+          <span>{engineShortLabel(original.engine)} · {asText(original.device_pack)} · {original.execution_mode === 'demo' ? '离线/开源模型' : 'Lumerical 原生'}<br />执行模式与已授权源工程不可在审核阶段修改。</span>
         </div>
         {edited && <button className="text-button" type="button" onClick={() => { setDraft(cloneSpecV2(original)); setSubmitError(''); }}><Undo2 size={12} />恢复原始计划</button>}
       </div> : <PlanSummary spec={normalizedDraft as unknown as Spec} />}
@@ -443,7 +477,7 @@ function SpecReviewV2({ run, planSummary, workers, busy, connected, onApprove }:
     <section className="preflight-card">
       <header><h3>执行前检查 <span>Spec v2 预检</span></h3></header>
       <div><ClipboardCheck size={14} /><span>边界与预算</span><strong className={validation.valid ? 'success-text' : 'warning-text'}>{validation.valid ? (edited ? '待服务端复核' : '已校验') : `${validation.errors.length} 项待修正`}</strong></div>
-      <div><Cpu size={14} /><span>匹配 {ENGINE_META[normalizedDraft.engine].shortLabel} 执行器</span><strong className={compatibleWorkers.length ? 'success-text' : 'muted'}>{compatibleWorkers.length ? `${compatibleWorkers.length} 个在线` : '暂无在线'}</strong></div>
+      <div><Cpu size={14} /><span>匹配 {engineShortLabel(normalizedDraft.engine)} 执行器</span><strong className={compatibleWorkers.length ? 'success-text' : 'muted'}>{compatibleWorkers.length ? `${compatibleWorkers.length} 个在线` : '暂无在线'}</strong></div>
       <p>
         预计工况：{draft.candidates.length} 候选 × {draft.corners.length} 角点 = {validation.trials} / {run.budget.max_trials}
         {validation.estimatedCostUnits !== null ? ` · 成本 ${validation.estimatedCostUnits} 单位` : ''}

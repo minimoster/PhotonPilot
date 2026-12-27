@@ -1,21 +1,27 @@
 import type {
   AgentDiagnosis,
+  ArtifactRef,
   Budget,
   CandidateResult,
+  CandidateTuple,
+  CornerDef,
   EngineID,
   FidelityTier,
+  GoalV2,
   Metric,
+  ParameterDef,
   PhysicsGate,
   Point,
   Result,
   Run,
   RunEvent,
+  SMatrixSample,
   SolverTelemetry,
   Spec,
   SpecV2,
   Spectrum,
 } from './types';
-import { ENGINE_META, isResultV2, isSpecV2 } from './types';
+import { asText, engineShortLabel, isRecord, isResultV2, isSpecV2, normalizedProvenance, objectItems, recordEntries, stringItems, validGateIds } from './types';
 
 export type SpectrumField = 'er_db' | 'il_db' | 'p3' | 'p4';
 export type PlotMetric = 'er' | 'il' | 'power';
@@ -29,7 +35,7 @@ const VALID_ENGINES = new Set<string>(['fdtd', 'mode_fde', 'mode_eme', 'mode_var
 const VALID_ARTIFACT_ROLES = new Set<string>(['temperature_map', 'sparam_compact_model', 'project_manifest']);
 const TIER_COSTS: Record<FidelityTier, number> = { L0_analytic: 1, L1_fast_physics: 10, L2_high_fidelity_lumerical: 100 };
 
-const finite = (value: number) => Number.isFinite(value);
+const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 const validText = (value: unknown) => typeof value === 'string' && value.trim().length > 0 && [...value].length <= 160;
 // Go ValidateResult uses an absolute 1e-5 tolerance for result/Spec and derived values.
 // This is not a grid spacing: declared cross-run grids and duplicate samples stay strict.
@@ -47,7 +53,7 @@ function specIdentity(value: number, expected: number[]): number | undefined {
 export function nearestPoint(points: readonly Point[], wavelengthNm: number): Point | undefined {
   if (!finite(wavelengthNm)) return undefined;
   let nearest: Point | undefined;
-  for (const point of points) {
+  for (const point of objectItems<Point>(points)) {
     if (!finite(point.wavelength_nm)) continue;
     const distance = Math.abs(point.wavelength_nm - wavelengthNm);
     if (!nearest || distance < Math.abs(nearest.wavelength_nm - wavelengthNm) || (distance === Math.abs(nearest.wavelength_nm - wavelengthNm) && point.wavelength_nm < nearest.wavelength_nm)) nearest = point;
@@ -57,22 +63,26 @@ export function nearestPoint(points: readonly Point[], wavelengthNm: number): Po
 
 export function availableWidths(run?: Run): number[] {
   if (isSpecV2(run?.spec)) return [];
-  const expected = run?.spec?.widths_um ?? [];
-  return distinct([...expected, ...(run?.result?.spectra?.map(s => specIdentity(s.width_um, expected) ?? s.width_um) ?? []), ...(run?.result?.metrics?.map(m => specIdentity(m.width_um, expected) ?? m.width_um) ?? [])]);
+  const expected = Array.isArray(run?.spec?.widths_um) ? run.spec.widths_um.filter(finite) : [];
+  return distinct([
+    ...expected,
+    ...objectItems<Spectrum>(run?.result?.spectra).map(s => specIdentity(s.width_um, expected) ?? s.width_um),
+    ...objectItems<Metric>(run?.result?.metrics).map(m => specIdentity(m.width_um, expected) ?? m.width_um),
+  ]);
 }
 
 export function availableCorners(run?: Run): number[] {
   if (isSpecV2(run?.spec)) return [];
-  const expected = run?.spec ? [-run.spec.width_error_nm, 0, run.spec.width_error_nm] : [];
-  return distinct(run?.result?.spectra?.map(s => specIdentity(s.corner_nm, expected) ?? s.corner_nm) ?? []);
+  const expected = run?.spec && finite(run.spec.width_error_nm) ? [-run.spec.width_error_nm, 0, run.spec.width_error_nm] : [];
+  return distinct(objectItems<Spectrum>(run?.result?.spectra).map(s => specIdentity(s.corner_nm, expected) ?? s.corner_nm));
 }
 
 export function spectrumAt(run: Run | undefined, widthUm: number, cornerNm: number): Spectrum | undefined {
-  return run?.result?.spectra?.find(s => contractNear(s.width_um, widthUm) && contractNear(s.corner_nm, cornerNm));
+  return objectItems<Spectrum>(run?.result?.spectra).find(s => contractNear(s.width_um, widthUm) && contractNear(s.corner_nm, cornerNm));
 }
 
 export function finitePoints(spectrum: Spectrum): Point[] {
-  return spectrum.points.filter(p => finite(p.wavelength_nm) && finite(p.er_db) && finite(p.il_db) && finite(p.p3) && finite(p.p4)).slice().sort((a, b) => a.wavelength_nm - b.wavelength_nm);
+  return objectItems<Point>(spectrum?.points).filter(p => finite(p.wavelength_nm) && finite(p.er_db) && finite(p.il_db) && finite(p.p3) && finite(p.p4)).slice().sort((a, b) => a.wavelength_nm - b.wavelength_nm);
 }
 
 function validPoint(point: Point): boolean {
@@ -86,12 +96,14 @@ function validPoint(point: Point): boolean {
 export interface SpectrumIntegrity { valid: boolean; reason?: string }
 /** Check every expected sample; silently dropping an invalid extreme would improve the result. */
 export function spectrumIntegrity(spectrum: Spectrum | undefined, spec: Spec): SpectrumIntegrity {
-  if (!spectrum) return { valid: false, reason: '缺少该工艺角点的原始光谱' };
+  if (!isRecord(spectrum)) return { valid: false, reason: '缺少该工艺角点的原始光谱' };
   const grid = spec.wavelength_nm;
-  if (!grid || ![grid.start, grid.stop, grid.points].every(finite) || grid.stop <= grid.start || !Number.isInteger(grid.points) || grid.points < 2) return { valid: false, reason: '实验规范中的波长网格无效' };
+  if (!isRecord(grid) || ![grid.start, grid.stop, grid.points].every(finite) || grid.stop <= grid.start || !Number.isInteger(grid.points) || grid.points < 2) return { valid: false, reason: '实验规范中的波长网格无效' };
+  if (!Array.isArray(spectrum.points)) return { valid: false, reason: '缺少该工艺角点的原始光谱采样点' };
   if (spectrum.points.length !== grid.points) return { valid: false, reason: `采样点不完整：${spectrum.points.length} / ${grid.points}` };
   for (let index = 0; index < spectrum.points.length; index++) {
     const point = spectrum.points[index];
+    if (!isRecord(point)) return { valid: false, reason: '原始功率或对比度 / 插损 含无效数值，或派生值与功率不一致' };
     const expected = grid.start + (grid.stop - grid.start) * index / (grid.points - 1);
     if (!contractNear(point.wavelength_nm, expected)) return { valid: false, reason: '实际波长网格与已保存的实验规范不一致' };
     if (index > 0 && point.wavelength_nm <= spectrum.points[index - 1].wavelength_nm) return { valid: false, reason: '实际波长必须严格递增，不能重复或倒序' };
@@ -102,12 +114,13 @@ export function spectrumIntegrity(spectrum: Spectrum | undefined, spec: Spec): S
 
 /** Canonicalize only width/corner identity; measured wavelengths and powers stay untouched. */
 export function validSpectraAtCorner(run: Run | undefined, corner: number): Spectrum[] {
-  if (!run?.spec || !run.result || isSpecV2(run.spec) || !Array.isArray(run.result.spectra)) return [];
+  if (!run?.spec || !run.result || isSpecV2(run.spec) || !Array.isArray(run.spec.widths_um) || !Array.isArray(run.result.spectra)) return [];
   const spec = run.spec;
   const canonicalCorner = specIdentity(corner, [-spec.width_error_nm, 0, spec.width_error_nm]);
   if (canonicalCorner === undefined) return [];
+  const spectra = objectItems<Spectrum>(run.result.spectra);
   return spec.widths_um.flatMap(width => {
-    const matches = run.result!.spectra.filter(s => specIdentity(s.width_um, spec.widths_um) === width && contractNear(s.corner_nm, canonicalCorner));
+    const matches = spectra.filter(s => specIdentity(s.width_um, spec.widths_um) === width && contractNear(s.corner_nm, canonicalCorner));
     if (matches.length !== 1 || !spectrumIntegrity(matches[0], spec).valid) return [];
     return [{ ...matches[0], width_um: width, corner_nm: canonicalCorner }];
   });
@@ -116,16 +129,16 @@ export function validSpectraAtCorner(run: Run | undefined, corner: number): Spec
 export interface CandidateIntegrity { valid: boolean; reasons: string[]; metric?: Metric }
 export function candidateIntegrity(run: Run | undefined, widthUm: number): CandidateIntegrity {
   const reasons: string[] = [];
-  if (!run?.spec || !run.result || isSpecV2(run.spec) || !Array.isArray(run.result.metrics)) return { valid: false, reasons: ['缺少实验规范或结果'] };
+  if (!run?.spec || !run.result || isSpecV2(run.spec) || !Array.isArray(run.spec.widths_um) || !Array.isArray(run.result.metrics)) return { valid: false, reasons: ['缺少实验规范或结果'] };
   const spec = run.spec;
   const canonicalWidth = specIdentity(widthUm, spec.widths_um);
   if (canonicalWidth === undefined) return { valid: false, reasons: ['该宽度不唯一地对应已保存的实验规范'] };
-  const metrics = run.result.metrics.filter(m => contractNear(m.width_um, canonicalWidth));
+  const metrics = objectItems<Metric>(run.result.metrics).filter(m => contractNear(m.width_um, canonicalWidth));
   const metric = metrics.length === 1 ? metrics[0] : undefined;
   if (!metric) reasons.push(metrics.length ? '候选指标重复' : '缺少候选指标');
   else if (![metric.er_min_db, metric.il_max_db, metric.er_change_max_db].every(finite)) reasons.push('候选指标包含无效数值');
   const expectedCorners = [-spec.width_error_nm, 0, spec.width_error_nm];
-  const group = (run.result.spectra ?? []).filter(s => contractNear(s.width_um, canonicalWidth));
+  const group = objectItems<Spectrum>(run.result.spectra).filter(s => contractNear(s.width_um, canonicalWidth));
   const spectra: Spectrum[] = [];
   if (group.length !== 3) reasons.push(`原始角点数量不完整：${group.length} / 3`);
   for (const corner of expectedCorners) {
@@ -168,7 +181,7 @@ export interface ContrastShift {
 /** Locate the largest absolute *paired* shift, but retain its sign for the readout.
  * A missing or shifted sample cannot be replaced by an independent band minimum. */
 export function worstContrastShift(run: Run | undefined, selected: number[] = []): ContrastShift | undefined {
-  if (!run?.spec || !run.result) return;
+  if (!run?.spec || !run.result || !Array.isArray(run.spec.widths_um)) return;
   let worst: ContrastShift | undefined;
   for (const width of run.spec.widths_um) {
     if (selected.length && !selected.includes(width)) continue;
@@ -200,7 +213,7 @@ export interface PairedDifference {
 export function pairedSpectrumDifference(current: Spectrum, baseline: Spectrum, field: SpectrumField = 'er_db'): PairedDifference {
   const reject = (reason: string): PairedDifference => ({ paired: false, reason, points: [], maxAbsDelta: null });
   if (!contractNear(current.width_um, baseline.width_um) || !contractNear(current.corner_nm, baseline.corner_nm)) return reject('名义宽度或工艺角点不同，未计算配对差异。');
-  if (!current.points.length || current.points.length !== baseline.points.length) return reject('光谱采样点数量不同或为空，未计算配对差异。');
+  if (!Array.isArray(current?.points) || !Array.isArray(baseline?.points) || !current.points.length || current.points.length !== baseline.points.length) return reject('光谱采样点数量不同或为空，未计算配对差异。');
   const a = [...current.points].sort((x, y) => x.wavelength_nm - y.wavelength_nm);
   const b = [...baseline.points].sort((x, y) => x.wavelength_nm - y.wavelength_nm);
   const points: PairedDifference['points'] = [];
@@ -243,12 +256,14 @@ export function compareCompatibility(current?: Run, baseline?: Run): ComparisonA
     if (Boolean(wa) !== Boolean(wb) || (wa && wb && (!close(wa.start, wb.start) || !close(wa.stop, wb.stop) || wa.points !== wb.points))) {
       reasons.push('波段或波长采样网格不同，未插值配对。');
     }
-    const cornersA = new Set(a.corners.map(c => c.id));
-    const cornersB = new Set(b.corners.map(c => c.id));
+    const cornersA = new Set(objectItems<CornerDef>(a.corners).map(c => c.id));
+    const cornersB = new Set(objectItems<CornerDef>(b.corners).map(c => c.id));
     if (cornersA.size !== cornersB.size || [...cornersA].some(id => !cornersB.has(id))) {
       warnings.push('工艺角点集合不同，仅对共同角点做参考比较。');
     }
-    if (a.project_source.mode !== b.project_source.mode || a.project_source.stack_id !== b.project_source.stack_id || (a.source_asset_id ?? current.source_asset_id) !== (b.source_asset_id ?? baseline.source_asset_id)) {
+    const srcA = isRecord(a.project_source) ? a.project_source : undefined;
+    const srcB = isRecord(b.project_source) ? b.project_source : undefined;
+    if (srcA?.mode !== srcB?.mode || srcA?.stack_id !== srcB?.stack_id || (a.source_asset_id ?? current.source_asset_id) !== (b.source_asset_id ?? baseline.source_asset_id)) {
       warnings.push('工程来源或材料栈不同；此视图不能证明两份工程具有相同物理设置。');
     }
     if (JSON.stringify(a.solver_settings ?? {}) !== JSON.stringify(b.solver_settings ?? {})) {
@@ -259,10 +274,16 @@ export function compareCompatibility(current?: Run, baseline?: Run): ComparisonA
     }
     let matchedPairs: { candidate_id: string; corner_id: string }[] = [];
     if (current.result && baseline.result) {
-      if (current.result.provenance !== baseline.result.provenance) reasons.push('结果来源不同，解析演示、开源数值与 Lumerical 数据不作改善量比较。');
-      if (current.result.validation_status !== baseline.result.validation_status) reasons.push('结果验证状态不同。');
-      const rowsA = current.result.candidate_results ?? [];
-      const rowsB = baseline.result.candidate_results ?? [];
+      const provA = normalizedProvenance(current.result.provenance);
+      const provB = normalizedProvenance(baseline.result.provenance);
+      if (!provA || !provB) reasons.push('至少一项运行缺少结果来源 (provenance)，不作改善量比较。');
+      else if (provA !== provB) reasons.push('结果来源不同，解析演示、开源数值与 Lumerical 数据不作改善量比较。');
+      const statusA = asText(current.result.validation_status);
+      const statusB = asText(baseline.result.validation_status);
+      if (!statusA || !statusB) reasons.push('至少一项运行缺少结果验证状态，不作改善量比较。');
+      else if (statusA !== statusB) reasons.push('结果验证状态不同。');
+      const rowsA = objectItems<CandidateResult>(current.result.candidate_results);
+      const rowsB = objectItems<CandidateResult>(baseline.result.candidate_results);
       const bKey = new Set(rowsB.map(r => `${r.candidate_id}::${r.corner_id}`));
       matchedPairs = rowsA.filter(r => bKey.has(`${r.candidate_id}::${r.corner_id}`)).map(r => ({ candidate_id: r.candidate_id, corner_id: r.corner_id }));
       if (!matchedPairs.length) reasons.push('没有共同的 (candidate_id, corner_id) 试验行，无法配对计算差值。');
@@ -284,8 +305,14 @@ export function compareCompatibility(current?: Run, baseline?: Run): ComparisonA
     if (Object.keys(a.goals).some(key => a.goals[key as keyof Spec['goals']] !== b.goals[key as keyof Spec['goals']])) warnings.push('目标门槛已改变，目标判定需要分别阅读。');
   }
   if (current?.result && baseline?.result) {
-    if (current.result.provenance !== baseline.result.provenance) reasons.push('结果来源不同，解析演示与 Lumerical 数据不作改善量比较。');
-    if (current.result.validation_status !== baseline.result.validation_status) reasons.push('结果验证状态不同。');
+    const provA = normalizedProvenance(current.result.provenance);
+    const provB = normalizedProvenance(baseline.result.provenance);
+    if (!provA || !provB) reasons.push('至少一项运行缺少结果来源 (provenance)，不作改善量比较。');
+    else if (provA !== provB) reasons.push('结果来源不同，解析演示与 Lumerical 数据不作改善量比较。');
+    const statusA = asText(current.result.validation_status);
+    const statusB = asText(baseline.result.validation_status);
+    if (!statusA || !statusB) reasons.push('至少一项运行缺少结果验证状态，不作改善量比较。');
+    else if (statusA !== statusB) reasons.push('结果验证状态不同。');
     if (!matchedWidths.length) reasons.push('没有共同的名义宽度，无法按宽度配对。');
     for (const width of matchedWidths) {
       for (const [label, selectedRun] of [['当前', current], ['基线', baseline]] as const) {
@@ -303,19 +330,19 @@ export function compareSpec(current?: Spec, baseline?: Spec): SpecDifference[] {
   if (isSpecV2(current) || isSpecV2(baseline)) {
     const fmtGrid = (s: Spec) => s.wavelength_nm ? `${s.wavelength_nm.start}–${s.wavelength_nm.stop} nm / ${s.wavelength_nm.points} 点` : '无光学网格';
     const fmtSource = (s: Spec) => isSpecV2(s)
-      ? (s.project_source.mode === 'uploaded_asset' ? `上传工程 ${s.project_source.asset_id}` : `构建器 ${s.project_source.builder_id}${s.project_source.stack_id ? ' · ' + s.project_source.stack_id : ''}`)
+      ? (isRecord(s.project_source) && s.project_source.mode === 'uploaded_asset' ? `上传工程 ${s.project_source.asset_id}` : `构建器 ${isRecord(s.project_source) ? s.project_source.builder_id : '—'}${isRecord(s.project_source) && s.project_source.stack_id ? ' · ' + s.project_source.stack_id : ''}`)
       : (s.source_asset_id || 'MZI 参数化');
     const fields: [string, string, (s: Spec) => string][] = [
-      ['version', '规范版本 / 模板', s => `v${s.version} · ${s.template}`],
-      ['engine', '求解引擎', s => isSpecV2(s) ? ENGINE_META[s.engine].shortLabel : 'v1 MZI'],
-      ['device_pack', '器件包', s => isSpecV2(s) ? s.device_pack : 'mzi-width-sweep'],
+      ['version', '规范版本 / 模板', s => `v${asText(s.version)} · ${asText(s.template)}`],
+      ['engine', '求解引擎', s => isSpecV2(s) ? engineShortLabel(s.engine) : 'v1 MZI'],
+      ['device_pack', '器件包', s => isSpecV2(s) ? asText(s.device_pack) : 'mzi-width-sweep'],
       ['project_source', '工程来源', fmtSource],
       ['wavelength_nm', '波长 / 采样', fmtGrid],
-      ['parameters', '优化参数', s => isSpecV2(s) ? s.parameters.map(p => `${p.name} (${p.unit})`).join(', ') : `widths_um (${s.widths_um.join('/')})`],
-      ['candidates', '候选数量', s => isSpecV2(s) ? `${s.candidates.length} 个 (${s.candidates.map(c => c.id).join(', ')})` : `${s.widths_um.length} 个宽度`],
-      ['corners', '工艺角点', s => isSpecV2(s) ? s.corners.map(c => c.id).join(', ') : `0 / ±${s.width_error_nm} nm`],
+      ['parameters', '优化参数', s => isSpecV2(s) ? objectItems<ParameterDef>(s.parameters).map(p => `${asText(p.name)} (${asText(p.unit)})`).join(', ') : `widths_um (${(Array.isArray(s.widths_um) ? s.widths_um : []).join('/')})`],
+      ['candidates', '候选数量', s => isSpecV2(s) ? `${objectItems<CandidateTuple>(s.candidates).length} 个 (${objectItems<CandidateTuple>(s.candidates).map(c => asText(c.id)).join(', ')})` : `${(Array.isArray(s.widths_um) ? s.widths_um : []).length} 个宽度`],
+      ['corners', '工艺角点', s => isSpecV2(s) ? objectItems<CornerDef>(s.corners).map(c => asText(c.id)).join(', ') : `0 / ±${s.width_error_nm} nm`],
       ['solver_settings', '求解器设置', s => isSpecV2(s) && s.solver_settings ? JSON.stringify(s.solver_settings) : '默认'],
-      ['goals', '性能目标', s => isSpecV2(s) ? s.goals_v2.map(g => `${g.metric} ${g.comparator === 'lte' ? '≤' : '≥'} ${g.threshold}`).join(' · ') : `ER≥${s.goals.nominal_er_db} ΔER≤${s.goals.max_delta_er_db} IL≤${s.goals.max_il_db}`],
+      ['goals', '性能目标', s => isSpecV2(s) ? objectItems<GoalV2>(s.goals_v2).map(g => `${asText(g.metric)} ${g.comparator === 'lte' ? '≤' : '≥'} ${g.threshold}`).join(' · ') : `ER≥${s.goals?.nominal_er_db} ΔER≤${s.goals?.max_delta_er_db} IL≤${s.goals?.max_il_db}`],
       ['max_trials', '计划工况', s => `${s.max_trials}`],
       ['execution_mode', '执行模式', s => s.execution_mode],
       ['fidelity_tier', '保真度层级', s => s.fidelity_tier || '默认'],
@@ -350,10 +377,12 @@ export interface MetricDifference {
 export function compareMetrics(current?: Run, baseline?: Run): MetricDifference[] {
   if (isSpecV2(current?.spec) || isSpecV2(baseline?.spec)) return [];
   const assessment = compareCompatibility(current, baseline);
-  const widths = distinct([...(current?.result?.metrics?.map(m => specIdentity(m.width_um, current.spec?.widths_um ?? []) ?? m.width_um) ?? []), ...(baseline?.result?.metrics?.map(m => specIdentity(m.width_um, baseline.spec?.widths_um ?? []) ?? m.width_um) ?? [])]);
+  const currentMetrics = objectItems<Metric>(current?.result?.metrics);
+  const baselineMetrics = objectItems<Metric>(baseline?.result?.metrics);
+  const widths = distinct([...currentMetrics.map(m => specIdentity(m.width_um, current?.spec?.widths_um ?? []) ?? m.width_um), ...baselineMetrics.map(m => specIdentity(m.width_um, baseline?.spec?.widths_um ?? []) ?? m.width_um)]);
   return widths.map(widthUm => {
-    const a = current?.result?.metrics?.find(m => contractNear(m.width_um, widthUm));
-    const b = baseline?.result?.metrics?.find(m => contractNear(m.width_um, widthUm));
+    const a = currentMetrics.find(m => contractNear(m.width_um, widthUm));
+    const b = baselineMetrics.find(m => contractNear(m.width_um, widthUm));
     const paired = assessment.compatible && assessment.matchedWidths.some(width => close(width, widthUm)) && candidateIntegrity(current, widthUm).valid && candidateIntegrity(baseline, widthUm).valid;
     const delta = a && b && paired ? { er_min_db: a.er_min_db - b.er_min_db, il_max_db: a.il_max_db - b.il_max_db, er_change_max_db: a.er_change_max_db - b.er_change_max_db } : null;
     return { widthUm, current: a, baseline: b, deltas: delta && Object.values(delta).every(finite) ? delta : null };
@@ -371,25 +400,27 @@ export interface V2MetricDiffRow {
 
 export function compareV2Metrics(current?: Run, baseline?: Run): V2MetricDiffRow[] {
   const assessment = compareCompatibility(current, baseline);
-  const rowsA = current?.result?.candidate_results ?? [];
-  const rowsB = baseline?.result?.candidate_results ?? [];
+  const rowsA = objectItems<CandidateResult>(current?.result?.candidate_results);
+  const rowsB = objectItems<CandidateResult>(baseline?.result?.candidate_results);
   if (!rowsA.length && !rowsB.length) return [];
-  const mapA = new Map(rowsA.map(r => [`${r.candidate_id}::${r.corner_id}`, r]));
-  const mapB = new Map(rowsB.map(r => [`${r.candidate_id}::${r.corner_id}`, r]));
+  const mapA = new Map(rowsA.map(r => [`${asText(r.candidate_id)}::${asText(r.corner_id)}`, r]));
+  const mapB = new Map(rowsB.map(r => [`${asText(r.candidate_id)}::${asText(r.corner_id)}`, r]));
   const pairKeys = [...new Set([...mapA.keys(), ...mapB.keys()])];
   const metricKeys = [...new Set([
-    ...(isSpecV2(current?.spec) ? current.spec.goals_v2.map(g => g.metric) : []),
-    ...rowsA.flatMap(r => Object.keys(r.metrics_map)),
-    ...rowsB.flatMap(r => Object.keys(r.metrics_map)),
+    ...(isSpecV2(current?.spec) ? objectItems<GoalV2>(current.spec.goals_v2).map(g => asText(g.metric)).filter(Boolean) : []),
+    ...rowsA.flatMap(r => Object.keys(recordEntries(r.metrics_map))),
+    ...rowsB.flatMap(r => Object.keys(recordEntries(r.metrics_map))),
   ])].slice(0, 12);
   const out: V2MetricDiffRow[] = [];
   for (const key of pairKeys) {
     const [candidate_id, corner_id] = key.split('::');
     const a = mapA.get(key);
     const b = mapB.get(key);
+    const metricsA = recordEntries<number>(a?.metrics_map);
+    const metricsB = recordEntries<number>(b?.metrics_map);
     for (const metric of metricKeys) {
-      const va = a && finite(a.metrics_map[metric]) ? a.metrics_map[metric] : null;
-      const vb = b && finite(b.metrics_map[metric]) ? b.metrics_map[metric] : null;
+      const va = finite(metricsA[metric]) ? metricsA[metric] : null;
+      const vb = finite(metricsB[metric]) ? metricsB[metric] : null;
       out.push({
         candidate_id,
         corner_id,
@@ -414,10 +445,12 @@ export function numericalObservations(run?: Run, selectedWidths: number[] = []):
   const passed = metrics.filter(m => m.passes).length;
   const observations: NumericalObservation[] = [{ id: 'targets', tone: missing.length ? 'warning' : passed === expectedWidths.length ? 'good' : 'neutral', title: `${passed} / ${expectedWidths.length} 个选中候选满足数值门槛`, detail: `已核验 ${metrics.length} / ${expectedWidths.length}；缺失或无效 ${missing.length}；有效但未通过 ${metrics.length - passed}。只有完整三角点与一致的原始光谱进入判定。` }];
   if (missing.length) observations.push({ id: 'missing', tone: 'warning', title: `${missing.length} 个候选无法完成数值核验`, detail: missing.map(row => `w=${row.width} μm：${row.reasons.join('；')}`).join('。') });
-  if (run.result.evidence_bundle) {
+  if (isRecord(run.result.evidence_bundle)) {
     const evidence = run.result.evidence_bundle;
     const titles = { supported: '物理门禁：当前证据支持数值筛选', rejected: '物理门禁：否决，不计入达标', inconclusive: '物理门禁：证据不足，待复核' } as const;
-    observations.unshift({ id: 'physics-gates', tone: evidence.verdict === 'supported' ? 'neutral' : 'warning', title: titles[evidence.verdict], detail: evidence.gates.map(g => g.gate_id + '：' + g.status).join('；') + '。证据 SHA‑256：' + evidence.artifact_sha256.slice(0, 12) });
+    const gates = objectItems<PhysicsGate>(evidence.gates);
+    const sha = asText(evidence.artifact_sha256) ? asText(evidence.artifact_sha256).slice(0, 12) : '无';
+    observations.unshift({ id: 'physics-gates', tone: evidence.verdict === 'supported' ? 'neutral' : 'warning', title: titles[evidence.verdict] ?? '物理门禁：待复核', detail: (gates.length ? gates.map(g => asText(g.gate_id) + '：' + asText(g.status)).join('；') : '无门禁明细') + '。证据 SHA‑256：' + sha });
   }
   if (!metrics.length || (run.result.physics_status === 'physically_invalid' && !metrics.some(m => m.physics_ok))) return observations;
   const lowER = metrics.reduce((a, b) => a.er_min_db < b.er_min_db ? a : b);
@@ -433,13 +466,14 @@ export function numericalObservations(run?: Run, selectedWidths: number[] = []):
 
 export interface MatrixRow { widthUm: number; cornerNm: number; samples: number; validSamples: number; minER: number | null; maxIL: number | null; returned: boolean; status: 'valid' | 'missing' | 'invalid'; reason?: string }
 export function parameterMatrix(run?: Run): MatrixRow[] {
-  if (!run?.spec || isSpecV2(run.spec)) return [];
+  if (!run?.spec || isSpecV2(run.spec) || !Array.isArray(run.spec.widths_um)) return [];
   const corners = distinct([-run.spec.width_error_nm, 0, run.spec.width_error_nm]);
+  const allSpectra = objectItems<Spectrum>(run.result?.spectra);
   return run.spec.widths_um.flatMap(widthUm => corners.map(cornerNm => {
-    const matches = run.result?.spectra?.filter(s => contractNear(s.width_um, widthUm) && contractNear(s.corner_nm, cornerNm)) ?? [];
+    const matches = allSpectra.filter(s => contractNear(s.width_um, widthUm) && contractNear(s.corner_nm, cornerNm));
     const spectrum = matches[0];
     const integrity = matches.length > 1 ? { valid: false, reason: '同一角点有重复光谱' } : spectrumIntegrity(spectrum, run.spec!);
-    const points = spectrum?.points ?? [];
+    const points = objectItems<Point>(spectrum?.points);
     return { widthUm, cornerNm, samples: points.length, validSamples: points.filter(validPoint).length, minER: integrity.valid ? Math.min(...points.map(p => p.er_db)) : null, maxIL: integrity.valid ? Math.max(...points.map(p => p.il_db)) : null, returned: integrity.valid, status: !spectrum ? 'missing' as const : integrity.valid ? 'valid' as const : 'invalid' as const, ...(integrity.reason ? { reason: integrity.reason } : {}) };
   }));
 }
@@ -449,25 +483,27 @@ export function parameterMatrix(run?: Run): MatrixRow[] {
 // ============================================================================
 
 export function availableV2Candidates(run?: Run): string[] {
-  const fromSpec = isSpecV2(run?.spec) ? run.spec.candidates.map(c => c.id) : [];
-  const fromResult = run?.result?.candidate_results?.map(r => r.candidate_id) ?? [];
+  const fromSpec = isSpecV2(run?.spec) ? objectItems<CandidateTuple>(run.spec.candidates).map(c => c.id).filter((id): id is string => typeof id === 'string') : [];
+  const fromResult = objectItems<CandidateResult>(run?.result?.candidate_results).map(r => r.candidate_id).filter((id): id is string => typeof id === 'string');
   return [...new Set([...fromSpec, ...fromResult])];
 }
 
 export function availableV2Corners(run?: Run): string[] {
-  const fromSpec = isSpecV2(run?.spec) ? run.spec.corners.map(c => c.id) : [];
-  const fromResult = run?.result?.candidate_results?.map(r => r.corner_id) ?? [];
+  const fromSpec = isSpecV2(run?.spec) ? objectItems<CornerDef>(run.spec.corners).map(c => c.id).filter((id): id is string => typeof id === 'string') : [];
+  const fromResult = objectItems<CandidateResult>(run?.result?.candidate_results).map(r => r.corner_id).filter((id): id is string => typeof id === 'string');
   const all = [...new Set([...fromSpec, ...fromResult])];
   return all.sort((a, b) => (a === 'nominal' ? -1 : b === 'nominal' ? 1 : a.localeCompare(b)));
 }
 
 export interface PortPair { port_in: string; port_out: string; label: string }
 export function availablePortPairs(result?: Result): PortPair[] {
-  if (!result?.s_matrix?.length) return [];
+  const samples = objectItems<SMatrixSample>(result?.s_matrix);
+  if (!samples.length) return [];
   const seen = new Set<string>();
   const pairs: PortPair[] = [];
-  for (const sample of result.s_matrix) {
-    for (const portOut of Object.keys(sample.outputs)) {
+  for (const sample of samples) {
+    if (typeof sample.port_in !== 'string') continue;
+    for (const portOut of Object.keys(recordEntries(sample.outputs))) {
       const key = `${sample.port_in}->${portOut}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -500,11 +536,15 @@ export function sMatrixSeries(
   portIn: string,
   portOut: string,
 ): SMatrixPoint[] {
-  if (!result?.s_matrix?.length) return [];
-  const raw = result.s_matrix
-    .filter(s => s.candidate_id === candidateId && s.corner_id === cornerId && s.port_in === portIn && Array.isArray(s.outputs[portOut]) && s.outputs[portOut].length === 2)
+  const samples = objectItems<SMatrixSample>(result?.s_matrix);
+  if (!samples.length) return [];
+  const raw = samples
+    .filter(s => {
+      const out = recordEntries(s.outputs)[portOut];
+      return s.candidate_id === candidateId && s.corner_id === cornerId && s.port_in === portIn && Array.isArray(out) && out.length === 2;
+    })
     .map(s => {
-      const [re, im] = s.outputs[portOut];
+      const [re, im] = recordEntries<[number, number]>(s.outputs)[portOut];
       return { wavelength_nm: s.wavelength_nm, real: re, imag: im };
     })
     .filter(p => finite(p.wavelength_nm) && p.wavelength_nm > 0 && finite(p.real) && finite(p.imag))
@@ -561,12 +601,13 @@ export function nearestSMatrixPoint(points: readonly SMatrixPoint[], wavelengthN
 }
 
 export function sMatrixPeakColumnPower(result?: Result): number | null {
-  if (!result?.s_matrix?.length) return null;
+  const samples = objectItems<SMatrixSample>(result?.s_matrix);
+  if (!samples.length) return null;
   let peak = 0;
-  for (const sample of result.s_matrix) {
+  for (const sample of samples) {
     let sum = 0;
-    for (const [re, im] of Object.values(sample.outputs)) {
-      if (finite(re) && finite(im)) sum += re * re + im * im;
+    for (const pair of Object.values(recordEntries(sample.outputs))) {
+      if (Array.isArray(pair) && pair.length >= 2 && finite(pair[0]) && finite(pair[1])) sum += pair[0] * pair[0] + pair[1] * pair[1];
     }
     if (sum > peak) peak = sum;
   }
@@ -590,10 +631,9 @@ const LOSS_BUDGET_META: Record<string, { label: string; color: string; order: nu
 
 /** Build loss-budget stacked bar segments strictly from persisted loss_breakdown fractions. */
 export function lossBudgetSegments(row?: CandidateResult): LossBudgetSegment[] {
-  const breakdown = row?.loss_breakdown;
-  if (!breakdown) return [];
+  const breakdown = recordEntries<number>(row?.loss_breakdown);
   const fractionKeys = ['transmission_te0', 'higher_order_leakage', 'reflection', 'radiation_loss'];
-  const entries = Object.entries(breakdown).filter(([k, v]) => (fractionKeys.includes(k) || (v >= 0 && v <= 1.005 && !k.includes('db'))) && finite(v) && v >= 0);
+  const entries = Object.entries(breakdown).filter(([k, v]) => finite(v) && (fractionKeys.includes(k) || (v >= 0 && v <= 1.005 && !k.includes('db'))) && v >= 0);
   if (!entries.length) return [];
   return entries
     .sort(([a], [b]) => (LOSS_BUDGET_META[a]?.order ?? 99) - (LOSS_BUDGET_META[b]?.order ?? 99) || a.localeCompare(b))
@@ -655,7 +695,7 @@ const METRIC_LABELS: Record<string, { label: string; lowerBetter: boolean }> = {
 };
 
 export function metricDisplayLabel(metric: string): string {
-  return METRIC_LABELS[metric]?.label ?? metric;
+  return typeof metric === 'string' ? (METRIC_LABELS[metric]?.label ?? metric) : '';
 }
 
 function metricLowerBetter(metric: string, spec?: Spec): boolean {
@@ -669,12 +709,13 @@ function metricLowerBetter(metric: string, spec?: Spec): boolean {
 
 /** Extract Pareto scatter from persisted v2 candidate_results; invalid rows stay visible but never Pareto-optimal. */
 export function paretoScatter(run?: Run, cornerId = 'nominal', xMetric?: string, yMetric?: string): ParetoData | null {
-  if (!run?.result || !isResultV2(run.result) || !run.result.candidate_results.length) return null;
-  const rows = run.result.candidate_results.filter(r => r.corner_id === cornerId);
-  const pool = rows.length ? rows : run.result.candidate_results;
+  const allRows = objectItems<CandidateResult>(run?.result?.candidate_results);
+  if (!run?.result || !isResultV2(run.result) || !allRows.length) return null;
+  const rows = allRows.filter(r => r.corner_id === cornerId);
+  const pool = rows.length ? rows : allRows;
   const metricSet = new Set<string>();
   for (const row of pool) {
-    for (const [k, v] of Object.entries(row.metrics_map)) {
+    for (const [k, v] of Object.entries(recordEntries<number>(row.metrics_map))) {
       if (finite(v)) metricSet.add(k);
     }
   }
@@ -708,17 +749,22 @@ export function paretoScatter(run?: Run, cornerId = 'nominal', xMetric?: string,
   const runInvalid = run.result.physics_status === 'physically_invalid';
 
   const points: ParetoPoint[] = pool
-    .filter(r => finite(r.metrics_map[xKey]) && finite(r.metrics_map[yKey]))
+    .filter(r => {
+      const rm = recordEntries<number>(r.metrics_map);
+      return finite(rm[xKey]) && finite(rm[yKey]);
+    })
     .map(r => {
-      const physically_invalid = runInvalid || r.failed_gates.length > 0;
+      const rm = recordEntries<number>(r.metrics_map);
+      const failedGates = validGateIds(r.failed_gates);
+      const physically_invalid = runInvalid || failedGates.length > 0;
       return {
-        candidate_id: r.candidate_id,
-        corner_id: r.corner_id,
-        x: r.metrics_map[xKey],
-        y: r.metrics_map[yKey],
+        candidate_id: asText(r.candidate_id),
+        corner_id: asText(r.corner_id),
+        x: rm[xKey],
+        y: rm[yKey],
         numeric_passes: r.numeric_passes,
         physically_invalid,
-        failed_gates: r.failed_gates,
+        failed_gates: failedGates,
         pareto: false,
       };
     });
@@ -775,7 +821,7 @@ export interface TwoTierDiagnosis {
 }
 
 export function tryParseAgentDiagnosis(raw?: string): AgentDiagnosis | null {
-  if (!raw || !raw.trim().startsWith('{')) return null;
+  if (typeof raw !== 'string' || !raw.trim().startsWith('{')) return null;
   try {
     const obj = JSON.parse(raw) as Partial<AgentDiagnosis>;
     if (typeof obj.parent_run_id === 'string' && typeof obj.simulation_valid === 'boolean' && Array.isArray(obj.setup_issues) && typeof obj.recommended_action === 'string') {
@@ -788,15 +834,16 @@ export function tryParseAgentDiagnosis(raw?: string): AgentDiagnosis | null {
 export function buildTwoTierDiagnosis(run?: Run, events: readonly RunEvent[] = []): TwoTierDiagnosis | null {
   if (!run) return null;
   const result = run.result;
-  const evidence = result?.evidence_bundle;
+  const evidence = isRecord(result?.evidence_bundle) ? result.evidence_bundle : undefined;
   const planEvent = [...events].reverse().find(e => e.type === 'plan_ready');
   const parsed = tryParseAgentDiagnosis(planEvent?.message);
 
-  const allGates = evidence?.gates ?? [];
+  const allGates = objectItems<PhysicsGate>(evidence?.gates);
   const failedGates = allGates.filter(g => g.status === 'fail');
   const reviewGates = allGates.filter(g => g.status === 'needs_review');
-  const setupIssues = [...(parsed?.setup_issues ?? [])];
-  if (result?.solver_telemetry?.diverged && !setupIssues.some(s => /diverg/i.test(s))) {
+  const setupIssues = stringItems(parsed?.setup_issues);
+  const telemetry = isRecord(result?.solver_telemetry) ? result.solver_telemetry : undefined;
+  if (telemetry?.diverged && !setupIssues.some(s => /diverg/i.test(s))) {
     setupIssues.push('求解器遥测报告发散 (diverged=true)，先修正网格/边界/时间设置。');
   }
 
@@ -808,25 +855,29 @@ export function buildTwoTierDiagnosis(run?: Run, events: readonly RunEvent[] = [
       ? 'Tier-1 基础门禁通过'
       : 'Tier-1 待人工复核（尚未独立验证物理收敛）';
 
-  const workerNotes = result?.diagnosis ?? [];
-  const bottlenecks = parsed?.bottlenecks ?? [];
+  const workerNotes = stringItems(result?.diagnosis);
+  const bottlenecks = stringItems(parsed?.bottlenecks);
   const suggestedEngine = parsed?.engine ?? (isSpecV2(run.spec) ? run.spec.engine : undefined);
 
-  const engineName = isSpecV2(run.spec) ? ENGINE_META[run.spec.engine].shortLabel : 'MZI';
-  const packName = isSpecV2(run.spec) ? run.spec.device_pack : 'mzi-width-sweep';
-  const artifactsNote = result?.produced_artifacts?.length
-    ? ` 可引用已产生产物：${result.produced_artifacts.map(a => `${a.role}(${a.asset_id}${a.sha256 ? ', sha256=' + a.sha256.slice(0, 12) : ''})`).join('；')}。`
+  const engineName = isSpecV2(run.spec) ? engineShortLabel(run.spec.engine) : 'MZI';
+  const packName = isSpecV2(run.spec) ? asText(run.spec.device_pack) : 'mzi-width-sweep';
+  const producedArtifacts = objectItems<ArtifactRef>(result?.produced_artifacts);
+  const artifactsNote = producedArtifacts.length
+    ? ` 可引用已产生产物：${producedArtifacts.map(a => {
+      const sha = asText(a.sha256);
+      return `${asText(a.role, 'artifact')}(${asText(a.asset_id)}${sha ? ', sha256=' + sha.slice(0, 12) : ''})`;
+    }).join('；')}。`
     : '';
   let followUpRequest: string;
   if (tier1Failed) {
-    const reasons = [...failedGates.map(g => g.gate_id), ...setupIssues].join('、') || '仿真门禁未通过';
-    followUpRequest = `基于运行 ${run.id}（${engineName} / ${packName}），Tier-1 仿真有效性检查未通过（${reasons}）。请冻结器件几何，仅修正求解器设置（网格、截断、模式数或边界条件）并生成下一轮待审实验计划。`;
-  } else if (parsed?.hypothesis) {
-    followUpRequest = `基于运行 ${run.id}（${engineName} / ${packName}），采纳诊断动作 ${parsed.recommended_action}，围绕假设「${parsed.hypothesis}」生成下一轮受约束待审实验计划。${artifactsNote}`;
+    const reasons = [...failedGates.map(g => asText(g.gate_id)).filter(Boolean), ...setupIssues].join('、') || '仿真门禁未通过';
+    followUpRequest = `基于运行 ${asText(run.id)}（${engineName} / ${packName}），Tier-1 仿真有效性检查未通过（${reasons}）。请冻结器件几何，仅修正求解器设置（网格、截断、模式数或边界条件）并生成下一轮待审实验计划。`;
+  } else if (asText(parsed?.hypothesis)) {
+    followUpRequest = `基于运行 ${asText(run.id)}（${engineName} / ${packName}），采纳诊断动作 ${asText(parsed?.recommended_action)}，围绕假设「${asText(parsed?.hypothesis)}」生成下一轮受约束待审实验计划。${artifactsNote}`;
   } else if (workerNotes.length) {
-    followUpRequest = `基于运行 ${run.id}（${engineName} / ${packName}），结合诊断提示（${workerNotes[0]}），在保持预算与物理边界约束下提出下一轮待审参数验证方案。${artifactsNote}`;
+    followUpRequest = `基于运行 ${asText(run.id)}（${engineName} / ${packName}），结合诊断提示（${workerNotes[0]}），在保持预算与物理边界约束下提出下一轮待审参数验证方案。${artifactsNote}`;
   } else {
-    followUpRequest = `基于运行 ${run.id}（${engineName} / ${packName}）的已归档指标与物理门禁状态，提出下一轮受约束待审实验计划（不直接执行）。${artifactsNote}`;
+    followUpRequest = `基于运行 ${asText(run.id)}（${engineName} / ${packName}）的已归档指标与物理门禁状态，提出下一轮受约束待审实验计划（不直接执行）。${artifactsNote}`;
   }
 
   return {
@@ -837,20 +888,20 @@ export function buildTwoTierDiagnosis(run?: Run, events: readonly RunEvent[] = [
       reviewGates,
       allGates,
       setupIssues,
-      telemetry: result?.solver_telemetry,
-      artifactSha: evidence?.artifact_sha256,
+      telemetry,
+      artifactSha: asText(evidence?.artifact_sha256) || undefined,
       peakColumnPower: sMatrixPeakColumnPower(result),
     },
     tier2: {
       hasStructured: Boolean(parsed),
       bottlenecks,
-      lossAttribution: parsed?.loss_attribution,
-      hypothesis: parsed?.hypothesis,
+      lossAttribution: asText(parsed?.loss_attribution) || undefined,
+      hypothesis: asText(parsed?.hypothesis) || undefined,
       recommendedAction: parsed?.recommended_action,
       suggestedEngine: parsed?.engine,
       suggestedSettings: parsed?.solver_settings,
       workerNotes,
-      parentRunId: parsed?.parent_run_id ?? run.parent_run_id,
+      parentRunId: asText(parsed?.parent_run_id) || asText(run.parent_run_id) || undefined,
     },
     followUpRequest,
     suggestedEngine,

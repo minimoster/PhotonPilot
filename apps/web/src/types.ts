@@ -241,6 +241,33 @@ export interface CreateRun {
 
 export const isSpecV2 = (spec?: Spec | SpecV2 | null): spec is SpecV2 => Boolean(spec && spec.version === '2.0');
 export const isResultV2 = (result?: Result | ResultV2 | null): result is ResultV2 => Boolean(result && (result.schema_version === '2.0' || Array.isArray(result.candidate_results)));
+export function asText(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value : fallback;
+}
+export function normalizedProvenance(provenance: unknown): string | undefined {
+  if (typeof provenance !== 'string') return undefined;
+  const trimmed = provenance.trim();
+  return trimmed || undefined;
+}
+export const engineShortLabel = (engine?: unknown): string =>
+  typeof engine === 'string' && engine ? (ENGINE_META[engine as EngineID]?.shortLabel || engine) : 'v2';
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+export function objectItems<T>(value: unknown): T[] {
+  return Array.isArray(value) ? value.filter(isRecord) as T[] : [];
+}
+export function recordEntries<V = unknown>(value: unknown): Record<string, V> {
+  return isRecord(value) ? (value as Record<string, V>) : {};
+}
+export function validGateIds(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map(item => item.trim())
+    : [];
+}
+export function stringItems(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : [];
+}
 export const isActive = (status: RunStatus) => ['planning', 'queued', 'running'].includes(status);
 export const isPending = (status: RunStatus) => isActive(status) || status === 'awaiting_review';
 export const runtimeNames: Record<RuntimeID, string> = { demo: '离线演示', pi: 'Pi Agent' };
@@ -339,16 +366,16 @@ export const STACK_LABELS: Record<StackID, string> = {
 };
 
 export function isWorkerOnline(worker: WorkerStatus, now = Date.now()): boolean {
-  return !['offline', 'unavailable'].includes(worker.status) && now - Date.parse(worker.last_seen) < 90_000;
+  return !['offline', 'unavailable'].includes(asText(worker.status)) && now - Date.parse(asText(worker.last_seen)) < 90_000;
 }
 
 export function workerSupportsEngine(worker: WorkerStatus, mode: ExecutionMode, engine?: EngineID, now = Date.now()): boolean {
   if (!isWorkerOnline(worker, now) || worker.mode !== mode) return false;
-  if (!engine || !worker.engines?.length) return true;
+  if (!engine || !Array.isArray(worker.engines) || !worker.engines.length) return true;
   return worker.engines.includes(engine);
 }
 
 export function assetMatchesEngine(asset: Asset, engine: EngineID): boolean {
   const ext = ENGINE_META[engine].ext;
-  return asset.kind.toLowerCase() === ext || asset.name.toLowerCase().endsWith('.' + ext);
+  return asText(asset.kind).toLowerCase() === ext || asText(asset.name).toLowerCase().endsWith('.' + ext);
 }
