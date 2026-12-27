@@ -344,3 +344,35 @@ class MmiEvidenceTest(unittest.TestCase):
                 self.assertEqual(r_el["candidate_results"][0]["metrics_map"]["native_T_EL_max_db"], want_el)
                 self.assertEqual(r_el["candidate_results"][0]["goal_verdicts"]["el"], want_el <= thr_t)
                 evaluate_v2(self.spec, r_el)
+
+
+class TrialReuseTest(unittest.TestCase):
+    def test_full_band_reuses_verified_column_only_within_trial(self):
+        from unittest.mock import patch
+        from photonpilot_worker.engines import passive_common
+
+        spec = dict(engine="fdtd", execution_mode="lumerical", device_pack="mmi_splitter",
+                    project_source={"builder_id": "mmi_2x2"}, goals_v2=[
+                        dict(id="il", metric="il_db", port_out="p3", threshold=4,
+                             comparator="lte", band_nm=[1500, 1600]),
+                        dict(id="im", metric="imbalance_max_db", threshold=0.2,
+                             comparator="lte", band_nm=[1500, 1600]),
+                    ])
+        ports = ["p1", "p2", "p3", "p4"]
+        rows = [(1500 + 100*x, dict(zip(ports, ([v, 0.01] for v in
+                 (0.03, 0.02, 0.67 + 0.01*x, 0.68 - 0.01*x))))) for x in (0, 0.5, 1)]
+        data = dict(ports=ports, s_by_wl=rows, port_in="p1", mode_indices=dict.fromkeys(ports, 1),
+                    native_t=[{p: out[p][0]**2 + 0.01**2 for p in ports[2:]} for _, out in rows])
+        with patch.object(passive_common, "_port_power_dec", wraps=passive_common._port_power_dec) as power:
+            metrics, verdicts, passed = calculate(spec, data)
+            self.assertEqual((verdicts, passed), ({"il": True, "im": True}, True))
+            self.assertEqual(metrics["il_db"], 3.477537)
+            self.assertEqual(metrics["imbalance_max_db"], 0.128654)
+            self.assertLessEqual(power.call_count, 2 * len(rows))
+        # Same samples, different band midpoint. A stale full-band result would pass.
+        spec["goals_v2"] = [dict(id="center", metric="center_wavelength_error_nm",
+                                 threshold=52, comparator="lte", band_nm=[1490, 1600])]
+        self.assertEqual(calculate(spec, data)[1], {"center": False})
+        data["native_t"][1]["p4"] = -1
+        with self.assertRaisesRegex(ValueError, "Invalid native T"):
+            calculate(spec, data)
