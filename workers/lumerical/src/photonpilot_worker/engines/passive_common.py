@@ -237,6 +237,8 @@ def _compute_spectral_metrics(
 
     # Primary signal transmission (use first signal port for per-port IL / BW)
     primary_out = port_out or sig_ports[0]
+    if builder_id == "mmi_2x2" and any(primary_out not in out for _, out in filtered):
+        raise ValueError(f"Unknown MMI output port '{primary_out}'")
     p_sig_list = [_port_power(out, primary_out) for _, out in filtered]
     il_list = [-10.0 * math.log10(p) for p in p_sig_list]
     trans_db_list = [10.0 * math.log10(p) for p in p_sig_list]
@@ -323,6 +325,23 @@ _METRIC_ALIASES = {
     "er_change_max_db": "ER_change_max_db",
 }
 
+_MMI_PORT_OUT_METRICS = frozenset({"modal_IL_max_db", "IL_max_db", "il_db", "il_max_db"})
+_NATIVE_MMI_METRICS = _MMI_PORT_OUT_METRICS | frozenset({
+    "modal_imbalance_max_db",
+    "imbalance_max_db",
+    "native_T_IM_max_db",
+    "native_T_EL_max_db",
+})
+
+
+def goal_scope_key(goal: dict[str, Any], *, is_native_mmi: bool) -> tuple:
+    band = tuple(float(x) for x in goal["band_nm"]) if goal.get("band_nm") else None
+    metric = goal["metric"]
+    if is_native_mmi and metric in _NATIVE_MMI_METRICS:
+        out = (goal.get("port_out") or "p3") if metric in _MMI_PORT_OUT_METRICS else ""
+        return (out, band)
+    return (goal.get("port_in") or "", goal.get("port_out") or "", band)
+
 
 def native_mmi(spec):
     return (spec.get("engine") == "fdtd" and spec.get("execution_mode") == "lumerical"
@@ -379,28 +398,40 @@ def compute_trial_metrics_and_verdicts(
             and any(g.get("port_in", "p1") != "p1" for g in spec["goals_v2"])):
         raise ValueError("Unverified MMI input column")
     ports = trial_data.get("ports") or list(ports_for_pack(pack_id, spec["project_source"].get("builder_id"), spec.get("port_mappings")))
-    metrics_map: dict[str, float] = {}
-    metrics_map.update(trial_data.get("fde_metrics") or {})
+    base_metrics: dict[str, float] = {}
+    base_metrics.update(trial_data.get("fde_metrics") or {})
 
     s_by_wl = trial_data.get("s_by_wl") or []
     builder_id = spec["project_source"].get("builder_id")
     nom_s = (nominal_trial_data or {}).get("s_by_wl")
+    is_native_mmi = native_mmi(spec)
+    source = trial_data.get("port_in") if is_native_mmi else None
     if s_by_wl:
-        source = trial_data.get("port_in") if native_mmi(spec) else None
-        metrics_map.update(_compute_spectral_metrics(
+        base_metrics.update(_compute_spectral_metrics(
             pack_id, ports, s_by_wl, nominal_s_by_wl=nom_s, builder_id=builder_id, port_in=source))
-        if native_mmi(spec):
-            _mmi_metrics(metrics_map, trial_data, spec)
+        if is_native_mmi:
+            _mmi_metrics(base_metrics, trial_data, spec)
     else:
         # FDE-only fallback if a goal asks for IL/bend loss from propagation loss
-        loss_cm = metrics_map.get("loss_db_cm", 0.0)
-        metrics_map.setdefault("IL_max_db", round(loss_cm * 0.002 + metrics_map.get("bend_loss_db", 0.0), 6))
+        loss_cm = base_metrics.get("loss_db_cm", 0.0)
+        base_metrics.setdefault("IL_max_db", round(loss_cm * 0.002 + base_metrics.get("bend_loss_db", 0.0), 6))
 
-    # Populate goal-specific band/port overrides and lowercase aliases requested in goals_v2
+    # Evaluate each goal independently from base_metrics so scoped goals never overwrite one another.
+    metrics_map = dict(base_metrics)
+    seen_scopes: dict[str, set[tuple]] = {}
+    scoped_values: dict[str, float] = {}
     goal_verdicts: dict[str, bool] = {}
     all_pass = True
     for g in spec["goals_v2"]:
         m_key = g["metric"]
+        canonical = _METRIC_ALIASES.get(m_key, m_key)
+        scope = goal_scope_key(g, is_native_mmi=is_native_mmi)
+        recomputed = is_native_mmi and m_key in _NATIVE_MMI_METRICS
+        scopes = seen_scopes.setdefault(m_key, set())
+        if not recomputed and scopes and scope not in scopes:
+            raise ValueError(f"Conflicting goal scopes for metric '{m_key}'")
+        scopes.add(scope)
+
         if (g.get("band_nm") or g.get("port_in") or g.get("port_out")) and s_by_wl:
             scoped = _compute_spectral_metrics(
                 pack_id,
@@ -412,22 +443,32 @@ def compute_trial_metrics_and_verdicts(
                 port_in=g.get("port_in") or source,
                 port_out=g.get("port_out"),
             )
-            if native_mmi(spec):
+            if is_native_mmi:
                 _mmi_metrics(scoped, trial_data, spec, g.get("band_nm"))
-            canonical = _METRIC_ALIASES.get(m_key, m_key)
-            if canonical in scoped:
-                metrics_map[m_key] = scoped[canonical]
-        if m_key not in metrics_map:
-            alias = _METRIC_ALIASES.get(m_key)
-            if alias and alias in metrics_map:
-                metrics_map[m_key] = metrics_map[alias]
-            else:
+            if canonical not in scoped:
                 raise ValueError(f"Metric '{m_key}' required by goal '{g['id']}' was not produced by engine '{spec['engine']}'")
-        val = float(metrics_map[m_key])
+            val = float(scoped[canonical])
+        elif m_key in base_metrics:
+            val = float(base_metrics[m_key])
+        elif canonical in base_metrics:
+            val = float(base_metrics[canonical])
+        else:
+            raise ValueError(f"Metric '{m_key}' required by goal '{g['id']}' was not produced by engine '{spec['engine']}'")
+
+        scoped_values[m_key] = val
         thr = float(g["threshold"])
         passed = (val <= thr) if g["comparator"] == "lte" else (val >= thr)
         goal_verdicts[g["id"]] = passed
         all_pass = all_pass and passed
+
+    for m_key, scopes in seen_scopes.items():
+        canonical = _METRIC_ALIASES.get(m_key, m_key)
+        if len(scopes) == 1:
+            metrics_map[m_key] = scoped_values[m_key]
+        elif m_key in base_metrics:
+            metrics_map[m_key] = float(base_metrics[m_key])
+        elif canonical in base_metrics:
+            metrics_map[m_key] = float(base_metrics[canonical])
 
     return metrics_map, goal_verdicts, all_pass
 

@@ -127,7 +127,7 @@ def _validate_fdtd_spectra(spec: dict, result: dict) -> None:
             raise ValueError("FDTD spectrum does not cover approved grid")
     for row in result["candidate_results"]:
         cid = row["candidate_id"]
-        metrics, _, _ = compute_trial_metrics_and_verdicts(
+        metrics, verdicts, passes = compute_trial_metrics_and_verdicts(
             spec, trials[cid, row["corner_id"]], trials.get((cid, "nominal"))
         )
         if modes and "native_T_IM_max_db" not in metrics and any(
@@ -136,6 +136,11 @@ def _validate_fdtd_spectra(spec: dict, result: dict) -> None:
             raise ValueError("Missing native T evidence")
         if any(row["metrics_map"].get(k) != v for k, v in metrics.items()):
             raise ValueError("FDTD metrics inconsistent with S spectrum")
+        for alias in ("il_db", "il_max_db"):
+            if modes and alias in row["metrics_map"] and alias not in metrics and row["metrics_map"][alias] != metrics["IL_max_db"]:
+                raise ValueError("FDTD metrics inconsistent with S spectrum")
+        if row["goal_verdicts"] != verdicts or row["numeric_passes"] != passes:
+            raise ValueError("goal_verdict_consistency: FDTD verdict mismatch")
 
 
 def validate_result_v2(result: dict[str, Any], spec: dict[str, Any]) -> None:
@@ -167,12 +172,25 @@ def validate_result_v2(result: dict[str, Any], spec: dict[str, Any]) -> None:
     ):
         raise ValueError("invalid result provenance or cost")
 
+    from .engines.passive_common import _NATIVE_MMI_METRICS, goal_scope_key, native_mmi
+
     seen: dict[tuple[str, str], bool] = {
         (c["id"], k["id"]): False
         for c in spec["candidates"]
         for k in spec["corners"]
     }
     goals = spec["goals_v2"]
+    is_native_mmi = native_mmi(spec)
+    seen_goal_scopes: dict[str, tuple] = {}
+    for g in goals:
+        m_key = g["metric"]
+        if is_native_mmi and m_key in _NATIVE_MMI_METRICS:
+            continue
+        scope = goal_scope_key(g, is_native_mmi=is_native_mmi)
+        if m_key in seen_goal_scopes and seen_goal_scopes[m_key] != scope:
+            raise ValueError(f"Conflicting goal scopes for metric '{m_key}'")
+        seen_goal_scopes[m_key] = scope
+
     for row in candidate_results:
         if not isinstance(row, dict):
             raise ValueError("invalid or duplicate trial")
@@ -197,12 +215,17 @@ def validate_result_v2(result: dict[str, Any], spec: dict[str, Any]) -> None:
             metric = g["metric"]
             if metric not in metrics_map or gid not in goal_verdicts:
                 raise ValueError(f"goal_verdict_consistency: {gid}")
-            v = metrics_map[metric]
             got = goal_verdicts[gid]
+            if not isinstance(got, bool):
+                raise ValueError(f"goal_verdict_consistency: {gid}")
+            if is_native_mmi and metric in _NATIVE_MMI_METRICS:
+                passes = passes and got
+                continue
+            v = metrics_map[metric]
             comp = g["comparator"]
             thr = g["threshold"]
             want = (comp == "lte" and v <= thr) or (comp == "gte" and v >= thr)
-            if not isinstance(got, bool) or got != want:
+            if got != want:
                 raise ValueError(f"goal_verdict_consistency: {gid}")
             passes = passes and want
         if not isinstance(row.get("numeric_passes"), bool) or row["numeric_passes"] != passes:

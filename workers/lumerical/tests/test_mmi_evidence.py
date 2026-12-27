@@ -132,3 +132,147 @@ class MmiEvidenceTest(unittest.TestCase):
         self.spec["port_mappings"][2]["mode_index"] = 3
         with self.assertRaises(ValueError):
             self.extract()
+
+    def test_multi_goal_per_goal_scoping_and_aliases(self):
+        from copy import deepcopy
+        from photonpilot_worker.engines.passive_common import build_v2_result
+        from photonpilot_worker.physics_gates_v2 import evaluate_v2
+
+        trial = dict(
+            ports=["p1", "p2", "p3", "p4"],
+            port_in="p1",
+            mode_indices={"p1": 1, "p2": 1, "p3": 1, "p4": 1},
+            native_t=[{"p3": 0.51114088, "p4": 0.48878179}],
+            s_by_wl=[(1550.0, {
+                "p1": [0.000291216129, 0.00276609453],
+                "p2": [0.00115070493, 0.00003121219],
+                "p3": [-0.03470233, -0.43564657],
+                "p4": [0.41847313, -0.04289803],
+            })],
+        )
+        p4_goal = dict(id="il_p4", metric="modal_IL_max_db", comparator="lte", threshold=7.35, port_out="p4")
+        p3_goal = dict(id="il_p3", metric="modal_IL_max_db", comparator="lte", threshold=7.35, port_out="p3")
+        default_goal = dict(id="il_default", metric="modal_IL_max_db", comparator="lte", threshold=7.35)
+
+        # Both goal orders and default port vs explicit p4 must agree and reject forged all-pass.
+        for goals, pass_id in (
+            ([p4_goal, p3_goal], "il_p3"),
+            ([p3_goal, p4_goal], "il_p3"),
+            ([p4_goal, default_goal], "il_default"),
+        ):
+            self.spec["goals_v2"] = goals
+            result = build_v2_result(self.spec, solver_adapter="lumerical",
+                                     trial_outputs=[("c0", "nominal", trial)],
+                                     assumptions=["offline"], emit_sparam=False)
+            row = result["candidate_results"][0]
+            self.assertEqual(row["metrics_map"]["modal_IL_max_db"], 7.189844)
+            self.assertEqual(row["goal_verdicts"], {"il_p4": False, pass_id: True})
+            self.assertFalse(row["numeric_passes"])
+            evaluate_v2(self.spec, result)
+
+            forged = deepcopy(result)
+            forged["candidate_results"][0]["goal_verdicts"]["il_p4"] = True
+            forged["candidate_results"][0]["numeric_passes"] = True
+            with self.assertRaises(ValueError):
+                evaluate_v2(self.spec, forged)
+
+        # Unscoped il_db alias must use default p3, never inherit a preceding p4 IL_max_db goal.
+        for goals in (
+            [dict(id="il_p4", metric="IL_max_db", comparator="lte", threshold=7.35, port_out="p4"),
+             dict(id="alias", metric="il_db", comparator="lte", threshold=7.35)],
+            [dict(id="alias", metric="il_db", comparator="lte", threshold=7.35),
+             dict(id="il_p4", metric="IL_max_db", comparator="lte", threshold=7.35, port_out="p4")],
+        ):
+            self.spec["goals_v2"] = goals
+            result = build_v2_result(self.spec, solver_adapter="lumerical",
+                                     trial_outputs=[("c0", "nominal", trial)],
+                                     assumptions=["offline"], emit_sparam=False)
+            row = result["candidate_results"][0]
+            self.assertEqual(row["metrics_map"]["IL_max_db"], 7.521249)
+            self.assertEqual(row["metrics_map"]["il_db"], 7.189844)
+            self.assertEqual(row["goal_verdicts"], {"il_p4": False, "alias": True})
+            self.assertFalse(row["numeric_passes"])
+            evaluate_v2(self.spec, result)
+
+            tampered = deepcopy(result)
+            tampered["candidate_results"][0]["metrics_map"]["il_db"] = 7.521249
+            tampered["candidate_results"][0]["goal_verdicts"]["alias"] = False
+            with self.assertRaises(ValueError):
+                evaluate_v2(self.spec, tampered)
+
+        # Distinct sub-bands on the same metric evaluate independently in either order.
+        band_spec = deepcopy(self.spec)
+        band_spec["wavelength_nm"].update(start=1550, stop=1560, points=2)
+        band_trial = dict(
+            ports=["p1", "p2", "p3", "p4"],
+            port_in="p1",
+            mode_indices={"p1": 1, "p2": 1, "p3": 1, "p4": 1},
+            s_by_wl=[
+                (1550.0, {"p1": [0, 0], "p2": [0, 0], "p3": [0.5, 0], "p4": [0.4, 0]}),
+                (1560.0, {"p1": [0, 0], "p2": [0, 0], "p3": [0.4, 0], "p4": [0.5, 0]}),
+            ],
+        )
+        b1 = dict(id="b1", metric="modal_IL_max_db", comparator="lte", threshold=7.0, band_nm=[1550, 1551])
+        b2 = dict(id="b2", metric="modal_IL_max_db", comparator="lte", threshold=7.0, band_nm=[1559, 1560])
+        for goals in ([b1, b2], [b2, b1]):
+            band_spec["goals_v2"] = goals
+            result = build_v2_result(band_spec, solver_adapter="lumerical",
+                                     trial_outputs=[("c0", "nominal", band_trial)],
+                                     assumptions=["offline"], emit_sparam=False)
+            row = result["candidate_results"][0]
+            self.assertEqual(row["metrics_map"]["modal_IL_max_db"], 7.9588)
+            self.assertEqual(row["goal_verdicts"], {"b1": True, "b2": False})
+            self.assertFalse(row["numeric_passes"])
+            evaluate_v2(band_spec, result)
+            forged = deepcopy(result)
+            forged["candidate_results"][0]["goal_verdicts"]["b2"] = True
+            forged["candidate_results"][0]["numeric_passes"] = True
+            with self.assertRaises(ValueError):
+                evaluate_v2(band_spec, forged)
+
+        # Unexpressible conflicting scopes on non-recomputed metrics must be rejected explicitly.
+        band_spec["goals_v2"] = [
+            dict(id="er1", metric="ER_min_db", comparator="gte", threshold=10, band_nm=[1550, 1551]),
+            dict(id="er2", metric="ER_min_db", comparator="gte", threshold=10, band_nm=[1559, 1560]),
+        ]
+        with self.assertRaisesRegex(ValueError, "Conflicting goal scopes"):
+            calculate(band_spec, band_trial)
+
+    def test_threshold_rounding_boundary(self):
+        from copy import deepcopy
+        from photonpilot_worker.engines.passive_common import build_v2_result
+        from photonpilot_worker.physics_gates_v2 import evaluate_v2
+
+        trial = dict(
+            ports=["p1", "p2", "p3", "p4"],
+            port_in="p1",
+            mode_indices={"p1": 1, "p2": 1, "p3": 1, "p4": 1},
+            native_t=[{"p3": 0.51114088, "p4": 0.48878179}],
+            s_by_wl=[(1550.0, {
+                "p1": [0.000291216129, 0.00276609453],
+                "p2": [0.00115070493, 0.00003121219],
+                "p3": [-0.03470233, -0.43564657],
+                "p4": [0.41847313, -0.04289803],
+            })],
+        )
+        for thr, want_pass, forged_val in (
+            (7.18984395, False, 7.1898439),
+            (7.189844, True, 7.1898441),
+            (7.18984405, True, 7.1898441),
+        ):
+            self.spec["goals_v2"] = [dict(id="il", metric="modal_IL_max_db", comparator="lte", threshold=thr)]
+            result = build_v2_result(self.spec, solver_adapter="lumerical",
+                                     trial_outputs=[("c0", "nominal", trial)],
+                                     assumptions=["offline"], emit_sparam=False)
+            row = result["candidate_results"][0]
+            self.assertEqual(row["metrics_map"]["modal_IL_max_db"], 7.189844)
+            self.assertEqual(row["goal_verdicts"]["il"], want_pass)
+            self.assertEqual(row["numeric_passes"], want_pass)
+            evaluate_v2(self.spec, result)
+
+            forged = deepcopy(result)
+            forged["candidate_results"][0]["metrics_map"]["modal_IL_max_db"] = forged_val
+            forged["candidate_results"][0]["goal_verdicts"]["il"] = not want_pass
+            forged["candidate_results"][0]["numeric_passes"] = not want_pass
+            with self.assertRaises(ValueError):
+                evaluate_v2(self.spec, forged)
