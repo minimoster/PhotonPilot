@@ -400,7 +400,19 @@ func ValidateResultV2(r Result, s Spec) error {
 	}
 	modes := map[string]int{"p1": 1, "p2": 1, "p3": 1, "p4": 1}
 	source := "p1"
+	var grid map[float64]bool
 	if nativeMMI {
+		w := s.WavelengthNM
+		if w.Points < 1 || w.Points > 10001 {
+			return fmt.Errorf("invalid MMI grid size")
+		}
+		// Match Python wavelength_grid exactly, including operation order.
+		// Even a one-ULP shift can change which samples enter a goal band.
+		grid = make(map[float64]bool, w.Points)
+		for i := 0; i < w.Points; i++ {
+			wave := w.Start + (w.Stop-w.Start)*float64(i)/float64(max(1, w.Points-1))
+			grid[wave] = true
+		}
 		if len(s.PortMappings) > 0 && len(s.PortMappings) != len(modes) {
 			return fmt.Errorf("incomplete MMI mappings")
 		}
@@ -427,7 +439,12 @@ func ValidateResultV2(r Result, s Spec) error {
 	columns := map[column]bool{}
 	for _, sample := range r.SMatrix {
 		key := column{trial{sample.CandidateID, sample.CornerID}, sample.WavelengthNM, sample.PortIn}
-		if columns[key] || !seen[key.trial] || !within(key.wave, s.WavelengthNM.Start, s.WavelengthNM.Stop) || key.wave <= 0 || !validText(key.input) || len(sample.Outputs) == 0 {
+		validWave := within(key.wave, s.WavelengthNM.Start, s.WavelengthNM.Stop)
+		if nativeMMI {
+			// One source, unique columns and the per-trial count enforce full coverage.
+			validWave = grid[key.wave] && finite(key.wave)
+		}
+		if columns[key] || !seen[key.trial] || !validWave || key.wave <= 0 || !validText(key.input) || len(sample.Outputs) == 0 {
 			return fmt.Errorf("invalid or split S column")
 		}
 		columns[key] = true
