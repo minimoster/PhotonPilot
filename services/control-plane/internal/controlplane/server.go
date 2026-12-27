@@ -278,16 +278,27 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, map[string]string{"error": message, "code": code})
 }
 func decode(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
+	reject := func(err error, message string) bool {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "invalid_json", "JSON body exceeds size limit")
+		} else {
+			writeError(w, 400, "invalid_json", message)
+		}
+		return false
+	}
+	if r.ContentLength > limit {
+		return reject(&http.MaxBytesError{Limit: limit}, "")
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
 	if err := d.Decode(v); err != nil {
-		writeError(w, 400, "invalid_json", "Invalid or oversized JSON body: "+err.Error())
-		return false
+		return reject(err, "Invalid or oversized JSON body: "+err.Error())
 	}
+	// Checking for EOF can itself cross the limit on trailing whitespace.
 	if err := d.Decode(new(any)); err != io.EOF {
-		writeError(w, 400, "invalid_json", "Expected one JSON value")
-		return false
+		return reject(err, "Expected one JSON value")
 	}
 	return true
 }
