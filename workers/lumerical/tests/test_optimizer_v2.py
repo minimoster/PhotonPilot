@@ -6,6 +6,19 @@ from test_physics_gates_v2 import _sample_spec, _sample_result
 
 
 class TestOptimizerV2(unittest.TestCase):
+    def test_dominance_survives_normalization_rounding_and_overflow(self):
+        for comparator, threshold, worse, better in (
+            ("lte", 1, 2e-17, 1e-17),
+            ("gte", 0, 1e300, 2e300),
+        ):
+            with self.subTest(comparator=comparator):
+                history = [dict(values={"x": i}, metrics={"m": value}, engine="mode_eme")
+                           for i, value in enumerate((worse, better))]
+                result = suggest_v2([dict(name="x", bounds=[0, 1])], history,
+                                    [dict(metric="m", comparator=comparator, threshold=threshold)], 1)
+                self.assertEqual(result["pareto"], [{"x": 1}])
+                self.assertEqual([p["values"] for p in result["promotions"]], [{"x": 1}])
+
     def test_pareto_and_gate(self):
         parameters = [dict(name="x",bounds=[0,10],type="integer")]
         goals = [dict(metric=k,threshold=3,comparator="lte") for k in ("loss","imbalance")]

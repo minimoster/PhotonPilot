@@ -236,6 +236,10 @@ def suggest_v2(parameters, history, goals_v2, budget, seed=42):
     def distance(a, b):
         return math.sqrt(sum(((a[k]-b[k])/(hi-lo))**2 for k,(lo,hi,_,_) in axes.items()))
 
+    # Compare directed metrics directly. Normalization can collapse distinct
+    # values through cancellation or overflow before the dominance test.
+    directions = [1 if g["comparator"] == "lte" else -1 for g in goals_v2]
+    targets = [d * g["threshold"] for d, g in zip(directions, goals_v2)]
     seen, bad, scores = [], [], []
     for row in history:
         x = row["values"]
@@ -248,16 +252,15 @@ def suggest_v2(parameters, history, goals_v2, budget, seed=42):
             bad.append(x)
             continue
         if all(g["metric"] in row.get("metrics", {}) for g in goals_v2):
-            scores.append(([(finite(row["metrics"][g["metric"]], "metric")-g["threshold"])
-                            * (1 if g["comparator"]=="lte" else -1)/max(abs(g["threshold"]),1e-9)
-                            for g in goals_v2], row))
+            scores.append(([d * finite(row["metrics"][g["metric"]], "metric")
+                            for d, g in zip(directions, goals_v2)], row))
 
     import re
     if any(re.search("converg|shutoff|ripple|insufficient.*mode|boundary|passiv|truncat|diverg", gate, re.I)
            for row in history for gate in row.get("failed_gates", [])):
         return {"recommended_action":"fix_setup","candidates":[],"pareto":[],"promotions":[]}
     front = [(a,r) for a,r in scores if not any(a!=b and all(y<=x for x,y in zip(a,b)) for b,_ in scores)]
-    front.sort(key=lambda pair: sum(max(0,z) for z in pair[0]))
+    front.sort(key=lambda pair: sum(max(0, v-t)/max(abs(t), 1e-9) for v, t in zip(pair[0], targets)))
     rng = random.Random(seed)
     out = []
     for n in range(budget):
@@ -281,7 +284,8 @@ def suggest_v2(parameters, history, goals_v2, budget, seed=42):
         out.append({"id":f"opt-{n+1}", "values":x})
     return {"candidates":out, "pareto":[r["values"] for _,r in front],
             "promotions":[{"values":r["values"],"targets":["fdtd","interconnect"]}
-                          for a,r in front if max(a)<=0 and r.get("engine") in ("mode_eme","mode_fde","mode_varfdtd")][:budget]}
+                          for a,r in front if all(v <= t for v, t in zip(a, targets))
+                          and r.get("engine") in ("mode_eme","mode_fde","mode_varfdtd")][:budget]}
 
 
 if __name__=="__main__":
