@@ -66,6 +66,26 @@ export function shouldSelectCreatedRun(
   return currentProjectID === originProjectID || (!originProjectID && currentProjectID === targetProjectID);
 }
 
+export async function applyCancellation(
+  target: Pick<Run, 'project_id' | 'id'>,
+  response: Promise<Run>,
+  selection: () => { projectID: string; runID?: string },
+  receiveRun: (run: Run) => void,
+  setToast: (text: string) => void,
+  setError: (text: string) => void,
+) {
+  const stillSelected = () => {
+    const { projectID, runID } = selection();
+    return projectID === target.project_id && runID === target.id;
+  };
+  try {
+    receiveRun(await response);
+    if (stillSelected()) setToast('取消请求已记录');
+  } catch (failure) {
+    if (stillSelected()) setError(message(failure));
+  }
+}
+
 export function isLatestGlobalLoad(requestSeq: number, latestSeq: number): boolean {
   return requestSeq === latestSeq;
 }
@@ -346,14 +366,13 @@ export default function App() {
     const current = runRef.current;
     if (!current || !isPending(current.status) || mutationLock.current) return;
     mutationLock.current = true; setBusy('cancel');
-    const stillSelected = () => projectRef.current === current.project_id && runRef.current?.id === current.id;
     try {
-      receiveRun(await post<Run>('/runs/' + current.id + '/cancel', {}));
-      if (stillSelected()) setToast('取消请求已记录');
-    } catch (failure) {
-      if (stillSelected()) setError(message(failure));
-    }
-    finally { mutationLock.current = false; setBusy(''); }
+      await applyCancellation(
+        current, post<Run>('/runs/' + current.id + '/cancel', {}),
+        () => ({ projectID: projectRef.current, runID: runRef.current?.id }),
+        receiveRun, setToast, setError,
+      );
+    } finally { mutationLock.current = false; setBusy(''); }
   };
   const exportRun = async () => {
     const current = runRef.current;
