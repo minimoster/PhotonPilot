@@ -98,6 +98,7 @@ class DevicePackSpec:
     signal_ports: tuple[str, ...] = ("p2",)
     drop_ports: tuple[str, ...] = ()
     xtalk_ports: tuple[str, ...] = ()
+    signal_ports_by_builder: tuple[tuple[str, tuple[str, ...]], ...] = ()
     alt_ports_by_builder: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
@@ -228,6 +229,7 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
         supported_engines=("mode_eme", "mode_varfdtd", "fdtd"),
         supported_stacks=("soi_220nm", "sin_400nm"),
         ports=("p1", "p2", "p3"),
+        signal_ports_by_builder=(("mmi_2x2", ("p3", "p4")),),
         alt_ports_by_builder=(("mmi_2x2", ("p1", "p2", "p3", "p4")),),
         signal_ports=("p2", "p3"),
         parameters=(

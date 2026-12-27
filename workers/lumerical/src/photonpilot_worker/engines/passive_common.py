@@ -1,6 +1,7 @@
 """Shared helpers for v2 passive optical engine adapters (FDE, EME, varFDTD, FDTD)."""
 from __future__ import annotations
 
+from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 import hashlib
 import json
 import math
@@ -22,6 +23,9 @@ from .session import ENGINES, session
 from .sparam import write_sparam
 
 _POWER_FLOOR = 1e-12
+_DEC_PREC = 70
+_POWER_FLOOR_DEC = Decimal("1e-12")
+_SIX_PLACES = Decimal("0.000001")
 
 
 def wavelength_grid(spec: dict[str, Any]) -> list[float]:
@@ -183,6 +187,26 @@ def _port_power(outputs: dict[str, list[float]], port: str) -> float:
     return max(_POWER_FLOOR, float(re_v) * float(re_v) + float(im_v) * float(im_v))
 
 
+def _port_power_dec(outputs: dict[str, list[float]], port: str) -> Decimal:
+    if port not in outputs:
+        return _POWER_FLOOR_DEC
+    re_v, im_v = outputs[port]
+    with localcontext() as ctx:
+        ctx.prec = _DEC_PREC
+        dr = Decimal.from_float(float(re_v))
+        di = Decimal.from_float(float(im_v))
+        p = dr * dr + di * di
+        return p if p > _POWER_FLOOR_DEC else _POWER_FLOOR_DEC
+
+
+def _round_db_dec(value: Decimal, scale: int) -> float:
+    with localcontext() as ctx:
+        ctx.prec = _DEC_PREC
+        rounded = (Decimal(scale) * value.log10()).quantize(_SIX_PLACES, rounding=ROUND_HALF_EVEN)
+        out = float(rounded)
+        return 0.0 if out == 0.0 else out
+
+
 def _contiguous_bandwidth_nm(wls: list[float], db_vals: list[float], drop_db: float) -> float:
     if len(wls) < 2:
         return 0.0
@@ -206,6 +230,7 @@ def _compute_spectral_metrics(
     band_nm: list[float] | None = None,
     port_in: str | None = None,
     port_out: str | None = None,
+    builder_id: str | None = None,
 ) -> dict[str, float]:
     if not s_by_wl:
         return {}
@@ -215,35 +240,50 @@ def _compute_spectral_metrics(
         if band_nm is None or (band_nm[0] - 1e-9 <= wl <= band_nm[1] + 1e-9)
     ]
     if not filtered:
+        if builder_id == "mmi_2x2":
+            raise ValueError("No MMI samples in approved band")
         filtered = list(s_by_wl)
     wls = [wl for wl, _ in filtered]
     p_in = port_in or ports[0]
 
     # Signal, drop, and crosstalk port defaults per pack
-    sig_ports = [port_out] if port_out else [p for p in pack.signal_ports if p in filtered[0][1]]
+    signals = dict(pack.signal_ports_by_builder).get(builder_id or "")
+    if signals:
+        if any(not set(signals).issubset(out) for _, out in filtered):
+            raise ValueError("Incomplete builder signal port evidence")
+        sig_ports = list(signals)
+    else:
+        sig_ports = [port_out] if port_out else [p for p in pack.signal_ports if p in filtered[0][1]]
     if not sig_ports:
         sig_ports = [p for p in ports if p != p_in and p in filtered[0][1]][:1] or [p_in]
     drop_ports = [p for p in pack.drop_ports if p in filtered[0][1]]
     xtalk_ports = [p for p in pack.xtalk_ports if p in filtered[0][1]]
 
     # Primary signal transmission (use first signal port for per-port IL / BW)
-    primary_out = sig_ports[0]
+    primary_out = port_out or sig_ports[0]
+    if builder_id == "mmi_2x2" and any(primary_out not in out for _, out in filtered):
+        raise ValueError(f"Unknown MMI output port '{primary_out}'")
     p_sig_list = [_port_power(out, primary_out) for _, out in filtered]
-    il_list = [-10.0 * math.log10(p) for p in p_sig_list]
     trans_db_list = [10.0 * math.log10(p) for p in p_sig_list]
     refl_list = [_port_power(out, p_in) for _, out in filtered]
     rl_list = [-10.0 * math.log10(r) for r in refl_list]
 
-    il_max_db = max(il_list)
+    min_sig_p = min(_port_power_dec(out, primary_out) for _, out in filtered)
+    il_max_db = _round_db_dec(min_sig_p, -10)
     rl_min_db = min(rl_list)
 
     # Imbalance across multi-output splitters/couplers
     if len(sig_ports) >= 2:
-        imb_list = [
-            abs(10.0 * math.log10(_port_power(out, sig_ports[0]) / _port_power(out, sig_ports[1])))
-            for _, out in filtered
-        ]
-        imbalance_max_db = max(imb_list)
+        with localcontext() as ctx:
+            ctx.prec = _DEC_PREC
+            max_ratio = Decimal(1)
+            for _, out in filtered:
+                p0 = _port_power_dec(out, sig_ports[0])
+                p1 = _port_power_dec(out, sig_ports[1])
+                ratio = (p0 / p1) if p0 >= p1 else (p1 / p0)
+                if ratio > max_ratio:
+                    max_ratio = ratio
+        imbalance_max_db = _round_db_dec(max_ratio, 10)
     else:
         imbalance_max_db = 0.0
 
@@ -294,10 +334,10 @@ def _compute_spectral_metrics(
     center_err = abs(wls[peak_idx] - target_wl)
 
     return {
-        "IL_max_db": round(il_max_db, 6),
+        "IL_max_db": il_max_db,
         "ER_min_db": round(er_min_db, 6),
         "ER_change_max_db": round(er_change_max_db, 6),
-        "imbalance_max_db": round(imbalance_max_db, 6),
+        "imbalance_max_db": imbalance_max_db,
         "return_loss_min_db": round(rl_min_db, 6),
         "crosstalk_max_db": round(crosstalk_max_db, 6),
         "bandwidth_1db_nm": round(bw_1db, 6),
@@ -314,6 +354,75 @@ _METRIC_ALIASES = {
     "er_change_max_db": "ER_change_max_db",
 }
 
+_MMI_PORT_OUT_METRICS = frozenset({"modal_IL_max_db", "IL_max_db", "il_db", "il_max_db"})
+_NATIVE_MMI_METRICS = _MMI_PORT_OUT_METRICS | frozenset({
+    "modal_imbalance_max_db",
+    "imbalance_max_db",
+    "native_T_IM_max_db",
+    "native_T_EL_max_db",
+})
+
+
+def goal_scope_key(goal: dict[str, Any], *, is_native_mmi: bool) -> tuple:
+    band = tuple(float(x) for x in goal["band_nm"]) if goal.get("band_nm") else None
+    metric = goal["metric"]
+    if is_native_mmi and metric in _NATIVE_MMI_METRICS:
+        out = (goal.get("port_out") or "p3") if metric in _MMI_PORT_OUT_METRICS else ""
+        return (out, band)
+    return (goal.get("port_in") or "", goal.get("port_out") or "", band)
+
+
+def native_mmi(spec):
+    return (spec.get("engine") == "fdtd" and spec.get("execution_mode") == "lumerical"
+            and spec["device_pack"] == "mmi_splitter"
+            and spec["project_source"].get("builder_id") == "mmi_2x2")
+
+
+def mmi_column(spec):
+    inputs = {g["port_in"] for g in spec["goals_v2"] if g.get("port_in")}
+    if len(inputs) > 1 or not inputs <= {"p1", "p2"}:
+        raise ValueError("Conflicting MMI input columns")
+    source = next(iter(inputs), "p1")
+    modes = {m["port_id"]: m["mode_index"] for m in spec.get("port_mappings") or []}
+    ports = ports_for_pack("mmi_splitter", "mmi_2x2")
+    if modes and (set(modes) != set(ports) or len(spec["port_mappings"]) != len(ports)):
+        raise ValueError("Unverified MMI port roles")
+    return source, modes or dict.fromkeys(ports, 1)
+
+
+def _mmi_metrics(metrics, data, spec, band=None):
+    source, modes = mmi_column(spec)
+    if data.get("port_in") != source or data.get("mode_indices") != modes:
+        raise ValueError("Unverified MMI excitation or modes")
+    metrics["modal_imbalance_max_db"] = metrics.pop("imbalance_max_db")
+    metrics["modal_IL_max_db"] = metrics["IL_max_db"]
+    samples = data.get("native_t")
+    if samples is None:
+        return
+    if len(samples) != len(data["s_by_wl"]):
+        raise ValueError("Incomplete native T")
+    with localcontext() as ctx:
+        ctx.prec = _DEC_PREC
+        min_sum: Decimal | None = None
+        max_ratio = Decimal(1)
+        for (wl, _), row in zip(data["s_by_wl"], samples):
+            if set(row) != {"p3", "p4"} or not all(math.isfinite(v) and v > 0 for v in row.values()):
+                raise ValueError("Invalid native T")
+            if band and not band[0] <= wl <= band[1]:
+                continue
+            da = Decimal.from_float(float(row["p3"]))
+            db = Decimal.from_float(float(row["p4"]))
+            total = da + db
+            if min_sum is None or total < min_sum:
+                min_sum = total
+            ratio = (da / db) if da >= db else (db / da)
+            if ratio > max_ratio:
+                max_ratio = ratio
+    if min_sum is None:
+        raise ValueError("No native T in band")
+    metrics["native_T_EL_max_db"] = _round_db_dec(min_sum, -10)
+    metrics["native_T_IM_max_db"] = metrics["imbalance_max_db"] = _round_db_dec(max_ratio, 10)
+
 
 def compute_trial_metrics_and_verdicts(
     spec: dict[str, Any],
@@ -322,48 +431,81 @@ def compute_trial_metrics_and_verdicts(
 ) -> tuple[dict[str, float], dict[str, bool], bool]:
     """Compute metrics_map, goal_verdicts, and numeric_passes for one (candidate, corner)."""
     pack_id = spec["device_pack"]
+    if (spec["project_source"].get("builder_id") == "mmi_2x2" and not native_mmi(spec)
+            and any(g.get("port_in", "p1") != "p1" for g in spec["goals_v2"])):
+        raise ValueError("Unverified MMI input column")
     ports = trial_data.get("ports") or list(ports_for_pack(pack_id, spec["project_source"].get("builder_id"), spec.get("port_mappings")))
-    metrics_map: dict[str, float] = {}
-    metrics_map.update(trial_data.get("fde_metrics") or {})
+    base_metrics: dict[str, float] = {}
+    base_metrics.update(trial_data.get("fde_metrics") or {})
 
     s_by_wl = trial_data.get("s_by_wl") or []
+    builder_id = spec["project_source"].get("builder_id")
     nom_s = (nominal_trial_data or {}).get("s_by_wl")
+    is_native_mmi = native_mmi(spec)
+    source = trial_data.get("port_in") if is_native_mmi else None
     if s_by_wl:
-        metrics_map.update(_compute_spectral_metrics(pack_id, ports, s_by_wl, nominal_s_by_wl=nom_s))
+        base_metrics.update(_compute_spectral_metrics(
+            pack_id, ports, s_by_wl, nominal_s_by_wl=nom_s, builder_id=builder_id, port_in=source))
+        if is_native_mmi:
+            _mmi_metrics(base_metrics, trial_data, spec)
     else:
         # FDE-only fallback if a goal asks for IL/bend loss from propagation loss
-        loss_cm = metrics_map.get("loss_db_cm", 0.0)
-        metrics_map.setdefault("IL_max_db", round(loss_cm * 0.002 + metrics_map.get("bend_loss_db", 0.0), 6))
+        loss_cm = base_metrics.get("loss_db_cm", 0.0)
+        base_metrics.setdefault("IL_max_db", round(loss_cm * 0.002 + base_metrics.get("bend_loss_db", 0.0), 6))
 
-    # Populate goal-specific band/port overrides and lowercase aliases requested in goals_v2
+    # Evaluate each goal independently from base_metrics so scoped goals never overwrite one another.
+    metrics_map = dict(base_metrics)
+    seen_scopes: dict[str, set[tuple]] = {}
+    scoped_values: dict[str, float] = {}
     goal_verdicts: dict[str, bool] = {}
     all_pass = True
     for g in spec["goals_v2"]:
         m_key = g["metric"]
+        canonical = _METRIC_ALIASES.get(m_key, m_key)
+        scope = goal_scope_key(g, is_native_mmi=is_native_mmi)
+        recomputed = is_native_mmi and m_key in _NATIVE_MMI_METRICS
+        scopes = seen_scopes.setdefault(m_key, set())
+        if not recomputed and scopes and scope not in scopes:
+            raise ValueError(f"Conflicting goal scopes for metric '{m_key}'")
+        scopes.add(scope)
+
         if (g.get("band_nm") or g.get("port_in") or g.get("port_out")) and s_by_wl:
             scoped = _compute_spectral_metrics(
                 pack_id,
                 ports,
                 s_by_wl,
                 nominal_s_by_wl=nom_s,
+                builder_id=builder_id,
                 band_nm=g.get("band_nm"),
-                port_in=g.get("port_in"),
+                port_in=g.get("port_in") or source,
                 port_out=g.get("port_out"),
             )
-            canonical = _METRIC_ALIASES.get(m_key, m_key)
-            if canonical in scoped:
-                metrics_map[m_key] = scoped[canonical]
-        if m_key not in metrics_map:
-            alias = _METRIC_ALIASES.get(m_key)
-            if alias and alias in metrics_map:
-                metrics_map[m_key] = metrics_map[alias]
-            else:
+            if is_native_mmi:
+                _mmi_metrics(scoped, trial_data, spec, g.get("band_nm"))
+            if canonical not in scoped:
                 raise ValueError(f"Metric '{m_key}' required by goal '{g['id']}' was not produced by engine '{spec['engine']}'")
-        val = float(metrics_map[m_key])
+            val = float(scoped[canonical])
+        elif m_key in base_metrics:
+            val = float(base_metrics[m_key])
+        elif canonical in base_metrics:
+            val = float(base_metrics[canonical])
+        else:
+            raise ValueError(f"Metric '{m_key}' required by goal '{g['id']}' was not produced by engine '{spec['engine']}'")
+
+        scoped_values[m_key] = val
         thr = float(g["threshold"])
         passed = (val <= thr) if g["comparator"] == "lte" else (val >= thr)
         goal_verdicts[g["id"]] = passed
         all_pass = all_pass and passed
+
+    for m_key, scopes in seen_scopes.items():
+        canonical = _METRIC_ALIASES.get(m_key, m_key)
+        if len(scopes) == 1:
+            metrics_map[m_key] = scoped_values[m_key]
+        elif m_key in base_metrics:
+            metrics_map[m_key] = float(base_metrics[m_key])
+        elif canonical in base_metrics:
+            metrics_map[m_key] = float(base_metrics[canonical])
 
     return metrics_map, goal_verdicts, all_pass
 
@@ -412,14 +554,16 @@ def build_v2_result(
         ports = data.get("ports") or []
         if ports and not all_ports:
             all_ports = list(ports)
-        p_in = ports[0] if ports else "p1"
-        for wl, outputs in data.get("s_by_wl") or ():
+        p_in = data.get("port_in") or (ports[0] if ports else "p1")
+        for index, (wl, outputs) in enumerate(data.get("s_by_wl") or ()):
             s_matrix.append({
                 "candidate_id": cid,
                 "corner_id": kid,
                 "wavelength_nm": float(wl),
                 "port_in": p_in,
                 "outputs": outputs,
+                **({"mode_indices": data["mode_indices"]} if native_mmi(spec) else {}),
+                **({"native_t": data["native_t"][index]} if "native_t" in data else {}),
             })
         if kid == "nominal" and not mode_table and data.get("mode_table"):
             mode_table = list(data["mode_table"])

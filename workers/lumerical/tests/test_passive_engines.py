@@ -231,6 +231,34 @@ def make_pack_spec(
 
 
 class PassiveEnginesTest(unittest.TestCase):
+    def test_mmi_builder_signal_roles(self):
+        from photonpilot_worker.engines.passive_common import compute_trial_metrics_and_verdicts
+
+        spec = make_pack_spec("mmi_splitter", engine="fdtd", builder_id="mmi_2x2")
+        goal = {"id": "il", "metric": "IL_max_db", "comparator": "lte", "threshold": 7}
+        spec["goals_v2"] = [goal]
+        outputs = {"p1": [0, 0], "p2": [0.001, 0], "p3": [0, 0.5], "p4": [0.25, 0]}
+        trial = {"s_by_wl": [(1550, outputs)]}
+        metrics, verdicts, _ = compute_trial_metrics_and_verdicts(spec, trial)
+        self.assertEqual(metrics["IL_max_db"], 6.0206)
+        self.assertEqual(metrics["imbalance_max_db"], 6.0206)
+        self.assertTrue(verdicts["il"])
+        goal["band_nm"] = [1540, 1560]
+        self.assertEqual(compute_trial_metrics_and_verdicts(spec, trial)[0]["IL_max_db"], 6.0206)
+        spec["port_mappings"] = [
+            {"port_id": port, "monitor_object": name, "result_dataset": "S", "mode_index": 1}
+            for port, name in zip(("p1", "p4", "p2", "p3"), ("src", "lower", "near", "upper"))
+        ]
+        goal["port_out"] = "p4"
+        self.assertEqual(compute_trial_metrics_and_verdicts(spec, trial)[0]["IL_max_db"], 12.0412)
+        del goal["port_out"]
+        del spec["port_mappings"]
+        del outputs["p4"]
+        with self.assertRaisesRegex(ValueError, "signal port"):
+            compute_trial_metrics_and_verdicts(spec, trial)
+        spec["project_source"]["builder_id"] = "mmi_1x2"
+        self.assertEqual(compute_trial_metrics_and_verdicts(spec, trial)[0]["IL_max_db"], 60)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -552,6 +580,8 @@ class PassiveEnginesTest(unittest.TestCase):
 
         mmi2 = make_pack_spec("mmi_splitter", engine="mode_eme", builder_id="mmi_2x2", wl_points=5)
         r2 = attach_evidence_v2(mmi2, select(mmi2).run(mmi2))
+        out = r2["s_matrix"][0]["outputs"]
+        self.assertGreater(abs(complex(*out["p4"])), abs(complex(*out["p2"])))
         self.assertEqual(set(r2["s_matrix"][0]["outputs"]), {"p1", "p2", "p3", "p4"})
 
 

@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math/big"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -20,6 +22,301 @@ func validMetrics(m map[string]float64) bool {
 		}
 	}
 	return true
+}
+
+const mmiBigPrec = 256
+
+var (
+	bigOne   = bigF(1)
+	bigFloor = bigRat(1, 1e12)
+	// ln(2) = 2*atanh(1/3), ln(10) = 3*ln(2) + 2*atanh(1/9) since 5/4 = (1+1/9)/(1-1/9).
+	bigLn2  = new(big.Float).SetPrec(mmiBigPrec).Mul(bigF(2), bigAtanh(bigRat(1, 3)))
+	bigLn10 = new(big.Float).SetPrec(mmiBigPrec).Add(
+		new(big.Float).SetPrec(mmiBigPrec).Mul(bigF(3), bigLn2),
+		new(big.Float).SetPrec(mmiBigPrec).Mul(bigF(2), bigAtanh(bigRat(1, 9))),
+	)
+)
+
+func bigF(v float64) *big.Float {
+	return new(big.Float).SetPrec(mmiBigPrec).SetFloat64(v)
+}
+
+func bigRat(num, den int64) *big.Float {
+	return new(big.Float).SetPrec(mmiBigPrec).Quo(
+		new(big.Float).SetPrec(mmiBigPrec).SetInt64(num),
+		new(big.Float).SetPrec(mmiBigPrec).SetInt64(den),
+	)
+}
+
+func bigAtanh(t *big.Float) *big.Float {
+	t2 := new(big.Float).SetPrec(mmiBigPrec).Mul(t, t)
+	pow := new(big.Float).SetPrec(mmiBigPrec).Set(t)
+	sum := new(big.Float).SetPrec(mmiBigPrec).Set(t)
+	term := new(big.Float).SetPrec(mmiBigPrec)
+	denom := new(big.Float).SetPrec(mmiBigPrec)
+	next := new(big.Float).SetPrec(mmiBigPrec)
+	for k := int64(3); ; k += 2 {
+		pow.Mul(pow, t2)
+		denom.SetInt64(k)
+		term.Quo(pow, denom)
+		next.Add(sum, term)
+		if next.Cmp(sum) == 0 {
+			return sum
+		}
+		sum.Set(next)
+	}
+}
+
+func bigLn(x *big.Float) *big.Float {
+	if x.Cmp(bigOne) == 0 {
+		return bigF(0)
+	}
+	var m big.Float
+	m.SetPrec(mmiBigPrec)
+	exp := x.MantExp(&m)
+	for range 3 {
+		m.Sqrt(&m)
+	}
+	num := new(big.Float).SetPrec(mmiBigPrec).Sub(&m, bigOne)
+	den := new(big.Float).SetPrec(mmiBigPrec).Add(&m, bigOne)
+	t := new(big.Float).SetPrec(mmiBigPrec).Quo(num, den)
+	res := bigAtanh(t)
+	res.Mul(res, bigF(16))
+	if exp != 0 {
+		shift := new(big.Float).SetPrec(mmiBigPrec).Mul(new(big.Float).SetPrec(mmiBigPrec).SetInt64(int64(exp)), bigLn2)
+		res.Add(res, shift)
+	}
+	return res
+}
+
+func bigRoundDB(x *big.Float, scale float64) float64 {
+	if x.Cmp(bigOne) == 0 {
+		return 0
+	}
+	v := bigLn(x)
+	v.Quo(v, bigLn10)
+	v.Mul(v, bigF(scale))
+	out, err := strconv.ParseFloat(v.Text('f', 6), 64)
+	if err != nil || out == 0 {
+		return 0
+	}
+	return out
+}
+
+func bigPortPower(z []float64) *big.Float {
+	re := bigF(z[0])
+	im := bigF(z[1])
+	re.Mul(re, re)
+	im.Mul(im, im)
+	re.Add(re, im)
+	if re.Cmp(bigFloor) < 0 {
+		return new(big.Float).SetPrec(mmiBigPrec).Set(bigFloor)
+	}
+	return re
+}
+
+func bigMaxRatio(a, b *big.Float) *big.Float {
+	if a.Cmp(b) >= 0 {
+		return new(big.Float).SetPrec(mmiBigPrec).Quo(a, b)
+	}
+	return new(big.Float).SetPrec(mmiBigPrec).Quo(b, a)
+}
+
+func isMMIModalMetric(metric string) bool {
+	switch metric {
+	case "modal_imbalance_max_db", "modal_IL_max_db", "IL_max_db", "il_db", "il_max_db":
+		return true
+	}
+	return false
+}
+
+func isMMINativeTMetric(metric string) bool {
+	switch metric {
+	case "imbalance_max_db", "native_T_IM_max_db", "native_T_EL_max_db":
+		return true
+	}
+	return false
+}
+
+func isNativeMMIMetric(metric string) bool {
+	return isMMIModalMetric(metric) || isMMINativeTMetric(metric)
+}
+
+func goalPasses(v float64, g GoalV2) bool {
+	return g.Comparator == "lte" && v <= g.Threshold || g.Comparator == "gte" && v >= g.Threshold
+}
+
+type mmiScope struct {
+	output string
+	hasB   bool
+	b0, b1 float64
+}
+
+func mmiScopeOf(g GoalV2) mmiScope {
+	sc := mmiScope{}
+	if isMMIModalMetric(g.Metric) && g.Metric != "modal_imbalance_max_db" {
+		sc.output = g.PortOut
+		if sc.output == "" {
+			sc.output = "p3"
+		}
+	}
+	if len(g.BandNM) == 2 {
+		sc.hasB, sc.b0, sc.b1 = true, g.BandNM[0], g.BandNM[1]
+	}
+	return sc
+}
+
+func computeMMIMetric(samples []SMatrixSample, metric string, sc mmiScope) (float64, error) {
+	if isMMINativeTMetric(metric) {
+		var minSum, maxRatio *big.Float
+		for _, sample := range samples {
+			a, b := sample.NativeT["p3"], sample.NativeT["p4"]
+			if len(sample.NativeT) != 2 || !finite(a) || !finite(b) || a <= 0 || b <= 0 {
+				return 0, fmt.Errorf("missing native MMI power")
+			}
+			if sc.hasB && !within(sample.WavelengthNM, sc.b0, sc.b1) {
+				continue
+			}
+			da, db := bigF(a), bigF(b)
+			if metric == "native_T_EL_max_db" {
+				sum := new(big.Float).SetPrec(mmiBigPrec).Add(da, db)
+				if minSum == nil || sum.Cmp(minSum) < 0 {
+					minSum = sum
+				}
+			} else {
+				ratio := bigMaxRatio(da, db)
+				if maxRatio == nil || ratio.Cmp(maxRatio) > 0 {
+					maxRatio = ratio
+				}
+			}
+		}
+		if metric == "native_T_EL_max_db" {
+			if minSum == nil {
+				return 0, fmt.Errorf("inconsistent native MMI power")
+			}
+			return bigRoundDB(minSum, -10), nil
+		}
+		if maxRatio == nil {
+			return 0, fmt.Errorf("inconsistent native MMI power")
+		}
+		return bigRoundDB(maxRatio, 10), nil
+	}
+	output := sc.output
+	if output == "" {
+		output = "p3"
+	}
+	var minP, maxRatio *big.Float
+	for _, sample := range samples {
+		if sc.hasB && (sample.WavelengthNM < sc.b0-1e-9 || sample.WavelengthNM > sc.b1+1e-9) {
+			continue
+		}
+		if _, ok := sample.Outputs[output]; !ok {
+			return 0, fmt.Errorf("unknown MMI output")
+		}
+		if metric == "modal_imbalance_max_db" {
+			ratio := bigMaxRatio(bigPortPower(sample.Outputs["p3"]), bigPortPower(sample.Outputs["p4"]))
+			if maxRatio == nil || ratio.Cmp(maxRatio) > 0 {
+				maxRatio = ratio
+			}
+		} else {
+			p := bigPortPower(sample.Outputs[output])
+			if minP == nil || p.Cmp(minP) < 0 {
+				minP = p
+			}
+		}
+	}
+	if metric == "modal_imbalance_max_db" {
+		if maxRatio == nil {
+			return 0, fmt.Errorf("inconsistent modal S metric %s", metric)
+		}
+		return bigRoundDB(maxRatio, 10), nil
+	}
+	if minP == nil {
+		return 0, fmt.Errorf("inconsistent modal S metric %s", metric)
+	}
+	return bigRoundDB(minP, -10), nil
+}
+
+// The worker stores one selected complex amplitude per logical port. Source
+// and mode identities are checked before these columns enter the trial.
+func validateNativeMMITrial(samples []SMatrixSample, row CandidateResult, goals []GoalV2) error {
+	goalScopes := map[string]map[mmiScope]bool{}
+	passes := true
+	for _, g := range goals {
+		if len(g.BandNM) != 0 && len(g.BandNM) != 2 {
+			return fmt.Errorf("invalid MMI band")
+		}
+		if g.PortOut != "" {
+			if _, ok := samples[0].Outputs[g.PortOut]; !ok {
+				return fmt.Errorf("unknown MMI output")
+			}
+		}
+		if len(g.BandNM) == 2 {
+			matched := false
+			for _, sample := range samples {
+				if sample.WavelengthNM >= g.BandNM[0]-1e-9 && sample.WavelengthNM <= g.BandNM[1]+1e-9 {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return fmt.Errorf("empty MMI band")
+			}
+		}
+		var val float64
+		if isNativeMMIMetric(g.Metric) {
+			sc := mmiScopeOf(g)
+			if goalScopes[g.Metric] == nil {
+				goalScopes[g.Metric] = map[mmiScope]bool{}
+			}
+			goalScopes[g.Metric][sc] = true
+			var err error
+			val, err = computeMMIMetric(samples, g.Metric, sc)
+			if err != nil {
+				return err
+			}
+		} else {
+			val = row.MetricsMap[g.Metric]
+		}
+		want := goalPasses(val, g)
+		if got, ok := row.GoalVerdicts[g.ID]; !ok || got != want {
+			return fmt.Errorf("goal_verdict_consistency: %s", g.ID)
+		}
+		passes = passes && want
+	}
+	if passes != row.NumericPasses {
+		return fmt.Errorf("goal_verdict_consistency: numeric_passes mismatch")
+	}
+	for _, key := range []string{"modal_imbalance_max_db", "modal_IL_max_db", "IL_max_db", "il_db", "il_max_db", "imbalance_max_db", "native_T_IM_max_db", "native_T_EL_max_db"} {
+		reported, present := row.MetricsMap[key]
+		scopes := goalScopes[key]
+		if isMMINativeTMetric(key) && !present && samples[0].NativeT == nil {
+			continue
+		}
+		if (key == "il_db" || key == "il_max_db") && !present && len(scopes) == 0 {
+			continue
+		}
+		sc := mmiScope{}
+		if key != "modal_imbalance_max_db" && isMMIModalMetric(key) {
+			sc.output = "p3"
+		}
+		if len(scopes) == 1 {
+			for only := range scopes {
+				sc = only
+			}
+		}
+		want, err := computeMMIMetric(samples, key, sc)
+		if err != nil {
+			return err
+		}
+		if !present || reported != want {
+			if isMMINativeTMetric(key) {
+				return fmt.Errorf("inconsistent native MMI power")
+			}
+			return fmt.Errorf("inconsistent modal S metric %s", key)
+		}
+	}
+	return nil
 }
 
 func ValidateResultV2(r Result, s Spec) error {
@@ -43,6 +340,29 @@ func ValidateResultV2(r Result, s Spec) error {
 			seen[trial{c.ID, k.ID}] = false
 		}
 	}
+	nativeMMI := s.ExecutionMode == "lumerical" && s.Engine == "fdtd" && s.DevicePack == "mmi_splitter" && s.ProjectSource != nil && s.ProjectSource.BuilderID == "mmi_2x2"
+	type rawScope struct {
+		portIn, portOut string
+		hasB            bool
+		b0, b1          float64
+	}
+	nonMMIScopes := map[string]rawScope{}
+	for _, g := range s.GoalsV2 {
+		if len(g.BandNM) != 0 && len(g.BandNM) != 2 {
+			return fmt.Errorf("invalid goal band")
+		}
+		if nativeMMI && isNativeMMIMetric(g.Metric) {
+			continue
+		}
+		sc := rawScope{portIn: g.PortIn, portOut: g.PortOut}
+		if len(g.BandNM) == 2 {
+			sc.hasB, sc.b0, sc.b1 = true, g.BandNM[0], g.BandNM[1]
+		}
+		if prev, exists := nonMMIScopes[g.Metric]; exists && prev != sc {
+			return fmt.Errorf("conflicting goal scopes for metric %s", g.Metric)
+		}
+		nonMMIScopes[g.Metric] = sc
+	}
 	for _, row := range r.CandidateResults {
 		key := trial{row.CandidateID, row.CornerID}
 		if done, ok := seen[key]; !ok || done || !validMetrics(row.MetricsMap) || !validMetrics(row.LossBreakdown) || len(row.GoalVerdicts) != len(s.GoalsV2) {
@@ -53,8 +373,15 @@ func ValidateResultV2(r Result, s Spec) error {
 		for _, g := range s.GoalsV2 {
 			v, ok := row.MetricsMap[g.Metric]
 			got, reported := row.GoalVerdicts[g.ID]
-			want := g.Comparator == "lte" && v <= g.Threshold || g.Comparator == "gte" && v >= g.Threshold
-			if !ok || !reported || got != want {
+			if !ok || !reported {
+				return fmt.Errorf("goal_verdict_consistency: %s", g.ID)
+			}
+			if nativeMMI && isNativeMMIMetric(g.Metric) {
+				passes = passes && got
+				continue
+			}
+			want := goalPasses(v, g)
+			if got != want {
 				return fmt.Errorf("goal_verdict_consistency: %s", g.ID)
 			}
 			passes = passes && want
@@ -71,6 +398,32 @@ func ValidateResultV2(r Result, s Spec) error {
 		wave  float64
 		input string
 	}
+	modes := map[string]int{"p1": 1, "p2": 1, "p3": 1, "p4": 1}
+	source := "p1"
+	if nativeMMI {
+		if len(s.PortMappings) > 0 && len(s.PortMappings) != len(modes) {
+			return fmt.Errorf("incomplete MMI mappings")
+		}
+		mapped := map[string]bool{}
+		for _, pm := range s.PortMappings {
+			if mapped[pm.PortID] || modes[pm.PortID] == 0 || pm.ModeIndex < 1 {
+				return fmt.Errorf("invalid MMI mapping")
+			}
+			mapped[pm.PortID] = true
+			modes[pm.PortID] = pm.ModeIndex
+		}
+		for _, goal := range s.GoalsV2 {
+			if goal.PortIn != "" {
+				source = goal.PortIn
+			}
+		}
+		for _, goal := range s.GoalsV2 {
+			if (source != "p1" && source != "p2") || (goal.PortIn != "" && goal.PortIn != source) {
+				return fmt.Errorf("invalid MMI source")
+			}
+		}
+	}
+	spectra := map[trial][]SMatrixSample{}
 	columns := map[column]bool{}
 	for _, sample := range r.SMatrix {
 		key := column{trial{sample.CandidateID, sample.CornerID}, sample.WavelengthNM, sample.PortIn}
@@ -78,9 +431,34 @@ func ValidateResultV2(r Result, s Spec) error {
 			return fmt.Errorf("invalid or split S column")
 		}
 		columns[key] = true
+		if nativeMMI {
+			if previous := spectra[key.trial]; len(previous) > 0 && (previous[0].NativeT == nil) != (sample.NativeT == nil) {
+				return fmt.Errorf("partial native MMI power")
+			}
+			if sample.PortIn != source || !maps.Equal(sample.ModeIndices, modes) || len(sample.Outputs) != 4 {
+				return fmt.Errorf("invalid MMI mode or source")
+			}
+			for p := range modes {
+				if _, ok := sample.Outputs[p]; !ok {
+					return fmt.Errorf("missing MMI port")
+				}
+			}
+			spectra[key.trial] = append(spectra[key.trial], sample)
+		}
 		for port, z := range sample.Outputs {
 			if !validText(port) || len(z) != 2 || !finite(z[0]) || !finite(z[1]) {
 				return fmt.Errorf("invalid complex amplitude")
+			}
+		}
+	}
+	if nativeMMI {
+		for _, row := range r.CandidateResults {
+			samples := spectra[trial{row.CandidateID, row.CornerID}]
+			if len(samples) == 0 || len(samples) != s.WavelengthNM.Points {
+				return fmt.Errorf("missing MMI spectrum")
+			}
+			if err := validateNativeMMITrial(samples, row, s.GoalsV2); err != nil {
+				return err
 			}
 		}
 	}

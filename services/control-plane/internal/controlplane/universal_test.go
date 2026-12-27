@@ -21,8 +21,317 @@ func universalSpec() Spec {
 func universalResult() Result {
 	return Result{SchemaVersion: "2.0", Summary: "Synthetic fixture", Provenance: "analytic-demo", ValidationStatus: "demo_only",
 		CandidateResults: []CandidateResult{{CandidateID: "a", CornerID: "nominal", MetricsMap: map[string]float64{"il_db": 1, "neff": 2.4}, GoalVerdicts: map[string]bool{"loss": true, "index": true}, NumericPasses: true}},
-		SMatrix:          []SMatrixSample{{"a", "nominal", 1550, "in", map[string][]float64{"out": {0, .8}, "in": {.6, 0}}}}}
+		SMatrix:          []SMatrixSample{{nil, nil, "a", "nominal", 1550, "in", map[string][]float64{"out": {0, .8}, "in": {.6, 0}}}}}
 }
+func TestNativeMMIEvidence(t *testing.T) {
+	s, r := universalSpec(), universalResult()
+	s.Engine, s.ExecutionMode, s.DevicePack, s.ProjectSource.BuilderID = "fdtd", "lumerical", "mmi_splitter", "mmi_2x2"
+	s.WavelengthNM = Wavelength{1550, 1550, 1}
+	r.Provenance, r.ValidationStatus = "lumerical", "needs_review"
+	col := &r.SMatrix[0]
+	col.PortIn = "p1"
+	col.Outputs = map[string][]float64{"p1": {0, 0}, "p2": {0, 0}, "p3": {0.5, 0}, "p4": {0.4, 0}}
+	col.ModeIndices = map[string]int{"p1": 1, "p2": 1, "p3": 1, "p4": 1}
+	col.NativeT = map[string]float64{"p3": 0.5, "p4": 0.5}
+	s.GoalsV2 = []GoalV2{{ID: "im", Metric: "modal_imbalance_max_db", Comparator: "lte", Threshold: 0.2}}
+	row := &r.CandidateResults[0]
+	row.MetricsMap = map[string]float64{"modal_imbalance_max_db": 1.9382, "modal_IL_max_db": 6.0206, "IL_max_db": 6.0206}
+	row.GoalVerdicts = map[string]bool{"im": false}
+	row.NumericPasses = false
+	for _, k := range []string{"imbalance_max_db", "native_T_IM_max_db", "native_T_EL_max_db"} {
+		r.CandidateResults[0].MetricsMap[k] = 0
+	}
+	if err := ValidateResultV2(r, s); err != nil {
+		t.Fatal(err)
+	}
+	row.GoalVerdicts["im"], row.NumericPasses = true, true
+	if ValidateResultV2(r, s) == nil {
+		t.Fatal("forged verdict accepted")
+	}
+	row.MetricsMap["modal_imbalance_max_db"] = 0
+	if ValidateResultV2(r, s) == nil {
+		t.Fatal("forged modal IM and passing verdicts accepted")
+	}
+	row.GoalVerdicts["im"], row.NumericPasses = false, false
+	row.MetricsMap["modal_imbalance_max_db"] = 1.9382
+	for _, key := range []string{"IL_max_db", "modal_IL_max_db"} {
+		row.MetricsMap[key] = 0
+		if ValidateResultV2(r, s) == nil {
+			t.Fatal("forged IL accepted", key)
+		}
+		row.MetricsMap[key] = 6.0206
+	}
+	col.PortIn = "p2"
+	if ValidateResultV2(r, s) == nil {
+		t.Fatal("wrong column accepted")
+	}
+	col.PortIn = "p1"
+	col.NativeT = nil
+	if ValidateResultV2(r, s) == nil {
+		t.Fatal("missing power accepted")
+	}
+	for _, key := range []string{"imbalance_max_db", "native_T_IM_max_db", "native_T_EL_max_db"} {
+		delete(row.MetricsMap, key)
+	}
+	s.WavelengthNM = Wavelength{1550, 1560, 2}
+	s.GoalsV2 = []GoalV2{{ID: "il", Metric: "modal_IL_max_db", Comparator: "lte", Threshold: 8, PortIn: "p2", PortOut: "p4", BandNM: []float64{1550, 1551}}}
+	col.PortIn = "p2"
+	col.ModeIndices["p4"] = 2
+	s.PortMappings = []PortMapping{{PortID: "p4", ModeIndex: 2}, {PortID: "p2", ModeIndex: 1}, {PortID: "p3", ModeIndex: 1}, {PortID: "p1", ModeIndex: 1}}
+	second := *col
+	second.WavelengthNM = 1560
+	second.Outputs = map[string][]float64{"p1": {0, 0}, "p2": {0, 0}, "p3": {0, .5}, "p4": {0, .25}}
+	r.SMatrix = append(r.SMatrix, second)
+	row.MetricsMap["modal_IL_max_db"] = 7.9588
+	row.MetricsMap["modal_imbalance_max_db"] = 6.0206
+	row.GoalVerdicts = map[string]bool{"il": true}
+	row.NumericPasses = true
+	if err := ValidateResultV2(r, s); err != nil {
+		t.Fatal(err)
+	}
+	row.MetricsMap["modal_IL_max_db"] = 6.0206
+	if ValidateResultV2(r, s) == nil {
+		t.Fatal("wrong output accepted")
+	}
+	// Multiple goals on same metric: later scoped goal without PortOut resets output to p3 and band to full.
+	s.GoalsV2 = append(s.GoalsV2, GoalV2{ID: "il_full", Metric: "modal_IL_max_db", Comparator: "lte", Threshold: 8, PortIn: "p2"})
+	row.GoalVerdicts["il_full"] = true
+	if err := ValidateResultV2(r, s); err != nil {
+		t.Fatal(err)
+	}
+	// Empty band match must be rejected even if a later goal matches.
+	s.GoalsV2[0].BandNM = []float64{1551, 1552}
+	if ValidateResultV2(r, s) == nil {
+		t.Fatal("empty band accepted")
+	}
+	// Incomplete port_mappings must be rejected.
+	s.GoalsV2 = s.GoalsV2[1:]
+	delete(row.GoalVerdicts, "il")
+	s.PortMappings = s.PortMappings[:3]
+	if ValidateResultV2(r, s) == nil {
+		t.Fatal("incomplete port_mappings accepted")
+	}
+	// Unscoped alias inherits IL_max_db; tampering alias must fail.
+	s.PortMappings = []PortMapping{{PortID: "p4", ModeIndex: 2}, {PortID: "p2", ModeIndex: 1}, {PortID: "p3", ModeIndex: 1}, {PortID: "p1", ModeIndex: 1}}
+	s.GoalsV2 = append(s.GoalsV2, GoalV2{ID: "alias", Metric: "il_db", Comparator: "lte", Threshold: 8})
+	row.MetricsMap["il_db"] = 6.0206
+	row.GoalVerdicts["alias"] = true
+	if err := ValidateResultV2(r, s); err != nil {
+		t.Fatal(err)
+	}
+	row.MetricsMap["il_db"] = 0
+	if ValidateResultV2(r, s) == nil {
+		t.Fatal("forged il_db alias accepted")
+	}
+}
+
+func TestNativeMMIMultiGoalAndThresholdParity(t *testing.T) {
+	makeC1 := func() (Spec, Result) {
+		s, r := universalSpec(), universalResult()
+		s.Engine, s.ExecutionMode, s.DevicePack, s.ProjectSource.BuilderID = "fdtd", "lumerical", "mmi_splitter", "mmi_2x2"
+		s.WavelengthNM = Wavelength{1550, 1550, 1}
+		r.Provenance, r.ValidationStatus = "lumerical", "needs_review"
+		col := &r.SMatrix[0]
+		col.PortIn = "p1"
+		col.Outputs = map[string][]float64{
+			"p1": {0.000291216129, 0.00276609453},
+			"p2": {0.00115070493, 0.00003121219},
+			"p3": {-0.03470233, -0.43564657},
+			"p4": {0.41847313, -0.04289803},
+		}
+		col.ModeIndices = map[string]int{"p1": 1, "p2": 1, "p3": 1, "p4": 1}
+		col.NativeT = map[string]float64{"p3": 0.51114088, "p4": 0.48878179}
+		r.CandidateResults[0].MetricsMap = map[string]float64{
+			"modal_imbalance_max_db": 0.331405,
+			"modal_IL_max_db":        7.189844,
+			"IL_max_db":              7.189844,
+			"imbalance_max_db":       0.194256,
+			"native_T_IM_max_db":     0.194256,
+			"native_T_EL_max_db":     0.000336,
+		}
+		return s, r
+	}
+
+	// Same modal_IL_max_db on P4 (7.521249 fail) and P3 / default (7.189844 pass), in either order.
+	p4 := GoalV2{ID: "il_p4", Metric: "modal_IL_max_db", Comparator: "lte", Threshold: 7.35, PortOut: "p4"}
+	p3 := GoalV2{ID: "il_p3", Metric: "modal_IL_max_db", Comparator: "lte", Threshold: 7.35, PortOut: "p3"}
+	def := GoalV2{ID: "il_def", Metric: "modal_IL_max_db", Comparator: "lte", Threshold: 7.35}
+	for _, tc := range []struct {
+		goals  []GoalV2
+		passID string
+	}{
+		{[]GoalV2{p4, p3}, "il_p3"},
+		{[]GoalV2{p3, p4}, "il_p3"},
+		{[]GoalV2{p4, def}, "il_def"},
+	} {
+		s, r := makeC1()
+		s.GoalsV2 = tc.goals
+		row := &r.CandidateResults[0]
+		row.GoalVerdicts = map[string]bool{"il_p4": false, tc.passID: true}
+		row.NumericPasses = false
+		if err := ValidateResultV2(r, s); err != nil {
+			t.Fatal(err)
+		}
+		row.GoalVerdicts["il_p4"], row.NumericPasses = true, true
+		if ValidateResultV2(r, s) == nil {
+			t.Fatal("forged all-pass accepted")
+		}
+	}
+
+	// Unscoped il_db alias must use default p3, never inherit a preceding p4 IL_max_db goal.
+	for _, goals := range [][]GoalV2{
+		{{ID: "il_p4", Metric: "IL_max_db", Comparator: "lte", Threshold: 7.35, PortOut: "p4"}, {ID: "alias", Metric: "il_db", Comparator: "lte", Threshold: 7.35}},
+		{{ID: "alias", Metric: "il_db", Comparator: "lte", Threshold: 7.35}, {ID: "il_p4", Metric: "IL_max_db", Comparator: "lte", Threshold: 7.35, PortOut: "p4"}},
+	} {
+		s, r := makeC1()
+		s.GoalsV2 = goals
+		row := &r.CandidateResults[0]
+		row.MetricsMap["IL_max_db"] = 7.521249
+		row.MetricsMap["il_db"] = 7.189844
+		row.GoalVerdicts = map[string]bool{"il_p4": false, "alias": true}
+		row.NumericPasses = false
+		if err := ValidateResultV2(r, s); err != nil {
+			t.Fatal(err)
+		}
+		row.MetricsMap["il_db"] = 7.521249
+		row.GoalVerdicts["alias"] = false
+		if ValidateResultV2(r, s) == nil {
+			t.Fatal("alias inheriting p4 accepted")
+		}
+	}
+
+	// Distinct sub-bands on the same metric evaluate independently in either order.
+	b1 := GoalV2{ID: "b1", Metric: "modal_IL_max_db", Comparator: "lte", Threshold: 7.0, BandNM: []float64{1550, 1551}}
+	b2 := GoalV2{ID: "b2", Metric: "modal_IL_max_db", Comparator: "lte", Threshold: 7.0, BandNM: []float64{1559, 1560}}
+	for _, goals := range [][]GoalV2{{b1, b2}, {b2, b1}} {
+		s, r := makeC1()
+		s.WavelengthNM = Wavelength{1550, 1560, 2}
+		s.GoalsV2 = goals
+		r.SMatrix[0].Outputs = map[string][]float64{"p1": {0, 0}, "p2": {0, 0}, "p3": {0.5, 0}, "p4": {0.4, 0}}
+		r.SMatrix[0].NativeT = nil
+		second := r.SMatrix[0]
+		second.WavelengthNM = 1560
+		second.Outputs = map[string][]float64{"p1": {0, 0}, "p2": {0, 0}, "p3": {0.4, 0}, "p4": {0.5, 0}}
+		r.SMatrix = append(r.SMatrix, second)
+		row := &r.CandidateResults[0]
+		row.MetricsMap = map[string]float64{"modal_imbalance_max_db": 1.9382, "modal_IL_max_db": 7.9588, "IL_max_db": 7.9588}
+		row.GoalVerdicts = map[string]bool{"b1": true, "b2": false}
+		row.NumericPasses = false
+		if err := ValidateResultV2(r, s); err != nil {
+			t.Fatal(err)
+		}
+		row.GoalVerdicts["b2"], row.NumericPasses = true, true
+		if ValidateResultV2(r, s) == nil {
+			t.Fatal("forged sub-band all-pass accepted")
+		}
+	}
+
+	// Conflicting scopes on non-recomputed metrics must be explicitly rejected.
+	sConf, rConf := makeC1()
+	sConf.WavelengthNM = Wavelength{1550, 1560, 2}
+	sConf.GoalsV2 = []GoalV2{
+		{ID: "er1", Metric: "ER_min_db", Comparator: "gte", Threshold: 10, BandNM: []float64{1550, 1551}},
+		{ID: "er2", Metric: "ER_min_db", Comparator: "gte", Threshold: 10, BandNM: []float64{1559, 1560}},
+	}
+	rConf.CandidateResults[0].MetricsMap["ER_min_db"] = 20
+	rConf.CandidateResults[0].GoalVerdicts = map[string]bool{"er1": true, "er2": true}
+	rConf.CandidateResults[0].NumericPasses = true
+	if ValidateResultV2(rConf, sConf) == nil {
+		t.Fatal("conflicting non-MMI metric scopes accepted")
+	}
+
+	// Threshold rounding boundaries (below, equal, above 7.189844) and native_T boundary.
+	for _, tc := range []struct {
+		thr       float64
+		wantPass  bool
+		forgedVal float64
+	}{
+		{7.18984395, false, 7.1898439},
+		{7.189844, true, 7.1898441},
+		{7.18984405, true, 7.1898441},
+	} {
+		s, r := makeC1()
+		s.GoalsV2 = []GoalV2{{ID: "il", Metric: "modal_IL_max_db", Comparator: "lte", Threshold: tc.thr}}
+		row := &r.CandidateResults[0]
+		row.GoalVerdicts = map[string]bool{"il": tc.wantPass}
+		row.NumericPasses = tc.wantPass
+		if err := ValidateResultV2(r, s); err != nil {
+			t.Fatal(tc.thr, err)
+		}
+		row.MetricsMap["modal_IL_max_db"] = tc.forgedVal
+		row.GoalVerdicts["il"], row.NumericPasses = !tc.wantPass, !tc.wantPass
+		if ValidateResultV2(r, s) == nil {
+			t.Fatal("forged threshold-crossing modal IL accepted", tc.thr)
+		}
+	}
+	sT, rT := makeC1()
+	sT.GoalsV2 = []GoalV2{{ID: "im", Metric: "native_T_IM_max_db", Comparator: "lte", Threshold: 0.19425595}}
+	rT.CandidateResults[0].GoalVerdicts = map[string]bool{"im": false}
+	rT.CandidateResults[0].NumericPasses = false
+	if err := ValidateResultV2(rT, sT); err != nil {
+		t.Fatal(err)
+	}
+	rT.CandidateResults[0].MetricsMap["native_T_IM_max_db"] = 0.1942559
+	rT.CandidateResults[0].GoalVerdicts["im"], rT.CandidateResults[0].NumericPasses = true, true
+	if ValidateResultV2(rT, sT) == nil {
+		t.Fatal("forged threshold-crossing native T IM accepted")
+	}
+
+	// Halfway tie determinism: P3=P4=0.43702645259632383+0i -> exact IL 7.18984550000000047... -> 7.189846.
+	// With threshold 7.189845, failing 7.189846 must be accepted and forged 7.189845 all-pass must be rejected.
+	for _, tc := range []struct {
+		amp      float64
+		wantIL   float64
+		thr      float64
+		wantPass bool
+		forgeIL  float64
+	}{
+		// Exact half1 counterexample (strictly above .xxxxxx5 -> rounds up to 7.189846)
+		{0.43702645259632383, 7.189846, 7.189845, false, 7.189845},
+		// Exact half0 (strictly above 7.1898445 -> rounds up to 7.189845)
+		{0.4370265029108565, 7.189845, 7.189844, false, 7.189844},
+		// Exact half4 (strictly below 7.1898485 -> rounds down to 7.189848)
+		{0.4370263016527607, 7.189848, 7.189848, true, 7.189849},
+		// Exact half11 (strictly below 7.1898555 -> rounds down to 7.189855)
+		{0.437025949451316, 7.189855, 7.189855, true, 7.189856},
+		// Neighbors on both sides of 7.1898455
+		{0.4370264526466383, 7.189845, 7.189845, true, 7.189846},
+		{0.43702645254600934, 7.189846, 7.189845, false, 7.189845},
+	} {
+		s, r := makeC1()
+		r.SMatrix[0].Outputs = map[string][]float64{
+			"p1": {0, 0}, "p2": {0, 0}, "p3": {tc.amp, 0}, "p4": {tc.amp, 0},
+		}
+		r.SMatrix[0].NativeT = nil
+		s.GoalsV2 = []GoalV2{{ID: "il", Metric: "modal_IL_max_db", Comparator: "lte", Threshold: tc.thr}}
+		row := &r.CandidateResults[0]
+		row.MetricsMap = map[string]float64{
+			"modal_imbalance_max_db": 0,
+			"modal_IL_max_db":        tc.wantIL,
+			"IL_max_db":              tc.wantIL,
+		}
+		row.GoalVerdicts = map[string]bool{"il": tc.wantPass}
+		row.NumericPasses = tc.wantPass
+		if err := ValidateResultV2(r, s); err != nil {
+			t.Fatalf("amp=%v wantIL=%v rejected: %v", tc.amp, tc.wantIL, err)
+		}
+		row.MetricsMap["modal_IL_max_db"] = tc.forgeIL
+		row.MetricsMap["IL_max_db"] = tc.forgeIL
+		row.GoalVerdicts["il"], row.NumericPasses = !tc.wantPass, !tc.wantPass
+		if ValidateResultV2(r, s) == nil {
+			t.Fatalf("amp=%v forged IL=%v accepted", tc.amp, tc.forgeIL)
+		}
+	}
+
+	// Verify exact odd/even half-to-even rounding of big.Float.Text directly on exact dyadic ties.
+	if got := bigF(0.25).Text('f', 1); got != "0.2" {
+		t.Fatalf("even half tie got %s want 0.2", got)
+	}
+	if got := bigF(0.75).Text('f', 1); got != "0.8" {
+		t.Fatalf("odd half tie got %s want 0.8", got)
+	}
+}
+
 func TestLegacyEvidenceParity(t *testing.T) {
 	s := validSpec()
 	r := validResult(s)

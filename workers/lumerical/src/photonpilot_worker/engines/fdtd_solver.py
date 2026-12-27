@@ -44,7 +44,7 @@ def _vector(raw: Any) -> list[Any]:
     return [v[0] if isinstance(v, (list, tuple)) and len(v) == 1 else v for v in raw]
 
 
-def _port_samples(res: dict, field: str, grid: list[float], port: str) -> list[list[float]]:
+def _port_samples(res: dict, field: str, grid: list[float], port: str, mode=None) -> list[list[float]]:
     scales = {"m": 1e9, "um": 1e3, "nm": 1.0}
     found = False
     for key, default in (("wavelength_nm", "nm"), ("wavelength_um", "um"), ("wavelength_m", "m"),
@@ -64,6 +64,17 @@ def _port_samples(res: dict, field: str, grid: list[float], port: str) -> list[l
     values = _vector(res.get(field, []))
     if not found or len(values) != len(grid):
         raise ValueError(f"{port}: missing axis or incomplete {field}")
+    if mode is not None:
+        labels = _vector(res.get("n", []))
+        if field != "S" or labels.count(mode) != 1 or len(set(labels)) != len(labels):
+            raise ValueError(f"{port}: unverified mode")
+        if len(labels) > 1:
+            if any(not isinstance(row, (tuple, list)) or len(row) != len(labels) for row in values):
+                raise ValueError(f"{port}: ambiguous mode axis")
+            values = [row[labels.index(mode)] for row in values]
+        # Native S mode samples are scalar complex amplitudes, never nested lists or [real, imag] pairs.
+        if any(isinstance(v, (list, tuple)) for v in values):
+            raise ValueError(f"{port}: ambiguous mode axis")
     if field == "S":
         return [_complex_pair(v) for v in values]
     powers = [float(v) for v in values]
@@ -107,6 +118,35 @@ def _extract_native_fdtd(app: Any, spec: dict[str, Any], region: str, wavelength
     actual_shutoff = float(tel.get("auto_shutoff_level", shutoff_level))
 
     # Extract complex S-matrix via explicit port_mappings (mode expansion) or FDTD::ports::<p>
+    from .passive_common import native_mmi, mmi_column
+
+    evidence = {}
+    modes = {}
+    p_in = ports[0]
+    if native_mmi(spec):
+        p_in, modes = mmi_column(spec)
+        monitors = {pm["port_id"]: pm["monitor_object"] for pm in port_mappings}
+        if not monitors:
+            monitors = {p: f"{region}::ports::{p}" for p in ports}
+        group = f"{region}::ports"
+        if len(set(monitors.values())) != len(ports):
+            raise ValueError("Duplicate MMI monitor")
+        if (app.getnamed(group, "source port") != monitors[p_in].split("::")[-1]
+                or app.getnamed(group, "source mode") not in (modes[p_in], f"mode {modes[p_in]}")):
+            raise ValueError("Unverified MMI source port or mode")
+        evidence.update(port_in=p_in, mode_indices=modes)
+        native = {}
+        for pid in ("p3", "p4"):
+            result = app.getresult(monitors[pid], "T")
+            if isinstance(result, dict) and "T" in result:
+                _port_samples(result, "T", wavelengths_nm, pid)
+                native[pid] = _vector(result["T"])
+        if native:
+            if len(native) != 2:
+                raise ValueError("Incomplete native T pair")
+            evidence["native_t"] = [{p: float(v[i]) for p, v in native.items()}
+                                    for i in range(len(wavelengths_nm))]
+
     port_s: dict[str, list[list[float]]] = {}
     higher_order_pow_samples: list[float] = []
     mode_table: list[dict[str, Any]] = []
@@ -118,7 +158,7 @@ def _extract_native_fdtd(app: Any, spec: dict[str, Any], region: str, wavelength
                 res = app.getresult(pm["monitor_object"], pm["result_dataset"])
                 if isinstance(res, dict):
                     field = "T_backward" if pm.get("direction") == "backward" else "T_forward"
-                    port_s[pid] = _port_samples(res, "S" if "S" in res else field, wavelengths_nm, pid)
+                    port_s[pid] = _port_samples(res, "S" if "S" in res else field, wavelengths_nm, pid, modes.get(pid))
                     if "mode_powers" in res:
                         mp = res["mode_powers"]
                         t_mp = telemetry(mode_powers=mp)
@@ -128,14 +168,14 @@ def _extract_native_fdtd(app: Any, spec: dict[str, Any], region: str, wavelength
             for p in ports:
                 res = app.getresult(f"{region}::ports::{p}", "S")
                 if isinstance(res, dict) and "S" in res:
-                    port_s[p] = _port_samples(res, "S", wavelengths_nm, p)
+                    port_s[p] = _port_samples(res, "S", wavelengths_nm, p, modes.get(p))
                 exp = app.getresult(f"{region}::ports::{p}", "expansion for port monitor")
                 if isinstance(exp, dict):
                     if "mode_powers" in exp:
                         t_mp = telemetry(mode_powers=exp["mode_powers"])
                         if "higher_order_fraction" in t_mp:
                             higher_order_pow_samples.append(float(t_mp["higher_order_fraction"]))
-                    if not mode_table and "neff" in exp:
+                    if not modes and not mode_table and "neff" in exp:
                         mode_table.append({"mode_index": 1, "neff": float(exp["neff"]), "overlap": float(exp.get("overlap", 0.99))})
 
     s_by_wl: list[tuple[float, dict[str, list[float]]]] = []
@@ -144,11 +184,10 @@ def _extract_native_fdtd(app: Any, spec: dict[str, Any], region: str, wavelength
     for idx, wl in enumerate(wavelengths_nm):
         s_by_wl.append((wl, {p: port_s[p][idx] for p in ports}))
 
-    if not mode_table:
+    if not modes and not mode_table:
         mode_table = [{"mode_index": 1, "neff": 2.42, "overlap": 0.99}]
 
     # Loss budget decomposition across wavelengths
-    p_in = ports[0]
     trans_list = []
     refl_list = []
     for _, out in s_by_wl:
@@ -172,6 +211,7 @@ def _extract_native_fdtd(app: Any, spec: dict[str, Any], region: str, wavelength
 
     status = "diverged" if diverged else ("not_converged" if truncated or actual_shutoff > 1e-3 else "converged")
     return {
+        **evidence,
         "ports": ports,
         "s_by_wl": s_by_wl,
         "mode_table": mode_table,
@@ -181,7 +221,7 @@ def _extract_native_fdtd(app: Any, spec: dict[str, Any], region: str, wavelength
             "reflection": round(reflection, 6),
             "radiation_loss": round(radiation, 6),
         },
-        "fde_metrics": {"neff": mode_table[0]["neff"]},
+        "fde_metrics": {"neff": mode_table[0]["neff"]} if mode_table else {},
         "solver_telemetry": {
             "status": status,
             "residual": actual_shutoff,
