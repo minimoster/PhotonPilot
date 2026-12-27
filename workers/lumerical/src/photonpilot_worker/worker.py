@@ -42,6 +42,14 @@ class NoCredentialRedirect(urllib.request.HTTPRedirectHandler):
         raise APIError(code, "Control-plane redirects are disabled for authenticated worker requests")
 
 
+# Matches the Go complete handler's decode limit.
+COMPLETION_LIMIT = 24 << 20
+
+
+def encode_json(body: dict[str, Any]) -> bytes:
+    return json.dumps(body, allow_nan=False).encode()
+
+
 class Client:
     def __init__(self, base: str, token: str):
         parsed = urlparse(base)
@@ -53,10 +61,10 @@ class Client:
         self.token = token
         self.opener = urllib.request.build_opener(NoCredentialRedirect())
 
-    def post(self, path: str, body: dict[str, Any]) -> Any:
+    def post(self, path: str, body: dict[str, Any] | bytes) -> Any:
         request = urllib.request.Request(
             self.base + "/api" + path,
-            data=json.dumps(body, allow_nan=False).encode(),
+            data=body if isinstance(body, bytes) else encode_json(body),
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.token}"},
             method="POST",
         )
@@ -420,8 +428,19 @@ class Worker:
                 # Per v2 contract, omit local evidence_bundle on initial submission so Go seals
                 # the canonical SHA-256 over Go's typed JSON including produced_artifacts.
                 submit_result = {k: v for k, v in submit_result.items() if k != "evidence_bundle"}
+            completion = encode_json({**credentials, "result": submit_result})
+            if len(completion) > COMPLETION_LIMIT:
+                # Uploads and encoding may have outlived the lease.
+                try:
+                    if self._heartbeat_cancelled(endpoint, credentials):
+                        return
+                except (*CONTROL_ERRORS, ValueError):
+                    return
+                raise RuntimeError(
+                    f"Completion request too large ({len(completion)} bytes, limit {COMPLETION_LIMIT} bytes)"
+                )
             submitting = True
-            self.client.post(endpoint + "/complete", {**credentials, "result": submit_result})
+            self.client.post(endpoint + "/complete", completion)
             print(f"Completed {run_id} ({self.mode})", flush=True)
         except Exception as exc:
             # Only a validation rejection confirms that completion did not commit.
