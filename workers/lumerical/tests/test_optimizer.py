@@ -3,6 +3,40 @@ import unittest
 from photonpilot_worker.optimizer import suggest,suggest_vectors
 
 class OptimizerTest(unittest.TestCase):
+    def test_vector_single_step_precision(self):
+        for hi, initial, seed in [(2e-6, [0., 2e-6], 0), (4e-7, [0.], 42)]:
+            with self.subTest(hi=hi):
+                history = [dict(x=[x], score=1/(i+1), physics_ok=True) for i, x in enumerate(initial)]
+                for _ in range(5):
+                    x = suggest_vectors(history, 1, [(0., hi)], seed=seed)[0]["x"]
+                    self.assertNotIn(x, [row["x"] for row in history])
+                    history.append(dict(x=x, score=.25, physics_ok=True))
+        cold = [suggest_vectors([], 1, [(0., 4e-7)], seed=s)[0]["x"][0] for s in range(20)]
+        self.assertEqual(len(set(cold)), 20)
+
+    def test_vector_local_precision(self):
+        for hi, budget in [(1e-6, 1), (1e-6, 2), (2e-6, 1)]:
+            with self.subTest(hi=hi, budget=budget):
+                c = hi / 2
+                history = [dict(x=[c], score=1., physics_ok=True)]
+                rows = suggest_vectors(history, budget, [(0., hi)], seed=42,
+                                       local_center=[c], local_radius=.08)
+                self.assertEqual(len(rows), budget)
+                for row in rows:
+                    v = row["x"][0]
+                    self.assertTrue(c - .08*hi <= v <= c + .08*hi, v)
+                    self.assertNotEqual(v, c)
+
+    def test_narrow_vectors_stay_in_bounds_and_distinct(self):
+        for lo, hi in [(1e-7, 2e-7), (.1234561, .1234569), (0., 2e-6)]:
+            for history in ([], [dict(x=[lo], score=1., physics_ok=True)]):
+                rows = suggest_vectors(history, 8, [(lo, hi)])
+                values = [row["x"][0] for row in rows]
+                with self.subTest(bounds=(lo, hi), warm=bool(history)):
+                    self.assertTrue(all(lo <= v <= hi for v in values), values)
+                with self.subTest(distinct=(lo, hi), warm=bool(history)):
+                    self.assertEqual(len(set(values)), 8, values)
+
     def test_three_rounds_outperform_seeded_random_on_fixture(self):
         objective=lambda x: 12.-70*(x-2.31)**2
         h=[dict(width_um=x,score=objective(x),physics_status="screened") for x in [1.3,1.95]]
