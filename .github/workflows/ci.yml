@@ -19,10 +19,36 @@ jobs:
           go-version: '1.27.x'
           cache: false
       - uses: actions/setup-python@v5
+        id: python
         with:
           python-version: '3.13'
+      - name: Install worker physics dependencies
+        run: |
+          python -m pip install './workers/lumerical[physics]'
+          python -c 'import sys, numpy, scipy; print(sys.executable, sys.version, "NumPy", numpy.__version__, "SciPy", scipy.__version__)'
       - run: npm ci --no-audit --no-fund
-      - run: npm run check
+      - name: Run checks and require four numerical passes
+        shell: bash
+        env:
+          PYTHON_BIN: ${{ steps.python.outputs.python-path }}
+        run: |
+          npm run check 2>&1 | tee "$RUNNER_TEMP/check.log"
+          "$PYTHON_BIN" - "$RUNNER_TEMP/check.log" <<'PY'
+          import sys
+          from pathlib import Path
+
+          lines = Path(sys.argv[1]).read_text(errors="replace").splitlines()
+          for case in (
+              "test_thermal_trenches.ThermalTrenches.test_fixed_pitch_air_trenches",
+              "test_l1_fdms.FDMS.test_adiabatic_thermal_subpixel_continuity",
+              "test_l1_fdms.FDMS.test_eigensolve_thermal_and_evidence",
+              "test_l1_fdms.FDMS.test_taper_and_asymmetric_mode_gate",
+          ):
+              prefix = f"{case.split('.')[-1]} ({case}) ... "
+              results = [line for line in lines if line.startswith(prefix)]
+              if results != [prefix + "ok"]:
+                  sys.exit(f"Expected one numerical pass for {case}, got {results}")
+          PY
       - run: npm run test:integration
       - name: Go race detector
         working-directory: services/control-plane
