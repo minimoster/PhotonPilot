@@ -346,8 +346,13 @@ export default function App() {
     const current = runRef.current;
     if (!current || !isPending(current.status) || mutationLock.current) return;
     mutationLock.current = true; setBusy('cancel');
-    try { receiveRun(await post<Run>('/runs/' + current.id + '/cancel', {})); setToast('取消请求已记录'); }
-    catch (failure) { setError(message(failure)); }
+    const stillSelected = () => projectRef.current === current.project_id && runRef.current?.id === current.id;
+    try {
+      receiveRun(await post<Run>('/runs/' + current.id + '/cancel', {}));
+      if (stillSelected()) setToast('取消请求已记录');
+    } catch (failure) {
+      if (stillSelected()) setError(message(failure));
+    }
     finally { mutationLock.current = false; setBusy(''); }
   };
   const exportRun = async () => {
