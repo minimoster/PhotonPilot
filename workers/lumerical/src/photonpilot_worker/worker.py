@@ -189,11 +189,24 @@ def solver_environment() -> dict[str, str]:
     return  {key: value for key, value in os.environ.items() if key in allowed or key.startswith(("LUMERICAL_", "ANSYS", "LM_LICENSE")) and not any(part in key.upper() for part in ("TOKEN", "SECRET", "PASSWORD", "KEY"))}
 
 
+def start_job(command, **kwargs):
+    if os.name == "nt":
+        from .windows_job import start
+        return start(command, **kwargs)
+    return subprocess.Popen(command, start_new_session=True, **kwargs)
+
+
 def terminate_tree(process: subprocess.Popen) -> None:
     if os.name == "nt":
-        if process.poll() is not None:
-            return
-        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], env=solver_environment(), capture_output=True, timeout=15, check=False)
+        from .windows_job import stop
+        if not stop(process) and process.poll() is None:
+            try:
+                subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                               env=solver_environment(), capture_output=True, timeout=15, check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if process.poll() is None:
+                process.kill()
     else:
         # The group may outlive its leader. Never skip group cleanup merely
         # because the Python job process already exited.
@@ -365,11 +378,10 @@ class Worker:
                 if key in child_env:
                     child_env[key] = str(Path(child_env[key]).resolve())
             child_env["PYTHONUNBUFFERED"] = "1"
-            kwargs: dict[str, Any] = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
             start = time.monotonic()
             timeout = run["budget"]["timeout_seconds"]
             with (work_dir / "solver.log").open("wb") as log:
-                self.active = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, cwd=str(work_dir), env=child_env, **kwargs)
+                self.active = start_job(command, stdout=log, stderr=subprocess.STDOUT, cwd=str(work_dir), env=child_env)
                 next_heartbeat = 0.0
                 while self.active.poll() is None:
                     if self.stopping:
@@ -425,7 +437,9 @@ class Worker:
                 pass
             print(f"Job {run_id} stopped: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         finally:
-            self.active = None
+            active, self.active = self.active, None
+            if os.name == "nt" and active is not None and vars(active).get("_worker_job"):
+                terminate_tree(active)
 
     def serve(self, once: bool = False):
         from .engines import ALL_V2_ENGINES
