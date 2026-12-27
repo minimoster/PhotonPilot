@@ -36,7 +36,45 @@ def _complex_pair(val: Any) -> list[float]:
     return [float(c.real), float(c.imag)]
 
 
+def _vector(raw: Any) -> list[Any]:
+    if hasattr(raw, "tolist"):
+        raw = raw.tolist()
+    if not isinstance(raw, (list, tuple)):
+        raw = [raw]
+    return [v[0] if isinstance(v, (list, tuple)) and len(v) == 1 else v for v in raw]
+
+
+def _port_samples(res: dict, field: str, grid: list[float], port: str) -> list[list[float]]:
+    scales = {"m": 1e9, "um": 1e3, "nm": 1.0}
+    found = False
+    for key, default in (("wavelength_nm", "nm"), ("wavelength_um", "um"), ("wavelength_m", "m"),
+                         ("lambda", "m"), ("wavelength", None)):
+        if key not in res:
+            continue
+        found = True
+        unit = str(res.get("wavelength_unit", default)).replace("\u00b5", "u").replace("\u03bc", "u")
+        if unit not in scales or (key.startswith("wavelength_") and unit != default):
+            raise ValueError(f"{port}: invalid wavelength unit")
+        axis = _vector(res[key])
+        if len(axis) != len(grid) or any(
+            not math.isclose(float(x) * scales[unit], wl, rel_tol=1e-12, abs_tol=1e-9)
+            for x, wl in zip(axis, grid)
+        ):
+            raise ValueError(f"{port}: wavelength grid mismatch")
+    values = _vector(res.get(field, []))
+    if not found or len(values) != len(grid):
+        raise ValueError(f"{port}: missing axis or incomplete {field}")
+    if field == "S":
+        return [_complex_pair(v) for v in values]
+    powers = [float(v) for v in values]
+    if not all(math.isfinite(v) and v >= 0 for v in powers):
+        raise ValueError(f"{port}: invalid power")
+    return [[math.sqrt(v), 0.0] for v in powers]
+
+
 def _extract_native_fdtd(app: Any, spec: dict[str, Any], region: str, wavelengths_nm: list[float]) -> dict[str, Any]:
+    if wavelengths_nm != wavelength_grid(spec):
+        raise ValueError("FDTD request differs from approved wavelength grid")
     port_mappings = spec.get("port_mappings") or []
     ports = list(ports_for_pack(spec["device_pack"], spec["project_source"].get("builder_id"), port_mappings))
     if callable(getattr(app, "run", None)):
@@ -79,20 +117,8 @@ def _extract_native_fdtd(app: Any, spec: dict[str, Any], region: str, wavelength
                 pid = pm["port_id"]
                 res = app.getresult(pm["monitor_object"], pm["result_dataset"])
                 if isinstance(res, dict):
-                    if "S" in res:
-                        arr = res["S"]
-                        if hasattr(arr, "tolist"):
-                            arr = arr.tolist()
-                        port_s[pid] = [_complex_pair(arr[i] if i < len(arr) else arr[-1]) for i in range(len(wavelengths_nm))]
-                    elif "T_forward" in res or "T_backward" in res:
-                        field = "T_backward" if pm.get("direction") == "backward" else "T_forward"
-                        arr = res.get(field) or res.get("T_forward")
-                        if hasattr(arr, "tolist"):
-                            arr = arr.tolist()
-                        port_s[pid] = [
-                            [math.sqrt(max(0.0, float(arr[i] if i < len(arr) else arr[-1]))), 0.0]
-                            for i in range(len(wavelengths_nm))
-                        ]
+                    field = "T_backward" if pm.get("direction") == "backward" else "T_forward"
+                    port_s[pid] = _port_samples(res, "S" if "S" in res else field, wavelengths_nm, pid)
                     if "mode_powers" in res:
                         mp = res["mode_powers"]
                         t_mp = telemetry(mode_powers=mp)
@@ -102,10 +128,7 @@ def _extract_native_fdtd(app: Any, spec: dict[str, Any], region: str, wavelength
             for p in ports:
                 res = app.getresult(f"{region}::ports::{p}", "S")
                 if isinstance(res, dict) and "S" in res:
-                    arr = res["S"]
-                    if hasattr(arr, "tolist"):
-                        arr = arr.tolist()
-                    port_s[p] = [_complex_pair(arr[i] if i < len(arr) else arr[-1]) for i in range(len(wavelengths_nm))]
+                    port_s[p] = _port_samples(res, "S", wavelengths_nm, p)
                 exp = app.getresult(f"{region}::ports::{p}", "expansion for port monitor")
                 if isinstance(exp, dict):
                     if "mode_powers" in exp:
@@ -116,14 +139,10 @@ def _extract_native_fdtd(app: Any, spec: dict[str, Any], region: str, wavelength
                         mode_table.append({"mode_index": 1, "neff": float(exp["neff"]), "overlap": float(exp.get("overlap", 0.99))})
 
     s_by_wl: list[tuple[float, dict[str, list[float]]]] = []
+    if set(port_s) != set(ports):
+        raise ValueError("Incomplete FDTD port evidence")
     for idx, wl in enumerate(wavelengths_nm):
-        outputs: dict[str, list[float]] = {}
-        for i, p in enumerate(ports):
-            if p in port_s:
-                outputs[p] = port_s[p][idx]
-            else:
-                outputs[p] = [0.02, 0.0] if i == 0 else [0.95 / math.sqrt(max(1, len(ports) - 1)), 0.0]
-        s_by_wl.append((wl, outputs))
+        s_by_wl.append((wl, {p: port_s[p][idx] for p in ports}))
 
     if not mode_table:
         mode_table = [{"mode_index": 1, "neff": 2.42, "overlap": 0.99}]

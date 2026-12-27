@@ -97,6 +97,34 @@ def _gate(gate_id: str, status: str, measured: float | None, threshold: float | 
     }
 
 
+def _validate_fdtd_spectra(spec: dict, result: dict) -> None:
+    # Local imports avoid a cycle with passive_common's provenance helpers.
+    from .device_packs import ports_for_pack
+    from .engines.passive_common import compute_trial_metrics_and_verdicts, wavelength_grid
+
+    ports = list(ports_for_pack(spec["device_pack"], spec["project_source"].get("builder_id"),
+                                spec.get("port_mappings")))
+    grid = wavelength_grid(spec)
+    trials = {(r["candidate_id"], r["corner_id"]): {"ports": ports, "s_by_wl": []}
+              for r in result["candidate_results"]}
+    for sample in result.get("s_matrix") or []:
+        if sample["port_in"] != ports[0] or set(sample["outputs"]) != set(ports):
+            raise ValueError("FDTD port mismatch")
+        trial = trials[sample["candidate_id"], sample["corner_id"]]
+        trial["s_by_wl"].append((sample["wavelength_nm"], sample["outputs"]))
+    for trial in trials.values():
+        trial["s_by_wl"].sort()
+        if [wl for wl, _ in trial["s_by_wl"]] != grid:
+            raise ValueError("FDTD spectrum does not cover approved grid")
+    for row in result["candidate_results"]:
+        cid = row["candidate_id"]
+        metrics, _, _ = compute_trial_metrics_and_verdicts(
+            spec, trials[cid, row["corner_id"]], trials.get((cid, "nominal"))
+        )
+        if any(row["metrics_map"].get(k) != v for k, v in metrics.items()):
+            raise ValueError("FDTD metrics inconsistent with S spectrum")
+
+
 def validate_result_v2(result: dict[str, Any], spec: dict[str, Any]) -> None:
     """Validate universal v2 result envelope with parity to Go ValidateResultV2."""
     if spec.get("version") != "2.0" or result.get("schema_version") != "2.0":
@@ -202,6 +230,8 @@ def validate_result_v2(result: dict[str, Any], spec: dict[str, Any]) -> None:
                 or not is_finite(z[1])
             ):
                 raise ValueError("invalid complex amplitude")
+    if spec.get("engine") == "fdtd":
+        _validate_fdtd_spectra(spec, result)
     if peak_power(s_matrix) > 1.002:
         raise ValueError("passive_energy_passivity: column power exceeds 1.002")
 
