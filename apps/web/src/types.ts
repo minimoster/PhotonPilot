@@ -133,6 +133,8 @@ export interface SMatrixSample {
   corner_id: string;
   wavelength_nm: number;
   port_in: string;
+  mode_indices?: Record<string, number>;
+  native_t?: Record<string, number>;
   outputs: Record<string, [number, number]>;
 }
 export interface ModeRow { mode_index: number; neff: number; overlap: number }

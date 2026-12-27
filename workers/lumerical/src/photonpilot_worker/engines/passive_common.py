@@ -322,6 +322,50 @@ _METRIC_ALIASES = {
 }
 
 
+def native_mmi(spec):
+    return (spec.get("engine") == "fdtd" and spec.get("execution_mode") == "lumerical"
+            and spec["device_pack"] == "mmi_splitter"
+            and spec["project_source"].get("builder_id") == "mmi_2x2")
+
+
+def mmi_column(spec):
+    inputs = {g["port_in"] for g in spec["goals_v2"] if g.get("port_in")}
+    if len(inputs) > 1 or not inputs <= {"p1", "p2"}:
+        raise ValueError("Conflicting MMI input columns")
+    source = next(iter(inputs), "p1")
+    modes = {m["port_id"]: m["mode_index"] for m in spec.get("port_mappings") or []}
+    ports = ports_for_pack("mmi_splitter", "mmi_2x2")
+    if modes and (set(modes) != set(ports) or len(spec["port_mappings"]) != len(ports)):
+        raise ValueError("Unverified MMI port roles")
+    return source, modes or dict.fromkeys(ports, 1)
+
+
+def _mmi_metrics(metrics, data, spec, band=None):
+    source, modes = mmi_column(spec)
+    if data.get("port_in") != source or data.get("mode_indices") != modes:
+        raise ValueError("Unverified MMI excitation or modes")
+    metrics["modal_imbalance_max_db"] = metrics.pop("imbalance_max_db")
+    metrics["modal_IL_max_db"] = metrics["IL_max_db"]
+    samples = data.get("native_t")
+    if samples is None:
+        return
+    if len(samples) != len(data["s_by_wl"]):
+        raise ValueError("Incomplete native T")
+    el, im = [], []
+    for (wl, _), row in zip(data["s_by_wl"], samples):
+        if set(row) != {"p3", "p4"} or not all(math.isfinite(v) and v > 0 for v in row.values()):
+            raise ValueError("Invalid native T")
+        if band and not band[0] <= wl <= band[1]:
+            continue
+        a, b = row["p3"], row["p4"]
+        el.append(-10 * math.log10(a + b))
+        im.append(abs(10 * math.log10(a / b)))
+    if not el:
+        raise ValueError("No native T in band")
+    metrics["native_T_EL_max_db"] = round(max(el), 6)
+    metrics["native_T_IM_max_db"] = metrics["imbalance_max_db"] = round(max(im), 6)
+
+
 def compute_trial_metrics_and_verdicts(
     spec: dict[str, Any],
     trial_data: dict[str, Any],
@@ -329,6 +373,9 @@ def compute_trial_metrics_and_verdicts(
 ) -> tuple[dict[str, float], dict[str, bool], bool]:
     """Compute metrics_map, goal_verdicts, and numeric_passes for one (candidate, corner)."""
     pack_id = spec["device_pack"]
+    if (spec["project_source"].get("builder_id") == "mmi_2x2" and not native_mmi(spec)
+            and any(g.get("port_in", "p1") != "p1" for g in spec["goals_v2"])):
+        raise ValueError("Unverified MMI input column")
     ports = trial_data.get("ports") or list(ports_for_pack(pack_id, spec["project_source"].get("builder_id"), spec.get("port_mappings")))
     metrics_map: dict[str, float] = {}
     metrics_map.update(trial_data.get("fde_metrics") or {})
@@ -337,7 +384,11 @@ def compute_trial_metrics_and_verdicts(
     builder_id = spec["project_source"].get("builder_id")
     nom_s = (nominal_trial_data or {}).get("s_by_wl")
     if s_by_wl:
-        metrics_map.update(_compute_spectral_metrics(pack_id, ports, s_by_wl, nominal_s_by_wl=nom_s, builder_id=builder_id))
+        source = trial_data.get("port_in") if native_mmi(spec) else None
+        metrics_map.update(_compute_spectral_metrics(
+            pack_id, ports, s_by_wl, nominal_s_by_wl=nom_s, builder_id=builder_id, port_in=source))
+        if native_mmi(spec):
+            _mmi_metrics(metrics_map, trial_data, spec)
     else:
         # FDE-only fallback if a goal asks for IL/bend loss from propagation loss
         loss_cm = metrics_map.get("loss_db_cm", 0.0)
@@ -356,9 +407,11 @@ def compute_trial_metrics_and_verdicts(
                 nominal_s_by_wl=nom_s,
                 builder_id=builder_id,
                 band_nm=g.get("band_nm"),
-                port_in=g.get("port_in"),
+                port_in=g.get("port_in") or source,
                 port_out=g.get("port_out"),
             )
+            if native_mmi(spec):
+                _mmi_metrics(scoped, trial_data, spec, g.get("band_nm"))
             canonical = _METRIC_ALIASES.get(m_key, m_key)
             if canonical in scoped:
                 metrics_map[m_key] = scoped[canonical]
@@ -421,14 +474,16 @@ def build_v2_result(
         ports = data.get("ports") or []
         if ports and not all_ports:
             all_ports = list(ports)
-        p_in = ports[0] if ports else "p1"
-        for wl, outputs in data.get("s_by_wl") or ():
+        p_in = data.get("port_in") or (ports[0] if ports else "p1")
+        for index, (wl, outputs) in enumerate(data.get("s_by_wl") or ()):
             s_matrix.append({
                 "candidate_id": cid,
                 "corner_id": kid,
                 "wavelength_nm": float(wl),
                 "port_in": p_in,
                 "outputs": outputs,
+                **({"mode_indices": data["mode_indices"]} if native_mmi(spec) else {}),
+                **({"native_t": data["native_t"][index]} if "native_t" in data else {}),
             })
         if kid == "nominal" and not mode_table and data.get("mode_table"):
             mode_table = list(data["mode_table"])

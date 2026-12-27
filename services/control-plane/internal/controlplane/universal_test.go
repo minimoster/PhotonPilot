@@ -21,8 +21,35 @@ func universalSpec() Spec {
 func universalResult() Result {
 	return Result{SchemaVersion: "2.0", Summary: "Synthetic fixture", Provenance: "analytic-demo", ValidationStatus: "demo_only",
 		CandidateResults: []CandidateResult{{CandidateID: "a", CornerID: "nominal", MetricsMap: map[string]float64{"il_db": 1, "neff": 2.4}, GoalVerdicts: map[string]bool{"loss": true, "index": true}, NumericPasses: true}},
-		SMatrix:          []SMatrixSample{{"a", "nominal", 1550, "in", map[string][]float64{"out": {0, .8}, "in": {.6, 0}}}}}
+		SMatrix:          []SMatrixSample{{nil, nil, "a", "nominal", 1550, "in", map[string][]float64{"out": {0, .8}, "in": {.6, 0}}}}}
 }
+func TestNativeMMIEvidence(t *testing.T) {
+	s, r := universalSpec(), universalResult()
+	s.Engine, s.ExecutionMode, s.DevicePack, s.ProjectSource.BuilderID = "fdtd", "lumerical", "mmi_splitter", "mmi_2x2"
+	s.WavelengthNM = Wavelength{1550, 1550, 1}
+	r.Provenance, r.ValidationStatus = "lumerical", "needs_review"
+	col := &r.SMatrix[0]
+	col.PortIn = "p1"
+	col.Outputs = map[string][]float64{"p1": {0, 0}, "p2": {0, 0}, "p3": {0.5, 0}, "p4": {0.4, 0}}
+	col.ModeIndices = map[string]int{"p1": 1, "p2": 1, "p3": 1, "p4": 1}
+	col.NativeT = map[string]float64{"p3": 0.5, "p4": 0.5}
+	for _, k := range []string{"imbalance_max_db", "native_T_IM_max_db", "native_T_EL_max_db"} {
+		r.CandidateResults[0].MetricsMap[k] = 0
+	}
+	if err := ValidateResultV2(r, s); err != nil {
+		t.Fatal(err)
+	}
+	col.PortIn = "p2"
+	if ValidateResultV2(r, s) == nil {
+		t.Fatal("wrong column accepted")
+	}
+	col.PortIn = "p1"
+	col.NativeT = nil
+	if ValidateResultV2(r, s) == nil {
+		t.Fatal("missing power accepted")
+	}
+}
+
 func TestLegacyEvidenceParity(t *testing.T) {
 	s := validSpec()
 	r := validResult(s)

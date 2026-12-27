@@ -176,3 +176,13 @@ arguments separately. Lessons are persisted evidence references, not chat text.
   - `GET /api/assets/{id}/content`: authenticated user download for both uploaded sources and worker-produced artifacts shown in the UI.
 - **Result v2.0 & physics review (`universal-gates-v2`)**: `Result` carries `schema_version: "2.0"`, `candidate_results` (per unique `(candidate_id, corner_id)` with `metrics_map`, `goal_verdicts`, optional `loss_breakdown`, `numeric_passes`, Go-owned `physics_ok` and `failed_gates`), and optional persisted payloads (`solver_telemetry`, `s_matrix`, `mode_table`, `thermal_summary`, `circuit_summary`, `produced_artifacts`, `diagnosis`). Provenance/status pairs are `analytic-demo / demo_only`, `open-numerical / needs_review`, and `lumerical / needs_review`. Go recomputes all 5 `universal-gates-v2` gates (`solver_convergence`, `passive_energy_passivity`, `mode_or_boundary_integrity`, `thermal_safety_and_domain`, `goal_verdict_consistency`) and signs `evidence_bundle.artifact_sha256`.
 - **Direct-parent v2 snapshot & two-tier diagnosis**: for v2 children, `ParentEvidence` freezes `engine`, `device_pack`, `provenance`, `validation_status`, and up to 32 `candidate_results` rows. When Pi invokes `diagnose_and_propose_next`, the structured Tier-1/Tier-2 diagnosis JSON is persisted in the `plan_ready` event message and rendered in the Workbench review & diagnosis views without inventing telemetry or physical diagnoses.
+
+### Native 2×2 MMI FDTD evidence
+
+For the Lumerical `mmi_2x2` builder, each S column carries its observed `port_in`, a `mode_indices` map keyed by logical port and, when available, a `native_t` map of positive linear P3 and P4 powers on the same wavelength grid. P1 is the default requested excitation. A P2 request requires a matching source readback. A goal cannot switch columns in a stored result. Monitor mappings bind logical port IDs to native objects and mode numbers to the dataset n axis.
+
+* `IL_max_db` and `modal_IL_max_db` use single-port modal S power, defaulting to P3. An explicit output selects the corresponding IL.
+* `modal_imbalance_max_db` compares the selected P3 and P4 modal powers.
+* `native_T_EL_max_db` uses −10 log10(T3 + T4). `native_T_IM_max_db` and the native builder’s `imbalance_max_db` use |10 log10(T3 / T4)|. Each maximum is taken over matched wavelengths in the requested band. A native goal requires native evidence.
+
+The demo remains synthetic. Its imbalance is modal. Historical results without source and mode evidence cannot establish the native verdict.

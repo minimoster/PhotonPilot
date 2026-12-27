@@ -100,20 +100,29 @@ def _gate(gate_id: str, status: str, measured: float | None, threshold: float | 
 def _validate_fdtd_spectra(spec: dict, result: dict) -> None:
     # Local imports avoid a cycle with passive_common's provenance helpers.
     from .device_packs import ports_for_pack
-    from .engines.passive_common import compute_trial_metrics_and_verdicts, wavelength_grid
+    from .engines.passive_common import compute_trial_metrics_and_verdicts, wavelength_grid, native_mmi, mmi_column
 
     ports = list(ports_for_pack(spec["device_pack"], spec["project_source"].get("builder_id"),
                                 spec.get("port_mappings")))
     grid = wavelength_grid(spec)
     trials = {(r["candidate_id"], r["corner_id"]): {"ports": ports, "s_by_wl": []}
               for r in result["candidate_results"]}
+    source, modes = mmi_column(spec) if native_mmi(spec) else (ports[0], None)
     for sample in result.get("s_matrix") or []:
-        if sample["port_in"] != ports[0] or set(sample["outputs"]) != set(ports):
+        if sample["port_in"] != source or set(sample["outputs"]) != set(ports):
             raise ValueError("FDTD port mismatch")
         trial = trials[sample["candidate_id"], sample["corner_id"]]
+        if modes:
+            if sample.get("mode_indices") != modes:
+                raise ValueError("FDTD mode mismatch")
+            trial.update(port_in=source, mode_indices=modes)
+            if "native_t" in sample:
+                trial.setdefault("t_rows", []).append((sample["wavelength_nm"], sample["native_t"]))
         trial["s_by_wl"].append((sample["wavelength_nm"], sample["outputs"]))
     for trial in trials.values():
         trial["s_by_wl"].sort()
+        if "t_rows" in trial:
+            trial["native_t"] = [row for _, row in sorted(trial["t_rows"])]
         if [wl for wl, _ in trial["s_by_wl"]] != grid:
             raise ValueError("FDTD spectrum does not cover approved grid")
     for row in result["candidate_results"]:
@@ -121,6 +130,10 @@ def _validate_fdtd_spectra(spec: dict, result: dict) -> None:
         metrics, _, _ = compute_trial_metrics_and_verdicts(
             spec, trials[cid, row["corner_id"]], trials.get((cid, "nominal"))
         )
+        if modes and "native_T_IM_max_db" not in metrics and any(
+            k in row["metrics_map"] for k in ("native_T_IM_max_db", "native_T_EL_max_db", "imbalance_max_db")
+        ):
+            raise ValueError("Missing native T evidence")
         if any(row["metrics_map"].get(k) != v for k, v in metrics.items()):
             raise ValueError("FDTD metrics inconsistent with S spectrum")
 

@@ -94,6 +94,8 @@ type CandidateResult struct {
 	FailedGates   []string           `json:"failed_gates"`
 }
 type SMatrixSample struct {
+	ModeIndices  map[string]int       `json:"mode_indices,omitempty"`
+	NativeT      map[string]float64   `json:"native_t,omitempty"`
 	CandidateID  string               `json:"candidate_id"`
 	CornerID     string               `json:"corner_id"`
 	WavelengthNM float64              `json:"wavelength_nm"`

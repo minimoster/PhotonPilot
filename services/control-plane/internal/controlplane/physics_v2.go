@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -71,6 +72,25 @@ func ValidateResultV2(r Result, s Spec) error {
 		wave  float64
 		input string
 	}
+	nativeMMI := s.ExecutionMode == "lumerical" && s.Engine == "fdtd" && s.DevicePack == "mmi_splitter" && s.ProjectSource != nil && s.ProjectSource.BuilderID == "mmi_2x2"
+	modes := map[string]int{"p1": 1, "p2": 1, "p3": 1, "p4": 1}
+	source := "p1"
+	if nativeMMI {
+		for _, pm := range s.PortMappings {
+			modes[pm.PortID] = pm.ModeIndex
+		}
+		for _, goal := range s.GoalsV2 {
+			if goal.PortIn != "" {
+				source = goal.PortIn
+			}
+		}
+		for _, goal := range s.GoalsV2 {
+			if (source != "p1" && source != "p2") || (goal.PortIn != "" && goal.PortIn != source) {
+				return fmt.Errorf("invalid MMI source")
+			}
+		}
+	}
+	spectra := map[trial][]SMatrixSample{}
 	columns := map[column]bool{}
 	for _, sample := range r.SMatrix {
 		key := column{trial{sample.CandidateID, sample.CornerID}, sample.WavelengthNM, sample.PortIn}
@@ -78,9 +98,61 @@ func ValidateResultV2(r Result, s Spec) error {
 			return fmt.Errorf("invalid or split S column")
 		}
 		columns[key] = true
+		if nativeMMI {
+			if previous := spectra[key.trial]; len(previous) > 0 && (previous[0].NativeT == nil) != (sample.NativeT == nil) {
+				return fmt.Errorf("partial native MMI power")
+			}
+			if sample.PortIn != source || !maps.Equal(sample.ModeIndices, modes) || len(sample.Outputs) != 4 {
+				return fmt.Errorf("invalid MMI mode or source")
+			}
+			for p := range modes {
+				if _, ok := sample.Outputs[p]; !ok {
+					return fmt.Errorf("missing MMI port")
+				}
+			}
+			spectra[key.trial] = append(spectra[key.trial], sample)
+		}
 		for port, z := range sample.Outputs {
 			if !validText(port) || len(z) != 2 || !finite(z[0]) || !finite(z[1]) {
 				return fmt.Errorf("invalid complex amplitude")
+			}
+		}
+	}
+	if nativeMMI {
+		for _, row := range r.CandidateResults {
+			samples := spectra[trial{row.CandidateID, row.CornerID}]
+			if len(samples) != s.WavelengthNM.Points {
+				return fmt.Errorf("missing MMI spectrum")
+			}
+			for _, metric := range []string{"imbalance_max_db", "native_T_IM_max_db", "native_T_EL_max_db"} {
+				value, ok := row.MetricsMap[metric]
+				if !ok && samples[0].NativeT == nil {
+					continue
+				}
+				var band []float64
+				for _, goal := range s.GoalsV2 {
+					if goal.Metric == metric {
+						band = goal.BandNM
+					}
+				}
+				peak := math.Inf(-1)
+				for _, sample := range samples {
+					a, b := sample.NativeT["p3"], sample.NativeT["p4"]
+					if !ok || len(sample.NativeT) != 2 || !finite(a) || !finite(b) || a <= 0 || b <= 0 {
+						return fmt.Errorf("missing native MMI power")
+					}
+					if len(band) == 2 && !within(sample.WavelengthNM, band[0], band[1]) {
+						continue
+					}
+					v := math.Abs(10 * math.Log10(a/b))
+					if metric == "native_T_EL_max_db" {
+						v = -10 * math.Log10(a+b)
+					}
+					peak = math.Max(peak, v)
+				}
+				if math.Abs(peak-value) > 5.00001e-7 {
+					return fmt.Errorf("inconsistent native MMI power")
+				}
 			}
 		}
 	}
