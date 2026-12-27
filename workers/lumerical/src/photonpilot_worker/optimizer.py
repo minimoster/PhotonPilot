@@ -118,7 +118,17 @@ def suggest_vectors(history,budget,bounds,seed=42,*,local_center=None,local_radi
     dims=len(bounds);span=[b-a for a,b in bounds]
     if any(not math.isfinite(a+b) or b<=a for a,b in bounds):raise ValueError("invalid bounds")
     norm=lambda a:tuple((x-lo)/d for x,(lo,_),d in zip(a,bounds,span))
-    denorm=lambda a:[round(lo+d*x,6) for x,(lo,_),d in zip(a,bounds,span)]
+    def denorm(batch):
+        # Keep six decimals unless they lose resolution or cross an axis bound.
+        axes = []
+        for j, ((lo, hi), d) in enumerate(zip(bounds, span)):
+            raw = [min(hi, max(lo, lo + d * x[j])) for x in batch]
+            rounded = [round(v, 6) for v in raw]
+            if len(set(rounded)) < len(set(raw)) or any(v < lo or v > hi for v in rounded):
+                axes.append(raw)
+            else:
+                axes.append(rounded)
+        return [list(x) for x in zip(*axes)]
     points={}
     for row in history:
         x=row["x"]
@@ -135,7 +145,8 @@ def suggest_vectors(history,budget,bounds,seed=42,*,local_center=None,local_radi
     kernel=lambda x,y:math.exp(-dist(x,y)/(scale**2*2))
     if not points and center is None:
         strata=[rng.sample(range(budget),budget) for _ in range(dims)]
-        return [dict(x=denorm([(strata[j][i]+rng.random())/budget for j in range(dims)]),predicted_mean=None,uncertainty=None) for i in range(budget)]
+        batch = [[(strata[j][i]+rng.random())/budget for j in range(dims)] for i in range(budget)]
+        return [dict(x=x,predicted_mean=None,uncertainty=None) for x in denorm(batch)]
     valid=[(x,s) for x,(s,ok) in points.items() if ok]
     all_x=list(points);labels=[1. if points[x][1] else -1. for x in all_x]
     def fit(xs,ys):
@@ -182,7 +193,8 @@ def suggest_vectors(history,budget,bounds,seed=42,*,local_center=None,local_radi
         chosen.append(x)
         if len(chosen)==budget:break
     by_x={x:(m,u) for _,x,m,u in ranked}
-    return [dict(x=denorm(x),predicted_mean=by_x[x][0],uncertainty=by_x[x][1]) for x in chosen]
+    return [dict(x=values,predicted_mean=by_x[x][0],uncertainty=by_x[x][1])
+            for x, values in zip(chosen, denorm(chosen))]
 
 def select_promotions(rows, target_tier, budget, top_k):
     from .physics_gates import IDS

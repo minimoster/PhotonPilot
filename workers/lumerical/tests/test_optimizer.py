@@ -3,6 +3,16 @@ import unittest
 from photonpilot_worker.optimizer import suggest,suggest_vectors
 
 class OptimizerTest(unittest.TestCase):
+    def test_narrow_vectors_stay_in_bounds_and_distinct(self):
+        for lo, hi in [(1e-7, 2e-7), (.1234561, .1234569), (0., 2e-6)]:
+            for history in ([], [dict(x=[lo], score=1., physics_ok=True)]):
+                rows = suggest_vectors(history, 8, [(lo, hi)])
+                values = [row["x"][0] for row in rows]
+                with self.subTest(bounds=(lo, hi), warm=bool(history)):
+                    self.assertTrue(all(lo <= v <= hi for v in values), values)
+                with self.subTest(distinct=(lo, hi), warm=bool(history)):
+                    self.assertEqual(len(set(values)), 8, values)
+
     def test_three_rounds_outperform_seeded_random_on_fixture(self):
         objective=lambda x: 12.-70*(x-2.31)**2
         h=[dict(width_um=x,score=objective(x),physics_status="screened") for x in [1.3,1.95]]
