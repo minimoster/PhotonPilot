@@ -1,6 +1,7 @@
 """Deterministic width-only suggestions. No solver or model calls."""
 from __future__ import annotations
 import json, math, random, sys
+from fractions import Fraction
 from .science import finite
 
 def _kernel(x,y,scale):
@@ -229,17 +230,18 @@ def suggest_v2(parameters, history, goals_v2, budget, seed=42):
         elif p.get("type") in ("integer", "discrete"):
             require(int(lo) == lo and int(hi) == hi)
         axes[name] = lo, hi, choices, p.get("type") in ("integer", "discrete")
+    directions, targets = [], []
     for g in goals_v2:
         require(g["comparator"] in ("lte", "gte") and isinstance(g["metric"], str))
-        finite(g["threshold"], "threshold")
+        direction = 1 if g["comparator"] == "lte" else -1
+        directions.append(direction)
+        targets.append(direction * finite(g["threshold"], "threshold"))
 
     def distance(a, b):
         return math.sqrt(sum(((a[k]-b[k])/(hi-lo))**2 for k,(lo,hi,_,_) in axes.items()))
 
     # Compare directed metrics directly. Normalization can collapse distinct
     # values through cancellation or overflow before the dominance test.
-    directions = [1 if g["comparator"] == "lte" else -1 for g in goals_v2]
-    targets = [d * g["threshold"] for d, g in zip(directions, goals_v2)]
     seen, bad, scores = [], [], []
     for row in history:
         x = row["values"]
@@ -260,7 +262,10 @@ def suggest_v2(parameters, history, goals_v2, budget, seed=42):
            for row in history for gate in row.get("failed_gates", [])):
         return {"recommended_action":"fix_setup","candidates":[],"pareto":[],"promotions":[]}
     front = [(a,r) for a,r in scores if not any(a!=b and all(y<=x for x,y in zip(a,b)) for b,_ in scores)]
-    front.sort(key=lambda pair: sum(max(0, v-t)/max(abs(t), 1e-9) for v, t in zip(pair[0], targets)))
+    # Convert before subtraction so every operation in the sort key is exact.
+    scales = [(Fraction(t), Fraction(max(abs(t), 1e-9))) for t in targets]
+    front.sort(key=lambda pair: sum((Fraction(v) - t) / scale
+                                    for v, (t, scale) in zip(pair[0], scales) if v > t))
     rng = random.Random(seed)
     out = []
     for n in range(budget):

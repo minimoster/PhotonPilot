@@ -6,6 +6,28 @@ from test_physics_gates_v2 import _sample_spec, _sample_result
 
 
 class TestOptimizerV2(unittest.TestCase):
+    def test_front_order_survives_violation_overflow(self):
+        for stage, thresholds, points, first in (
+            ("subtract", (-1e308, 1.), [(1e308, 1.), (5e307, 100.)], 0),
+            ("divide", (0., 0.), [(1e308, 0.), (1e300, 1.)], 1),
+            ("sum", (1., 1.), [(1.5e308, 8e307), (9e307, 1e308)], 1),
+        ):
+            with self.subTest(stage=stage):
+                goals = [dict(metric=k, comparator="lte", threshold=t) for k, t in zip("ab", thresholds)]
+                history = [dict(values={"x": i}, metrics=dict(a=a, b=b))
+                           for i, (a, b) in enumerate(points)]
+                result = suggest_v2([dict(name="x", bounds=[0, 1])], history, goals, 1)
+                self.assertEqual(result["pareto"], [{"x": first}, {"x": 1-first}])
+
+    def test_equal_large_integer_metric_is_promoted(self):
+        big = 2**53 + 1
+        for comparator, value in (("gte", big), ("lte", -big)):
+            with self.subTest(comparator=comparator):
+                history = [dict(values={"x": 0}, metrics={"m": value}, engine="mode_eme")]
+                goals = [dict(metric="m", comparator=comparator, threshold=value)]
+                result = suggest_v2([dict(name="x", bounds=[0, 1])], history, goals, 1)
+                self.assertEqual([p["values"] for p in result["promotions"]], [{"x": 0}])
+
     def test_dominance_survives_normalization_rounding_and_overflow(self):
         for comparator, threshold, worse, better in (
             ("lte", 1, 2e-17, 1e-17),
