@@ -23,6 +23,88 @@ func validMetrics(m map[string]float64) bool {
 	return true
 }
 
+// The worker stores one selected complex amplitude per logical port. Source
+// and mode identities are checked before these columns enter the trial.
+func validateMMIModal(samples []SMatrixSample, metrics map[string]float64, goals []GoalV2) error {
+	type scope struct {
+		output string
+		band   []float64
+	}
+	scopes := map[string]scope{
+		"modal_imbalance_max_db": {output: "p3"},
+		"modal_IL_max_db":        {output: "p3"},
+		"IL_max_db":              {output: "p3"},
+	}
+	for _, goal := range goals {
+		if len(goal.BandNM) != 0 && len(goal.BandNM) != 2 {
+			return fmt.Errorf("invalid MMI band")
+		}
+		if goal.PortOut != "" {
+			if _, ok := samples[0].Outputs[goal.PortOut]; !ok {
+				return fmt.Errorf("unknown MMI output")
+			}
+		}
+		if len(goal.BandNM) == 2 {
+			matched := false
+			for _, sample := range samples {
+				if sample.WavelengthNM >= goal.BandNM[0]-1e-9 && sample.WavelengthNM <= goal.BandNM[1]+1e-9 {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return fmt.Errorf("empty MMI band")
+			}
+		}
+		scoped := len(goal.BandNM) > 0 || goal.PortIn != "" || goal.PortOut != ""
+		switch goal.Metric {
+		case "modal_imbalance_max_db", "modal_IL_max_db", "IL_max_db", "il_db", "il_max_db":
+			if scoped {
+				out := goal.PortOut
+				if out == "" {
+					out = "p3"
+				}
+				scopes[goal.Metric] = scope{output: out, band: goal.BandNM}
+			} else if goal.Metric == "il_db" || goal.Metric == "il_max_db" {
+				if _, exists := scopes[goal.Metric]; !exists {
+					scopes[goal.Metric] = scopes["IL_max_db"]
+				}
+			}
+		}
+	}
+	for _, key := range []string{"modal_imbalance_max_db", "modal_IL_max_db", "IL_max_db", "il_db", "il_max_db"} {
+		reported, present := metrics[key]
+		sc, tracked := scopes[key]
+		if !present && !tracked {
+			continue
+		}
+		if !tracked {
+			sc = scope{output: "p3"}
+		}
+		peak := math.Inf(-1)
+		for _, sample := range samples {
+			if len(sc.band) == 2 && (sample.WavelengthNM < sc.band[0]-1e-9 || sample.WavelengthNM > sc.band[1]+1e-9) {
+				continue
+			}
+			power := func(port string) float64 {
+				z := sample.Outputs[port]
+				return math.Max(1e-12, z[0]*z[0]+z[1]*z[1])
+			}
+			var value float64
+			if key == "modal_imbalance_max_db" {
+				value = math.Abs(10 * math.Log10(power("p3")/power("p4")))
+			} else {
+				value = -10 * math.Log10(power(sc.output))
+			}
+			peak = math.Max(peak, value)
+		}
+		if !present || !finite(peak) || math.Abs(peak-reported) > 5.00001e-7 {
+			return fmt.Errorf("inconsistent modal S metric %s", key)
+		}
+	}
+	return nil
+}
+
 func ValidateResultV2(r Result, s Spec) error {
 	if s.Version != "2.0" || r.SchemaVersion != "2.0" || len(r.CandidateResults) != s.MaxTrials || strings.TrimSpace(r.Summary) == "" || len(r.Summary) > 12000 || r.Metrics != nil || r.Spectra != nil || r.ModeData != nil || r.ThermalEstimates != nil || r.Native != nil || r.Heldout != nil || r.TE1Leakage != nil || r.Extrapolated {
 		return fmt.Errorf("invalid universal result envelope")
@@ -76,7 +158,15 @@ func ValidateResultV2(r Result, s Spec) error {
 	modes := map[string]int{"p1": 1, "p2": 1, "p3": 1, "p4": 1}
 	source := "p1"
 	if nativeMMI {
+		if len(s.PortMappings) > 0 && len(s.PortMappings) != len(modes) {
+			return fmt.Errorf("incomplete MMI mappings")
+		}
+		mapped := map[string]bool{}
 		for _, pm := range s.PortMappings {
+			if mapped[pm.PortID] || modes[pm.PortID] == 0 || pm.ModeIndex < 1 {
+				return fmt.Errorf("invalid MMI mapping")
+			}
+			mapped[pm.PortID] = true
 			modes[pm.PortID] = pm.ModeIndex
 		}
 		for _, goal := range s.GoalsV2 {
@@ -121,8 +211,11 @@ func ValidateResultV2(r Result, s Spec) error {
 	if nativeMMI {
 		for _, row := range r.CandidateResults {
 			samples := spectra[trial{row.CandidateID, row.CornerID}]
-			if len(samples) != s.WavelengthNM.Points {
+			if len(samples) == 0 || len(samples) != s.WavelengthNM.Points {
 				return fmt.Errorf("missing MMI spectrum")
+			}
+			if err := validateMMIModal(samples, row.MetricsMap, s.GoalsV2); err != nil {
+				return err
 			}
 			for _, metric := range []string{"imbalance_max_db", "native_T_IM_max_db", "native_T_EL_max_db"} {
 				value, ok := row.MetricsMap[metric]
@@ -131,7 +224,7 @@ func ValidateResultV2(r Result, s Spec) error {
 				}
 				var band []float64
 				for _, goal := range s.GoalsV2 {
-					if goal.Metric == metric {
+					if goal.Metric == metric && (len(goal.BandNM) > 0 || goal.PortIn != "" || goal.PortOut != "") {
 						band = goal.BandNM
 					}
 				}

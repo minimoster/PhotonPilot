@@ -216,6 +216,8 @@ def _compute_spectral_metrics(
         if band_nm is None or (band_nm[0] - 1e-9 <= wl <= band_nm[1] + 1e-9)
     ]
     if not filtered:
+        if builder_id == "mmi_2x2":
+            raise ValueError("No MMI samples in approved band")
         filtered = list(s_by_wl)
     wls = [wl for wl, _ in filtered]
     p_in = port_in or ports[0]

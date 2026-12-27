@@ -44,12 +44,26 @@ class MmiEvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "source"):
             self.extract()
         self.app.getnamed.side_effect = lambda obj, prop: "p1" if prop == "source port" else "mode 1"
-        for labels in ([], [1, 1], [2, 3]):
+        for labels in ([], [1], [1, 1], [2, 3]):
             self.app.getresult.side_effect = lambda obj, key: (
                 dict(self.dataset(obj, key), n=labels) if key == "S" else self.dataset(obj, key)
             )
             with self.assertRaisesRegex(ValueError, "mode"):
                 self.extract()
+        # Multi-label nested [real, imag] pair must also be rejected as an ambiguous mode axis.
+        self.app.getresult.side_effect = lambda obj, key: (
+            dict(wavelength_nm=[1550], n=[1, 2], S=[[[0.5, 0.01], [0.4, 0.02]]])
+            if key == "S" else self.dataset(obj, key)
+        )
+        with self.assertRaisesRegex(ValueError, "ambiguous mode axis"):
+            self.extract()
+        # Single-label scalar complex sample is accepted without ambiguity.
+        self.app.getresult.side_effect = lambda obj, key: (
+            dict(wavelength_nm=[1550], n=[1], S=[0.5 + 0.01j if obj.endswith("3") else 0.4 + 0.01j])
+            if key == "S" else self.dataset(obj, key)
+        )
+        single = self.extract()
+        self.assertEqual(single["s_by_wl"][0][1]["p3"], [0.5, 0.01])
 
     def test_modal_only_requires_no_native_verdict(self):
         self.app.getresult.side_effect = lambda obj, key: {} if key == "T" else self.dataset(obj, key)
@@ -74,6 +88,33 @@ class MmiEvidenceTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 evaluate_v2(self.spec, result)
             sample[key] = original
+
+        row = result["candidate_results"][0]
+        row["metrics_map"]["modal_imbalance_max_db"] = 0
+        row["goal_verdicts"]["modal_imbalance_max_db"] = True
+        row["numeric_passes"] = True
+        with self.assertRaisesRegex(ValueError, "inconsistent with S"):
+            evaluate_v2(self.spec, result)
+
+    def test_p2_scoped_modal_il(self):
+        self.spec["goals_v2"] = [dict(id="il", metric="modal_IL_max_db", comparator="lte",
+                                      threshold=8, port_in="p2", port_out="p4", band_nm=[1550, 1551])]
+        modes = {"p4": 2, "p2": 1, "p3": 1, "p1": 1}
+        self.spec["port_mappings"] = [
+            dict(port_id=p, monitor_object=p, result_dataset="S", mode_index=m) for p, m in modes.items()
+        ]
+        trial = dict(port_in="p2", mode_indices=modes, s_by_wl=[
+            (1550, {"p1": [0, 0], "p2": [0, 0], "p3": [0.5, 0], "p4": [0.4, 0]}),
+            (1560, {"p1": [0, 0], "p2": [0, 0], "p3": [0, 0.5], "p4": [0, 0.25]}),
+        ])
+        metrics, verdicts, passes = calculate(self.spec, trial)
+        self.assertEqual(metrics["modal_IL_max_db"], 7.9588)
+        self.assertEqual(metrics["IL_max_db"], 6.0206)
+        self.assertEqual(metrics["modal_imbalance_max_db"], 6.0206)
+        self.assertTrue(verdicts["il"] and passes)
+        self.spec["goals_v2"][0]["band_nm"] = [1551, 1552]
+        with self.assertRaisesRegex(ValueError, "band"):
+            calculate(self.spec, trial)
 
     def test_source_and_mode(self):
         self.source = "p2"

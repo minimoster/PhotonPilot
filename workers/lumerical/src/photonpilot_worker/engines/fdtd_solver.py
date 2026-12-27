@@ -72,6 +72,9 @@ def _port_samples(res: dict, field: str, grid: list[float], port: str, mode=None
             if any(not isinstance(row, (tuple, list)) or len(row) != len(labels) for row in values):
                 raise ValueError(f"{port}: ambiguous mode axis")
             values = [row[labels.index(mode)] for row in values]
+        # Native S mode samples are scalar complex amplitudes, never nested lists or [real, imag] pairs.
+        if any(isinstance(v, (list, tuple)) for v in values):
+            raise ValueError(f"{port}: ambiguous mode axis")
     if field == "S":
         return [_complex_pair(v) for v in values]
     powers = [float(v) for v in values]
