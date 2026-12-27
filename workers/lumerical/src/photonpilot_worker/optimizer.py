@@ -30,7 +30,7 @@ def suggest(history, budget, *, seed=42, bounds=(0.8,3.0), strategy=None):
     seen=set(); invalid=[]; observations={}
     for row in history:
         if not isinstance(row,dict) or set(row)-{"width_um","score","physics_status"}: raise ValueError("unexpected history fields")
-        x=finite(row["width_um"],"width")
+        x=finite(row.get("width_um"),"width")
         if not lo<=x<=hi: continue
         seen.add(x)
         if row.get("physics_status")=="physically_invalid":
@@ -86,7 +86,15 @@ def suggest(history, budget, *, seed=42, bounds=(0.8,3.0), strategy=None):
                     proposals.append(dict(widths_um=[x],predicted_mean=None,uncertainty=None,reason="Seeded stratified cold-start; no surrogate estimate"));break
     else:
         xy=sorted(observations.items())[:96]
-        xs,ys=zip(*xy); prior=math.fsum(ys)/len(ys); spread=max(1e-6, math.sqrt(math.fsum((a-prior)**2 for a in ys)/len(ys)))
+        xs,ys=zip(*xy)
+        # At most 96 squared deviations, each bounded by (2 * magnitude)**2.
+        # Keep ordinary scores untouched and preserve the original spread floor.
+        magnitude=max(map(abs,ys))
+        unit=magnitude if magnitude > 1e152 else 1.
+        if unit != 1.:
+            ys=[v/unit for v in ys]
+        prior=math.fsum(ys)/len(ys)
+        spread=max(1e-6/unit, math.sqrt(math.fsum((a-prior)**2 for a in ys)/len(ys)))
         ys=[(y-prior)/spread for y in ys]; best=max(ys); scale=span*.19
         l=_chol([[_kernel(a,b,scale)+(1e-6 if i==j else 0) for j,b in enumerate(xs)] for i,a in enumerate(xs)])
         y=_forward(l,ys); ranked=[]
@@ -100,7 +108,12 @@ def suggest(history, budget, *, seed=42, bounds=(0.8,3.0), strategy=None):
             ei=diff*(1+math.erf(z/math.sqrt(2)))/2 + uncertainty*math.exp(-z*z/2)/math.sqrt(2*math.pi)
             ei*=feasibility(x)
             if ei<=0:continue
-            ranked.append((ei,x,prior+mean*spread,uncertainty*spread))
+            # GP extrapolation can exceed float range. Saturate only the
+            # reported estimate, leaving normalized acquisition scores intact.
+            prediction=(prior+mean*spread)*unit
+            if math.isinf(prediction):
+                prediction=math.copysign(sys.float_info.max,prediction)
+            ranked.append((ei,x,prediction,uncertainty*spread*unit))
         chosen=[]
         for _,x,m,u in sorted(ranked,key=lambda a:(-a[0],a[1])):
             if any(abs(x-y)<span*.025 for y in chosen):continue
@@ -266,7 +279,8 @@ def suggest_v2(parameters, history, goals_v2, budget, seed=42):
     # values through cancellation or overflow before the dominance test.
     seen, bad, scores = [], [], []
     for row in history:
-        x = row["values"]
+        require(isinstance(row, dict))
+        x = row.get("values")
         require(isinstance(x, dict) and x.keys() == axes.keys())
         for k,(lo,hi,c,i) in axes.items():
             v = finite(x[k], k)

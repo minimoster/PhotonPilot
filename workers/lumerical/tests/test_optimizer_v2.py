@@ -6,6 +6,15 @@ from test_physics_gates_v2 import _sample_spec, _sample_result
 
 
 class TestOptimizerV2(unittest.TestCase):
+    def test_incomplete_history(self):
+        params = [dict(name="x", bounds=[0, 1])]
+        goals = [dict(metric="m", comparator="lte", threshold=0)]
+        with self.assertRaises(ValueError):
+            suggest_v2(params, [{"metrics": {}}], goals, 1)
+        result = suggest_v2(params, [dict(values={"x": .5}, metrics={})], goals, 1)
+        self.assertEqual(result["pareto"], [])
+        self.assertTrue(result["candidates"])
+
     def test_front_order_survives_violation_overflow(self):
         for stage, thresholds, points, first in (
             ("subtract", (-1e308, 1.), [(1e308, 1.), (5e307, 100.)], 0),
