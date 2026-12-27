@@ -251,15 +251,17 @@ def evaluate_surrogate(
             refl = 0.022
             total_t = min(total_t, 1.0 - refl * refl - 1e-4)
             split_shift = _clamp(0.18 * math.sin(phase_err), -0.35, 0.35) if is_2x2 else _clamp(0.02 * math.sin(phase_err), -0.1, 0.1)
-            p2 = total_t * (0.5 + split_shift)
-            p3 = total_t * (0.5 - split_shift)
+            first, second = dict(pack.signal_ports_by_builder).get(builder_id, pack.signal_ports)
+            first_power = total_t * (0.5 + split_shift)
+            second_power = total_t * (0.5 - split_shift)
             outputs = {
                 "p1": complex(refl, 0.0),
-                "p2": cmath.rect(math.sqrt(p2), beta * mmi_l),
-                "p3": cmath.rect(math.sqrt(p3), beta * mmi_l + (math.pi / 2 if is_2x2 else 0.0)),
+                first: cmath.rect(math.sqrt(first_power), beta * mmi_l),
+                second: cmath.rect(math.sqrt(second_power), beta * mmi_l + (math.pi / 2 if is_2x2 else 0.0)),
             }
             if is_2x2:
-                outputs["p4"] = complex(0.008, 0.0)
+                for port in ports:
+                    outputs.setdefault(port, complex(0.008, 0.0))
             higher_order = _clamp(0.015 + 0.06 * abs(math.sin(0.5 * phase_err)), 0.002, 0.15)
 
         elif pack_id == "directional_coupler":

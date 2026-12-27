@@ -206,6 +206,7 @@ def _compute_spectral_metrics(
     band_nm: list[float] | None = None,
     port_in: str | None = None,
     port_out: str | None = None,
+    builder_id: str | None = None,
 ) -> dict[str, float]:
     if not s_by_wl:
         return {}
@@ -220,14 +221,20 @@ def _compute_spectral_metrics(
     p_in = port_in or ports[0]
 
     # Signal, drop, and crosstalk port defaults per pack
-    sig_ports = [port_out] if port_out else [p for p in pack.signal_ports if p in filtered[0][1]]
+    signals = dict(pack.signal_ports_by_builder).get(builder_id or "")
+    if signals:
+        if any(not set(signals).issubset(out) for _, out in filtered):
+            raise ValueError("Incomplete builder signal port evidence")
+        sig_ports = list(signals)
+    else:
+        sig_ports = [port_out] if port_out else [p for p in pack.signal_ports if p in filtered[0][1]]
     if not sig_ports:
         sig_ports = [p for p in ports if p != p_in and p in filtered[0][1]][:1] or [p_in]
     drop_ports = [p for p in pack.drop_ports if p in filtered[0][1]]
     xtalk_ports = [p for p in pack.xtalk_ports if p in filtered[0][1]]
 
     # Primary signal transmission (use first signal port for per-port IL / BW)
-    primary_out = sig_ports[0]
+    primary_out = port_out or sig_ports[0]
     p_sig_list = [_port_power(out, primary_out) for _, out in filtered]
     il_list = [-10.0 * math.log10(p) for p in p_sig_list]
     trans_db_list = [10.0 * math.log10(p) for p in p_sig_list]
@@ -327,9 +334,10 @@ def compute_trial_metrics_and_verdicts(
     metrics_map.update(trial_data.get("fde_metrics") or {})
 
     s_by_wl = trial_data.get("s_by_wl") or []
+    builder_id = spec["project_source"].get("builder_id")
     nom_s = (nominal_trial_data or {}).get("s_by_wl")
     if s_by_wl:
-        metrics_map.update(_compute_spectral_metrics(pack_id, ports, s_by_wl, nominal_s_by_wl=nom_s))
+        metrics_map.update(_compute_spectral_metrics(pack_id, ports, s_by_wl, nominal_s_by_wl=nom_s, builder_id=builder_id))
     else:
         # FDE-only fallback if a goal asks for IL/bend loss from propagation loss
         loss_cm = metrics_map.get("loss_db_cm", 0.0)
@@ -346,6 +354,7 @@ def compute_trial_metrics_and_verdicts(
                 ports,
                 s_by_wl,
                 nominal_s_by_wl=nom_s,
+                builder_id=builder_id,
                 band_nm=g.get("band_nm"),
                 port_in=g.get("port_in"),
                 port_out=g.get("port_out"),
