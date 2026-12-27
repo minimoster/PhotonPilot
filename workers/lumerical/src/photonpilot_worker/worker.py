@@ -53,6 +53,42 @@ def encode_json(body: dict[str, Any]) -> bytes:
     return json.dumps(body, allow_nan=False).encode()
 
 
+class CompletionResponse(http.client.HTTPResponse):
+    def _read_and_discard_trailer(self):
+        # http.client accepts EOF instead of the final CRLF. Require the
+        # terminator even after trailer fields, with a bounded trailer budget.
+        remaining = 64 << 10
+        while remaining:
+            line = self.fp.readline(remaining)
+            if not line.endswith(b"\r\n"):
+                raise InvalidResponse("Incomplete completion trailer")
+            if line == b"\r\n":
+                return
+            remaining -= len(line)
+        raise InvalidResponse("Completion trailer too large")
+
+
+class CompletionTransport:
+    def do_open(self, http_class, req, **kwargs):
+        if not getattr(req, "is_completion", False):
+            return super().do_open(http_class, req, **kwargs)
+
+        def connect(*args, **options):
+            connection = http_class(*args, **options)
+            connection.response_class = CompletionResponse
+            return connection
+
+        return super().do_open(connect, req, **kwargs)
+
+
+class HTTPHandler(CompletionTransport, urllib.request.HTTPHandler):
+    pass
+
+
+class HTTPSHandler(CompletionTransport, urllib.request.HTTPSHandler):
+    pass
+
+
 class Client:
     def __init__(self, base: str, token: str):
         parsed = urlparse(base)
@@ -62,7 +98,7 @@ class Client:
             raise ValueError("WORKER_TOKEN is required")
         self.base = base.rstrip("/")
         self.token = token
-        self.opener = urllib.request.build_opener(NoCredentialRedirect())
+        self.opener = urllib.request.build_opener(NoCredentialRedirect(), HTTPHandler(), HTTPSHandler())
 
     def post(self, path: str, body: dict[str, Any] | bytes) -> Any:
         request = urllib.request.Request(
@@ -71,16 +107,20 @@ class Client:
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.token}"},
             method="POST",
         )
+        complete = re.fullmatch(r"/worker/runs/([^/]+)/complete", path)
+        request.is_completion = complete is not None
         try:
             with self.opener.open(request, timeout=15) as response:
-                complete = re.fullmatch(r"/worker/runs/([^/]+)/complete", path)
                 if complete:
                     data = response.read(COMPLETION_RESPONSE_LIMIT + 1)
                     if len(data) > COMPLETION_RESPONSE_LIMIT:
                         raise InvalidResponse("Completion response too large")
                     # A bounded HTTPResponse.read can return short without raising.
-                    length = response.headers.get("Content-Length")
-                    if length is not None and str(len(data)) != length:
+                    lengths = response.headers.get_all("Content-Length", [])
+                    encodings = response.headers.get_all("Transfer-Encoding", [])
+                    if encodings and (lengths or [v.lower() for v in encodings] != ["chunked"]):
+                        raise InvalidResponse("Ambiguous completion framing")
+                    if any(str(len(data)) != length for length in lengths):
                         raise InvalidResponse("Incomplete completion response")
                     run = json.loads(data)
                     if (response.status != 200 or not isinstance(run, dict)

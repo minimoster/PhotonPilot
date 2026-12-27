@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -28,6 +29,51 @@ class FakeClient:
 
 
 class WorkerProtocolTests(unittest.TestCase):
+    def test_completion_http_framing(self):
+        ack = b'{"id":"size","status":"completed"}'
+        fixed = b"Content-Length: %d\r\n" % len(ack)
+        chunked = b"Transfer-Encoding: chunked\r\n"
+        chunks = b"\r\n%x\r\n%s\r\n0\r\n" % (len(ack), ack)
+        run = {"id": "size", "execution_mode": "demo", "budget": {"timeout_seconds": 30}}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                action = self.path.split("/")[-1]
+                actions.append(action)
+                reply = wire if action == "complete" else b'\r\n{"cancelled":false}'
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\n" + reply)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.shutdown)
+            client = Client(f"http://127.0.0.1:{server.server_port}", "test")
+            for valid, wire in (
+                (True, fixed + b"\r\n" + ack),
+                (True, chunked + chunks + b"\r\n"),
+                (True, chunked + chunks + b"X-Test: ok\r\n\r\n"),
+                (False, fixed + b"Content-Length: %d\r\n\r\n" % (len(ack) + 10) + ack),
+                (False, chunked + chunks),
+                (False, chunked + chunks + b"X-Test: ok\r\n"),
+                (False, fixed + chunked + chunks + b"\r\n"),
+            ):
+                actions = []
+                with self.subTest(wire=wire), tempfile.TemporaryDirectory() as directory, \
+                     patch("photonpilot_worker.worker.start_job") as spawn, \
+                     patch("sys.stdout", new_callable=io.StringIO) as out, \
+                     patch("sys.stderr", new_callable=io.StringIO) as err:
+                    def start(*args, cwd, **kwargs):
+                        Path(cwd, "result.json").write_text('{"result": {}}', encoding="utf-8")
+                        process = MagicMock()
+                        process.poll.return_value = process.returncode = 0
+                        return process
+
+                    spawn.side_effect = start
+                    Worker(client, "one", "demo", Path(directory)).run_job(run, "lease")
+                    self.assertEqual(actions, ["events", "heartbeat", "complete"])
+                    self.assertEqual("Completed size" in out.getvalue(), valid)
+                    self.assertEqual("Completion unconfirmed" in err.getvalue(), not valid)
+
     def test_completion_response_boundaries(self):
         client = Client("http://127.0.0.1", "test")
         ack = b'{"id":"size","status":"completed"}'
@@ -36,7 +82,9 @@ class WorkerProtocolTests(unittest.TestCase):
         def post(data, length=None):
             stream = io.BytesIO(data)
             stream.status = 200
-            stream.headers = {} if length is None else {"Content-Length": str(length)}
+            stream.headers = Message()
+            if length is not None:
+                stream.headers["Content-Length"] = str(length)
             with patch.object(client.opener, "open", return_value=stream):
                 return client.post("/worker/runs/size/complete", b"{}")
 
@@ -82,7 +130,7 @@ class WorkerProtocolTests(unittest.TestCase):
                     if action == "complete":
                         sizes.append(len(request.data))
                         response = io.BytesIO(b'{"id":"size","status":"completed"}')
-                        response.headers = {}
+                        response.headers = Message()
                         response.status = 200
                         return response
                     if action == "fail":
@@ -177,6 +225,7 @@ class WorkerProtocolTests(unittest.TestCase):
                         job.with_name("result.json").write_text('{"result": {}}', encoding="utf-8")
                     if action == "complete":
                         response = MagicMock()
+                        response.__enter__.return_value.headers = Message()
                         response.__enter__.return_value.read.side_effect = error
                         return response
                     return io.BytesIO(b'{"cancelled": false}')
