@@ -65,12 +65,21 @@ class OptimizerTest(unittest.TestCase):
         h.append(dict(width_um=2.8,score=999.,physics_status="physically_invalid"))
         seed=42; rng=random.Random(seed)
         random_best=max([h[0]["score"],h[1]["score"]]+[objective(rng.uniform(.8,3)) for _ in range(3)])
-        for _ in range(3):
+        # Legacy suggest at 2fdffe4f, seed 42: width (um), mean, uncertainty.
+        trajectory = [
+            (2.153516, 5.69865994, 13.56039827),
+            (2.398438, 5.29851108, 10.68434928),
+            (2.596094, 9.62505880, 6.17081485),
+        ]
+        for width, mean, uncertainty in trajectory:
             out=suggest(h,1,seed=seed)
             self.assertEqual(out,suggest(h,1,seed=seed))
             self.assertEqual(out["invalid_excluded"],1)
             proposed=out["candidates"][0]
             x=proposed["widths_um"][0]
+            self.assertAlmostEqual(x, width, delta=5e-7)
+            self.assertAlmostEqual(proposed["predicted_mean"], mean, delta=1e-6)
+            self.assertAlmostEqual(proposed["uncertainty"], uncertainty, delta=1e-6)
             self.assertNotEqual(x,2.8)
             self.assertGreater(proposed["uncertainty"],0)
             h.append(dict(width_um=x,score=objective(x),physics_status="screened"))
