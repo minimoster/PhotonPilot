@@ -1,6 +1,7 @@
 """Shared helpers for v2 passive optical engine adapters (FDE, EME, varFDTD, FDTD)."""
 from __future__ import annotations
 
+from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 import hashlib
 import json
 import math
@@ -22,6 +23,9 @@ from .session import ENGINES, session
 from .sparam import write_sparam
 
 _POWER_FLOOR = 1e-12
+_DEC_PREC = 70
+_POWER_FLOOR_DEC = Decimal("1e-12")
+_SIX_PLACES = Decimal("0.000001")
 
 
 def wavelength_grid(spec: dict[str, Any]) -> list[float]:
@@ -183,6 +187,26 @@ def _port_power(outputs: dict[str, list[float]], port: str) -> float:
     return max(_POWER_FLOOR, float(re_v) * float(re_v) + float(im_v) * float(im_v))
 
 
+def _port_power_dec(outputs: dict[str, list[float]], port: str) -> Decimal:
+    if port not in outputs:
+        return _POWER_FLOOR_DEC
+    re_v, im_v = outputs[port]
+    with localcontext() as ctx:
+        ctx.prec = _DEC_PREC
+        dr = Decimal.from_float(float(re_v))
+        di = Decimal.from_float(float(im_v))
+        p = dr * dr + di * di
+        return p if p > _POWER_FLOOR_DEC else _POWER_FLOOR_DEC
+
+
+def _round_db_dec(value: Decimal, scale: int) -> float:
+    with localcontext() as ctx:
+        ctx.prec = _DEC_PREC
+        rounded = (Decimal(scale) * value.log10()).quantize(_SIX_PLACES, rounding=ROUND_HALF_EVEN)
+        out = float(rounded)
+        return 0.0 if out == 0.0 else out
+
+
 def _contiguous_bandwidth_nm(wls: list[float], db_vals: list[float], drop_db: float) -> float:
     if len(wls) < 2:
         return 0.0
@@ -240,21 +264,26 @@ def _compute_spectral_metrics(
     if builder_id == "mmi_2x2" and any(primary_out not in out for _, out in filtered):
         raise ValueError(f"Unknown MMI output port '{primary_out}'")
     p_sig_list = [_port_power(out, primary_out) for _, out in filtered]
-    il_list = [-10.0 * math.log10(p) for p in p_sig_list]
     trans_db_list = [10.0 * math.log10(p) for p in p_sig_list]
     refl_list = [_port_power(out, p_in) for _, out in filtered]
     rl_list = [-10.0 * math.log10(r) for r in refl_list]
 
-    il_max_db = max(il_list)
+    min_sig_p = min(_port_power_dec(out, primary_out) for _, out in filtered)
+    il_max_db = _round_db_dec(min_sig_p, -10)
     rl_min_db = min(rl_list)
 
     # Imbalance across multi-output splitters/couplers
     if len(sig_ports) >= 2:
-        imb_list = [
-            abs(10.0 * math.log10(_port_power(out, sig_ports[0]) / _port_power(out, sig_ports[1])))
-            for _, out in filtered
-        ]
-        imbalance_max_db = max(imb_list)
+        with localcontext() as ctx:
+            ctx.prec = _DEC_PREC
+            max_ratio = Decimal(1)
+            for _, out in filtered:
+                p0 = _port_power_dec(out, sig_ports[0])
+                p1 = _port_power_dec(out, sig_ports[1])
+                ratio = (p0 / p1) if p0 >= p1 else (p1 / p0)
+                if ratio > max_ratio:
+                    max_ratio = ratio
+        imbalance_max_db = _round_db_dec(max_ratio, 10)
     else:
         imbalance_max_db = 0.0
 
@@ -305,10 +334,10 @@ def _compute_spectral_metrics(
     center_err = abs(wls[peak_idx] - target_wl)
 
     return {
-        "IL_max_db": round(il_max_db, 6),
+        "IL_max_db": il_max_db,
         "ER_min_db": round(er_min_db, 6),
         "ER_change_max_db": round(er_change_max_db, 6),
-        "imbalance_max_db": round(imbalance_max_db, 6),
+        "imbalance_max_db": imbalance_max_db,
         "return_loss_min_db": round(rl_min_db, 6),
         "crosstalk_max_db": round(crosstalk_max_db, 6),
         "bandwidth_1db_nm": round(bw_1db, 6),
@@ -372,19 +401,27 @@ def _mmi_metrics(metrics, data, spec, band=None):
         return
     if len(samples) != len(data["s_by_wl"]):
         raise ValueError("Incomplete native T")
-    el, im = [], []
-    for (wl, _), row in zip(data["s_by_wl"], samples):
-        if set(row) != {"p3", "p4"} or not all(math.isfinite(v) and v > 0 for v in row.values()):
-            raise ValueError("Invalid native T")
-        if band and not band[0] <= wl <= band[1]:
-            continue
-        a, b = row["p3"], row["p4"]
-        el.append(-10 * math.log10(a + b))
-        im.append(abs(10 * math.log10(a / b)))
-    if not el:
+    with localcontext() as ctx:
+        ctx.prec = _DEC_PREC
+        min_sum: Decimal | None = None
+        max_ratio = Decimal(1)
+        for (wl, _), row in zip(data["s_by_wl"], samples):
+            if set(row) != {"p3", "p4"} or not all(math.isfinite(v) and v > 0 for v in row.values()):
+                raise ValueError("Invalid native T")
+            if band and not band[0] <= wl <= band[1]:
+                continue
+            da = Decimal.from_float(float(row["p3"]))
+            db = Decimal.from_float(float(row["p4"]))
+            total = da + db
+            if min_sum is None or total < min_sum:
+                min_sum = total
+            ratio = (da / db) if da >= db else (db / da)
+            if ratio > max_ratio:
+                max_ratio = ratio
+    if min_sum is None:
         raise ValueError("No native T in band")
-    metrics["native_T_EL_max_db"] = round(max(el), 6)
-    metrics["native_T_IM_max_db"] = metrics["imbalance_max_db"] = round(max(im), 6)
+    metrics["native_T_EL_max_db"] = _round_db_dec(min_sum, -10)
+    metrics["native_T_IM_max_db"] = metrics["imbalance_max_db"] = _round_db_dec(max_ratio, 10)
 
 
 def compute_trial_metrics_and_verdicts(

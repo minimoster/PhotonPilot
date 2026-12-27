@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"math"
+	"math/big"
 	"reflect"
 	"slices"
 	"strconv"
@@ -24,12 +24,102 @@ func validMetrics(m map[string]float64) bool {
 	return true
 }
 
-func round6(x float64) float64 {
-	v, err := strconv.ParseFloat(strconv.FormatFloat(x, 'f', 6, 64), 64)
-	if err != nil || v == 0 {
+const mmiBigPrec = 256
+
+var (
+	bigOne   = bigF(1)
+	bigFloor = bigRat(1, 1e12)
+	// ln(2) = 2*atanh(1/3), ln(10) = 3*ln(2) + 2*atanh(1/9) since 5/4 = (1+1/9)/(1-1/9).
+	bigLn2  = new(big.Float).SetPrec(mmiBigPrec).Mul(bigF(2), bigAtanh(bigRat(1, 3)))
+	bigLn10 = new(big.Float).SetPrec(mmiBigPrec).Add(
+		new(big.Float).SetPrec(mmiBigPrec).Mul(bigF(3), bigLn2),
+		new(big.Float).SetPrec(mmiBigPrec).Mul(bigF(2), bigAtanh(bigRat(1, 9))),
+	)
+)
+
+func bigF(v float64) *big.Float {
+	return new(big.Float).SetPrec(mmiBigPrec).SetFloat64(v)
+}
+
+func bigRat(num, den int64) *big.Float {
+	return new(big.Float).SetPrec(mmiBigPrec).Quo(
+		new(big.Float).SetPrec(mmiBigPrec).SetInt64(num),
+		new(big.Float).SetPrec(mmiBigPrec).SetInt64(den),
+	)
+}
+
+func bigAtanh(t *big.Float) *big.Float {
+	t2 := new(big.Float).SetPrec(mmiBigPrec).Mul(t, t)
+	pow := new(big.Float).SetPrec(mmiBigPrec).Set(t)
+	sum := new(big.Float).SetPrec(mmiBigPrec).Set(t)
+	term := new(big.Float).SetPrec(mmiBigPrec)
+	denom := new(big.Float).SetPrec(mmiBigPrec)
+	next := new(big.Float).SetPrec(mmiBigPrec)
+	for k := int64(3); ; k += 2 {
+		pow.Mul(pow, t2)
+		denom.SetInt64(k)
+		term.Quo(pow, denom)
+		next.Add(sum, term)
+		if next.Cmp(sum) == 0 {
+			return sum
+		}
+		sum.Set(next)
+	}
+}
+
+func bigLn(x *big.Float) *big.Float {
+	if x.Cmp(bigOne) == 0 {
+		return bigF(0)
+	}
+	var m big.Float
+	m.SetPrec(mmiBigPrec)
+	exp := x.MantExp(&m)
+	for range 3 {
+		m.Sqrt(&m)
+	}
+	num := new(big.Float).SetPrec(mmiBigPrec).Sub(&m, bigOne)
+	den := new(big.Float).SetPrec(mmiBigPrec).Add(&m, bigOne)
+	t := new(big.Float).SetPrec(mmiBigPrec).Quo(num, den)
+	res := bigAtanh(t)
+	res.Mul(res, bigF(16))
+	if exp != 0 {
+		shift := new(big.Float).SetPrec(mmiBigPrec).Mul(new(big.Float).SetPrec(mmiBigPrec).SetInt64(int64(exp)), bigLn2)
+		res.Add(res, shift)
+	}
+	return res
+}
+
+func bigRoundDB(x *big.Float, scale float64) float64 {
+	if x.Cmp(bigOne) == 0 {
 		return 0
 	}
-	return v
+	v := bigLn(x)
+	v.Quo(v, bigLn10)
+	v.Mul(v, bigF(scale))
+	out, err := strconv.ParseFloat(v.Text('f', 6), 64)
+	if err != nil || out == 0 {
+		return 0
+	}
+	return out
+}
+
+func bigPortPower(z []float64) *big.Float {
+	re := bigF(z[0])
+	im := bigF(z[1])
+	re.Mul(re, re)
+	im.Mul(im, im)
+	re.Add(re, im)
+	if re.Cmp(bigFloor) < 0 {
+		return new(big.Float).SetPrec(mmiBigPrec).Set(bigFloor)
+	}
+	return re
+}
+
+func bigMaxRatio(a, b *big.Float) *big.Float {
+	if a.Cmp(b) >= 0 {
+		return new(big.Float).SetPrec(mmiBigPrec).Quo(a, b)
+	}
+	return new(big.Float).SetPrec(mmiBigPrec).Quo(b, a)
 }
 
 func isMMIModalMetric(metric string) bool {
@@ -77,8 +167,8 @@ func mmiScopeOf(g GoalV2) mmiScope {
 }
 
 func computeMMIMetric(samples []SMatrixSample, metric string, sc mmiScope) (float64, error) {
-	peak := math.Inf(-1)
 	if isMMINativeTMetric(metric) {
+		var minSum, maxRatio *big.Float
 		for _, sample := range samples {
 			a, b := sample.NativeT["p3"], sample.NativeT["p4"]
 			if len(sample.NativeT) != 2 || !finite(a) || !finite(b) || a <= 0 || b <= 0 {
@@ -87,44 +177,64 @@ func computeMMIMetric(samples []SMatrixSample, metric string, sc mmiScope) (floa
 			if sc.hasB && !within(sample.WavelengthNM, sc.b0, sc.b1) {
 				continue
 			}
-			v := math.Abs(10 * math.Log10(a/b))
+			da, db := bigF(a), bigF(b)
 			if metric == "native_T_EL_max_db" {
-				v = -10 * math.Log10(a+b)
+				sum := new(big.Float).SetPrec(mmiBigPrec).Add(da, db)
+				if minSum == nil || sum.Cmp(minSum) < 0 {
+					minSum = sum
+				}
+			} else {
+				ratio := bigMaxRatio(da, db)
+				if maxRatio == nil || ratio.Cmp(maxRatio) > 0 {
+					maxRatio = ratio
+				}
 			}
-			peak = math.Max(peak, v)
 		}
-		if !finite(peak) {
+		if metric == "native_T_EL_max_db" {
+			if minSum == nil {
+				return 0, fmt.Errorf("inconsistent native MMI power")
+			}
+			return bigRoundDB(minSum, -10), nil
+		}
+		if maxRatio == nil {
 			return 0, fmt.Errorf("inconsistent native MMI power")
 		}
-		return round6(peak), nil
+		return bigRoundDB(maxRatio, 10), nil
 	}
 	output := sc.output
 	if output == "" {
 		output = "p3"
 	}
+	var minP, maxRatio *big.Float
 	for _, sample := range samples {
 		if sc.hasB && (sample.WavelengthNM < sc.b0-1e-9 || sample.WavelengthNM > sc.b1+1e-9) {
 			continue
 		}
-		power := func(port string) float64 {
-			z := sample.Outputs[port]
-			return math.Max(1e-12, z[0]*z[0]+z[1]*z[1])
-		}
 		if _, ok := sample.Outputs[output]; !ok {
 			return 0, fmt.Errorf("unknown MMI output")
 		}
-		var value float64
 		if metric == "modal_imbalance_max_db" {
-			value = math.Abs(10 * math.Log10(power("p3")/power("p4")))
+			ratio := bigMaxRatio(bigPortPower(sample.Outputs["p3"]), bigPortPower(sample.Outputs["p4"]))
+			if maxRatio == nil || ratio.Cmp(maxRatio) > 0 {
+				maxRatio = ratio
+			}
 		} else {
-			value = -10 * math.Log10(power(output))
+			p := bigPortPower(sample.Outputs[output])
+			if minP == nil || p.Cmp(minP) < 0 {
+				minP = p
+			}
 		}
-		peak = math.Max(peak, value)
 	}
-	if !finite(peak) {
+	if metric == "modal_imbalance_max_db" {
+		if maxRatio == nil {
+			return 0, fmt.Errorf("inconsistent modal S metric %s", metric)
+		}
+		return bigRoundDB(maxRatio, 10), nil
+	}
+	if minP == nil {
 		return 0, fmt.Errorf("inconsistent modal S metric %s", metric)
 	}
-	return round6(peak), nil
+	return bigRoundDB(minP, -10), nil
 }
 
 // The worker stores one selected complex amplitude per logical port. Source

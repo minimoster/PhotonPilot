@@ -276,3 +276,71 @@ class MmiEvidenceTest(unittest.TestCase):
             forged["candidate_results"][0]["numeric_passes"] = not want_pass
             with self.assertRaises(ValueError):
                 evaluate_v2(self.spec, forged)
+
+    def test_high_precision_halfway_tie_determinism(self):
+        from copy import deepcopy
+        from decimal import Decimal, ROUND_HALF_EVEN, localcontext
+        from photonpilot_worker.engines.passive_common import build_v2_result
+        from photonpilot_worker.physics_gates_v2 import evaluate_v2
+
+        # Exact counterexample P3=P4=0.43702645259632383+0i: exact IL=7.18984550000000047... -> 7.189846.
+        amp = 0.43702645259632383
+        trial = dict(
+            ports=["p1", "p2", "p3", "p4"],
+            port_in="p1",
+            mode_indices={"p1": 1, "p2": 1, "p3": 1, "p4": 1},
+            native_t=[{"p3": 0.5, "p4": 0.5}],
+            s_by_wl=[(1550.0, {"p1": [0.0, 0.0], "p2": [0.0, 0.0], "p3": [amp, 0.0], "p4": [amp, 0.0]})],
+        )
+        self.spec["goals_v2"] = [dict(id="il", metric="modal_IL_max_db", comparator="lte", threshold=7.189845)]
+        res = build_v2_result(self.spec, solver_adapter="lumerical",
+                              trial_outputs=[("c0", "nominal", trial)],
+                              assumptions=["offline"], emit_sparam=False)
+        row = res["candidate_results"][0]
+        self.assertEqual(row["metrics_map"]["modal_IL_max_db"], 7.189846)
+        self.assertEqual(row["metrics_map"]["IL_max_db"], 7.189846)
+        self.assertFalse(row["goal_verdicts"]["il"])
+        self.assertFalse(row["numeric_passes"])
+        evaluate_v2(self.spec, res)
+
+        forged = deepcopy(res)
+        forged["candidate_results"][0]["metrics_map"]["modal_IL_max_db"] = 7.189845
+        forged["candidate_results"][0]["metrics_map"]["IL_max_db"] = 7.189845
+        forged["candidate_results"][0]["goal_verdicts"]["il"] = True
+        forged["candidate_results"][0]["numeric_passes"] = True
+        with self.assertRaises(ValueError):
+            evaluate_v2(self.spec, forged)
+
+        # Sweep 24 modal IL and 24 native T EL even/odd half-tie candidates and neighbors against 80-digit Decimal.
+        with localcontext() as ctx:
+            ctx.prec = 80
+            for i in range(24):
+                v = 7.1898445 + i / 1e6
+                for delta in (-1e-9, 0.0, 1e-9):
+                    a = 10.0 ** (-(v + delta) / 20.0)
+                    da = Decimal.from_float(a)
+                    want_il = float((Decimal(-10) * (da * da).log10()).quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN))
+                    trial["s_by_wl"][0][1]["p3"] = trial["s_by_wl"][0][1]["p4"] = [a, 0.0]
+                    thr = round(v - 0.0000005, 6)
+                    self.spec["goals_v2"] = [dict(id="il", metric="modal_IL_max_db", comparator="lte", threshold=thr)]
+                    r_il = build_v2_result(self.spec, solver_adapter="lumerical",
+                                           trial_outputs=[("c0", "nominal", trial)],
+                                           assumptions=["offline"], emit_sparam=False)
+                    self.assertEqual(r_il["candidate_results"][0]["metrics_map"]["modal_IL_max_db"], want_il)
+                    self.assertEqual(r_il["candidate_results"][0]["goal_verdicts"]["il"], want_il <= thr)
+                    evaluate_v2(self.spec, r_il)
+
+                vt = 0.1898445 + i / 1e6
+                t_val = 10.0 ** (-vt / 10.0) / 2.0
+                dt = Decimal.from_float(t_val)
+                want_el = float((Decimal(-10) * (dt + dt).log10()).quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN))
+                trial["s_by_wl"][0][1]["p3"] = trial["s_by_wl"][0][1]["p4"] = [0.4, 0.0]
+                trial["native_t"] = [{"p3": t_val, "p4": t_val}]
+                thr_t = round(0.189844 + i / 1e6, 6)
+                self.spec["goals_v2"] = [dict(id="el", metric="native_T_EL_max_db", comparator="lte", threshold=thr_t)]
+                r_el = build_v2_result(self.spec, solver_adapter="lumerical",
+                                       trial_outputs=[("c0", "nominal", trial)],
+                                       assumptions=["offline"], emit_sparam=False)
+                self.assertEqual(r_el["candidate_results"][0]["metrics_map"]["native_T_EL_max_db"], want_el)
+                self.assertEqual(r_el["candidate_results"][0]["goal_verdicts"]["el"], want_el <= thr_t)
+                evaluate_v2(self.spec, r_el)

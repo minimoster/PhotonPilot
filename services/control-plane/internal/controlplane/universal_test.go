@@ -276,6 +276,60 @@ func TestNativeMMIMultiGoalAndThresholdParity(t *testing.T) {
 	if ValidateResultV2(rT, sT) == nil {
 		t.Fatal("forged threshold-crossing native T IM accepted")
 	}
+
+	// Halfway tie determinism: P3=P4=0.43702645259632383+0i -> exact IL 7.18984550000000047... -> 7.189846.
+	// With threshold 7.189845, failing 7.189846 must be accepted and forged 7.189845 all-pass must be rejected.
+	for _, tc := range []struct {
+		amp      float64
+		wantIL   float64
+		thr      float64
+		wantPass bool
+		forgeIL  float64
+	}{
+		// Exact half1 counterexample (strictly above .xxxxxx5 -> rounds up to 7.189846)
+		{0.43702645259632383, 7.189846, 7.189845, false, 7.189845},
+		// Exact half0 (strictly above 7.1898445 -> rounds up to 7.189845)
+		{0.4370265029108565, 7.189845, 7.189844, false, 7.189844},
+		// Exact half4 (strictly below 7.1898485 -> rounds down to 7.189848)
+		{0.4370263016527607, 7.189848, 7.189848, true, 7.189849},
+		// Exact half11 (strictly below 7.1898555 -> rounds down to 7.189855)
+		{0.437025949451316, 7.189855, 7.189855, true, 7.189856},
+		// Neighbors on both sides of 7.1898455
+		{0.4370264526466383, 7.189845, 7.189845, true, 7.189846},
+		{0.43702645254600934, 7.189846, 7.189845, false, 7.189845},
+	} {
+		s, r := makeC1()
+		r.SMatrix[0].Outputs = map[string][]float64{
+			"p1": {0, 0}, "p2": {0, 0}, "p3": {tc.amp, 0}, "p4": {tc.amp, 0},
+		}
+		r.SMatrix[0].NativeT = nil
+		s.GoalsV2 = []GoalV2{{ID: "il", Metric: "modal_IL_max_db", Comparator: "lte", Threshold: tc.thr}}
+		row := &r.CandidateResults[0]
+		row.MetricsMap = map[string]float64{
+			"modal_imbalance_max_db": 0,
+			"modal_IL_max_db":        tc.wantIL,
+			"IL_max_db":              tc.wantIL,
+		}
+		row.GoalVerdicts = map[string]bool{"il": tc.wantPass}
+		row.NumericPasses = tc.wantPass
+		if err := ValidateResultV2(r, s); err != nil {
+			t.Fatalf("amp=%v wantIL=%v rejected: %v", tc.amp, tc.wantIL, err)
+		}
+		row.MetricsMap["modal_IL_max_db"] = tc.forgeIL
+		row.MetricsMap["IL_max_db"] = tc.forgeIL
+		row.GoalVerdicts["il"], row.NumericPasses = !tc.wantPass, !tc.wantPass
+		if ValidateResultV2(r, s) == nil {
+			t.Fatalf("amp=%v forged IL=%v accepted", tc.amp, tc.forgeIL)
+		}
+	}
+
+	// Verify exact odd/even half-to-even rounding of big.Float.Text directly on exact dyadic ties.
+	if got := bigF(0.25).Text('f', 1); got != "0.2" {
+		t.Fatalf("even half tie got %s want 0.2", got)
+	}
+	if got := bigF(0.75).Text('f', 1); got != "0.8" {
+		t.Fatalf("odd half tie got %s want 0.8", got)
+	}
 }
 
 func TestLegacyEvidenceParity(t *testing.T) {
