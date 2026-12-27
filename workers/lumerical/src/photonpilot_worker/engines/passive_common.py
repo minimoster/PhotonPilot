@@ -191,12 +191,11 @@ def _port_power_dec(outputs: dict[str, list[float]], port: str) -> Decimal:
     if port not in outputs:
         return _POWER_FLOOR_DEC
     re_v, im_v = outputs[port]
-    with localcontext() as ctx:
-        ctx.prec = _DEC_PREC
-        dr = Decimal.from_float(float(re_v))
-        di = Decimal.from_float(float(im_v))
-        p = dr * dr + di * di
-        return p if p > _POWER_FLOOR_DEC else _POWER_FLOOR_DEC
+    # Caller holds the 70-digit context for the whole spectrum.
+    dr = Decimal.from_float(float(re_v))
+    di = Decimal.from_float(float(im_v))
+    p = dr * dr + di * di
+    return p if p > _POWER_FLOOR_DEC else _POWER_FLOOR_DEC
 
 
 def _round_db_dec(value: Decimal, scale: int) -> float:
@@ -264,46 +263,53 @@ def _compute_spectral_metrics(
     if builder_id == "mmi_2x2" and any(primary_out not in out for _, out in filtered):
         raise ValueError(f"Unknown MMI output port '{primary_out}'")
     p_sig_list = [_port_power(out, primary_out) for _, out in filtered]
-    trans_db_list = [10.0 * math.log10(p) for p in p_sig_list]
     refl_list = [_port_power(out, p_in) for _, out in filtered]
-    rl_list = [-10.0 * math.log10(r) for r in refl_list]
+    rl_min_db = min(-10.0 * math.log10(r) for r in refl_list)
 
-    min_sig_p = min(_port_power_dec(out, primary_out) for _, out in filtered)
-    il_max_db = _round_db_dec(min_sig_p, -10)
-    rl_min_db = min(rl_list)
-
-    # Imbalance across multi-output splitters/couplers
-    if len(sig_ports) >= 2:
-        with localcontext() as ctx:
-            ctx.prec = _DEC_PREC
+    # Stream exact extrema without retaining per-wavelength Decimals.
+    with localcontext() as ctx:
+        ctx.prec = _DEC_PREC
+        if len(sig_ports) >= 2:
+            first, second = sig_ports[:2]
+            min_sig_p = None
             max_ratio = Decimal(1)
             for _, out in filtered:
-                p0 = _port_power_dec(out, sig_ports[0])
-                p1 = _port_power_dec(out, sig_ports[1])
+                p0 = _port_power_dec(out, first)
+                p1 = _port_power_dec(out, second)
+                if primary_out == first:
+                    power = p0
+                elif primary_out == second:
+                    power = p1
+                else:
+                    power = _port_power_dec(out, primary_out)
+                if min_sig_p is None or power < min_sig_p:
+                    min_sig_p = power
                 ratio = (p0 / p1) if p0 >= p1 else (p1 / p0)
                 if ratio > max_ratio:
                     max_ratio = ratio
-        imbalance_max_db = _round_db_dec(max_ratio, 10)
-    else:
-        imbalance_max_db = 0.0
+            imbalance_max_db = _round_db_dec(max_ratio, 10)
+        else:
+            min_sig_p = min(_port_power_dec(out, primary_out) for _, out in filtered)
+            imbalance_max_db = 0.0
+        il_max_db = _round_db_dec(min_sig_p, -10)
 
     # Extinction ratio
     if pack_id == "bragg_grating":
         # Reflection-to-transmission stopband contrast at peak reflection
-        er_series = [10.0 * math.log10(_port_power(out, p_in) / _port_power(out, primary_out)) for _, out in filtered]
+        er_series = [10.0 * math.log10(r / p) for r, p in zip(refl_list, p_sig_list)]
         er_min_db = max(er_series)  # Peak Bragg rejection depth
-        bw_curve = [10.0 * math.log10(_port_power(out, p_in)) for _, out in filtered]
     elif drop_ports:
         er_series = [
             10.0 * math.log10(_port_power(out, primary_out) / _port_power(out, drop_ports[0]))
             for _, out in filtered
         ]
         er_min_db = min(er_series)
-        bw_curve = trans_db_list
     else:
-        er_series = [10.0 * math.log10(_port_power(out, primary_out) / _port_power(out, p_in)) for _, out in filtered]
+        er_series = [10.0 * math.log10(p / r) for p, r in zip(p_sig_list, refl_list)]
         er_min_db = min(er_series)
-        bw_curve = trans_db_list
+
+    bw_power = refl_list if pack_id == "bragg_grating" else p_sig_list
+    bw_curve = [10.0 * math.log10(p) for p in bw_power]
 
     # Paired-wavelength ER change against nominal corner
     er_change_max_db = 0.0
@@ -470,18 +476,30 @@ def compute_trial_metrics_and_verdicts(
         scopes.add(scope)
 
         if (g.get("band_nm") or g.get("port_in") or g.get("port_out")) and s_by_wl:
-            scoped = _compute_spectral_metrics(
-                pack_id,
-                ports,
-                s_by_wl,
-                nominal_s_by_wl=nom_s,
-                builder_id=builder_id,
-                band_nm=g.get("band_nm"),
-                port_in=g.get("port_in") or source,
-                port_out=g.get("port_out"),
-            )
-            if is_native_mmi:
-                _mmi_metrics(scoped, trial_data, spec, g.get("band_nm"))
+            band = g.get("band_nm")
+            # Native 2x2 defaults to P3. Strict coverage matters for native T,
+            # and center error depends on the requested midpoint even for full coverage.
+            if (is_native_mmi and not trial_data.get("fde_metrics")
+                    and (g.get("port_in") or source) == source
+                    and (g.get("port_out") or "p3") == "p3"
+                    and (band is None or (
+                        band[0] + band[1] == s_by_wl[0][0] + s_by_wl[-1][0]
+                        and all(band[0] <= wl <= band[1] for wl, _ in s_by_wl)
+                    ))):
+                scoped = base_metrics
+            else:
+                scoped = _compute_spectral_metrics(
+                    pack_id,
+                    ports,
+                    s_by_wl,
+                    nominal_s_by_wl=nom_s,
+                    builder_id=builder_id,
+                    band_nm=g.get("band_nm"),
+                    port_in=g.get("port_in") or source,
+                    port_out=g.get("port_out"),
+                )
+                if is_native_mmi:
+                    _mmi_metrics(scoped, trial_data, spec, g.get("band_nm"))
             if canonical not in scoped:
                 raise ValueError(f"Metric '{m_key}' required by goal '{g['id']}' was not produced by engine '{spec['engine']}'")
             val = float(scoped[canonical])
