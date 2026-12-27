@@ -44,6 +44,9 @@ class NoCredentialRedirect(urllib.request.HTTPRedirectHandler):
 
 # Matches the Go complete handler's decode limit.
 COMPLETION_LIMIT = 24 << 20
+# Go echoes the result in a Run. HTML escaping can turn each '&' into
+# six bytes (144 MiB total). Allow another 16 MiB for Run metadata and evidence.
+COMPLETION_RESPONSE_LIMIT = 6 * COMPLETION_LIMIT + (16 << 20)
 
 
 def encode_json(body: dict[str, Any]) -> bytes:
@@ -70,6 +73,20 @@ class Client:
         )
         try:
             with self.opener.open(request, timeout=15) as response:
+                complete = re.fullmatch(r"/worker/runs/([^/]+)/complete", path)
+                if complete:
+                    data = response.read(COMPLETION_RESPONSE_LIMIT + 1)
+                    if len(data) > COMPLETION_RESPONSE_LIMIT:
+                        raise InvalidResponse("Completion response too large")
+                    # A bounded HTTPResponse.read can return short without raising.
+                    length = response.headers.get("Content-Length")
+                    if length is not None and str(len(data)) != length:
+                        raise InvalidResponse("Incomplete completion response")
+                    run = json.loads(data)
+                    if (response.status != 200 or not isinstance(run, dict)
+                            or run.get("id") != complete[1] or run.get("status") != "completed"):
+                        raise InvalidResponse("Expected the completed run")
+                    return run
                 data = response.read(16 * 1024 * 1024)
                 if not data and path == "/worker/register":
                     raise InvalidResponse("Empty registration response")
