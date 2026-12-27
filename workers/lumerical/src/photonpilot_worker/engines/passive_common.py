@@ -361,12 +361,12 @@ _METRIC_ALIASES = {
 }
 
 _MMI_PORT_OUT_METRICS = frozenset({"modal_IL_max_db", "IL_max_db", "il_db", "il_max_db"})
-_NATIVE_MMI_METRICS = _MMI_PORT_OUT_METRICS | frozenset({
-    "modal_imbalance_max_db",
+_NATIVE_T_METRICS = frozenset({
     "imbalance_max_db",
     "native_T_IM_max_db",
     "native_T_EL_max_db",
 })
+_NATIVE_MMI_METRICS = _MMI_PORT_OUT_METRICS | _NATIVE_T_METRICS | {"modal_imbalance_max_db"}
 
 
 def goal_scope_key(goal: dict[str, Any], *, is_native_mmi: bool) -> tuple:
@@ -396,12 +396,15 @@ def mmi_column(spec):
     return source, modes or dict.fromkeys(ports, 1)
 
 
-def _mmi_metrics(metrics, data, spec, band=None):
+def _mmi_metrics(metrics, data, spec, band=None, *, include_native_t=True):
     source, modes = mmi_column(spec)
     if data.get("port_in") != source or data.get("mode_indices") != modes:
         raise ValueError("Unverified MMI excitation or modes")
     metrics["modal_imbalance_max_db"] = metrics.pop("imbalance_max_db")
     metrics["modal_IL_max_db"] = metrics["IL_max_db"]
+    # The full trial already validates all T rows. Only T goals need strict band coverage.
+    if not include_native_t:
+        return
     samples = data.get("native_t")
     if samples is None:
         return
@@ -499,7 +502,7 @@ def compute_trial_metrics_and_verdicts(
                     port_out=g.get("port_out"),
                 )
                 if is_native_mmi:
-                    _mmi_metrics(scoped, trial_data, spec, g.get("band_nm"))
+                    _mmi_metrics(scoped, trial_data, spec, band, include_native_t=canonical in _NATIVE_T_METRICS)
             if canonical not in scoped:
                 raise ValueError(f"Metric '{m_key}' required by goal '{g['id']}' was not produced by engine '{spec['engine']}'")
             val = float(scoped[canonical])

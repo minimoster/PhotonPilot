@@ -73,6 +73,53 @@ class MmiEvidenceTest(unittest.TestCase):
         self.assertNotIn("imbalance_max_db", metrics)
         self.assertNotIn("native_T_EL_max_db", metrics)
 
+    def test_modal_band_does_not_require_optional_native_t(self):
+        from photonpilot_worker.engines.passive_common import build_v2_result
+        from photonpilot_worker.physics_gates_v2 import evaluate_v2
+
+        trial = self.extract()
+        self.spec["wavelength_nm"].update(start=1500, stop=1600, points=3)
+        _, outputs = trial["s_by_wl"][0]
+        trial["s_by_wl"] = [(wl, outputs) for wl in (1500, 1550, 1600)]
+        powers = [{"p3": x, "p4": 0.5} for x in (0.25, 0.5, 0.5)]
+        trial.pop("native_t")
+
+        def run(goals, data):
+            self.spec["goals_v2"] = goals
+            result = build_v2_result(self.spec, solver_adapter="lumerical",
+                                     trial_outputs=[("c0", "nominal", data)],
+                                     assumptions=["offline"], emit_sparam=False)
+            evaluate_v2(self.spec, result)
+            return result["candidate_results"][0]
+
+        with_t = dict(trial, native_t=powers)
+        for edge in (1549.9999999995, 1550.0000000005):
+            for metric in ("modal_IL_max_db", "IL_max_db", "il_db", "il_max_db", "modal_imbalance_max_db"):
+                modal = dict(id="modal", metric=metric, comparator="lte", threshold=2, band_nm=[edge, edge])
+                expected = run([modal], trial)
+                actual = run([modal], with_t)
+                self.assertEqual(actual["metrics_map"][metric], expected["metrics_map"][metric])
+                self.assertEqual(actual["goal_verdicts"], expected["goal_verdicts"])
+                self.assertEqual(actual["numeric_passes"], metric == "modal_imbalance_max_db")
+                self.assertEqual(actual["metrics_map"]["native_T_IM_max_db"], 3.0103)
+
+        modal = dict(id="modal", metric="modal_IL_max_db", comparator="lte", threshold=7,
+                     band_nm=[1549.9999999995] * 2)
+        full = dict(id="full", metric="native_T_IM_max_db", comparator="lte", threshold=1)
+        sub = dict(full, id="sub", band_nm=[1550, 1600])
+        for goals in ([modal, full, sub], [sub, full, modal]):
+            self.assertEqual(run(goals, with_t)["goal_verdicts"], {"modal": True, "full": False, "sub": True})
+        for metric in ("native_T_IM_max_db", "native_T_EL_max_db", "imbalance_max_db"):
+            with self.assertRaisesRegex(ValueError, "No native T in band"):
+                run([modal, dict(sub, metric=metric, band_nm=modal["band_nm"])], with_t)
+            with self.assertRaisesRegex(ValueError, "not produced"):
+                run([modal, dict(sub, metric=metric)], trial)
+        with self.assertRaises(ValueError):
+            run([dict(modal, band_nm=[1551, 1551])], with_t)
+        powers[0]["p3"] = -1
+        with self.assertRaisesRegex(ValueError, "Invalid native T"):
+            run([modal], with_t)
+
     def test_revalidate_column_and_modes(self):
         from photonpilot_worker.engines.passive_common import build_v2_result
         from photonpilot_worker.physics_gates_v2 import evaluate_v2
