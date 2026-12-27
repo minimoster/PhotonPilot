@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent, PointerEvent as ReactPointerEvent, RefObject } from 'react';
 import { Activity, ArrowRight, Check, ChevronDown, CircleDot, Download, FileCode2, Flame, GitBranch, GitCompare, GripHorizontal, Info, Layers3, Network, ScanLine, ShieldAlert, ShieldCheck, Sparkles, Table2, TriangleAlert, Waves } from 'lucide-react';
 import type { ArtifactRef, CandidateResult, CandidateTuple, CornerDef, GoalV2, Metric, ModeRow, ParameterDef, PhysicsGate, Run, RunEvent, SMatrixSample, SpecV2, Spectrum } from '../types';
-import { ENGINE_META, engineShortLabel, isRecord, isResultV2, isSpecV2, normalizedProvenance, objectItems, recordEntries, STACK_LABELS, stringItems, validGateIds } from '../types';
+import { asText, ENGINE_META, engineShortLabel, isRecord, isResultV2, isSpecV2, normalizedProvenance, objectItems, recordEntries, STACK_LABELS, stringItems, validGateIds } from '../types';
 import type { ComposerSeed } from './PiPanel';
 import {
   availableCorners,
@@ -193,7 +193,7 @@ export default function ExperimentCanvas(props: ExperimentCanvasProps) {
       <header className="ec-view-header">
         <div className="ec-view-title">
           <h2>{headerTitle}</h2>
-          <span className="ec-run-label" title={run?.title}>{run ? run.title : '尚未选择实验'}</span>
+          <span className="ec-run-label" title={asText(run?.title)}>{run ? asText(run.title) : '尚未选择实验'}</span>
         </div>
         <div className="ec-view-actions">
           {physicallyInvalid && <span className="ec-badge-invalid" title="物理门禁否决，原始曲线保留供排错"><ShieldAlert size={12} />PHYSICALLY INVALID</span>}
@@ -297,7 +297,7 @@ function V2PrimaryView({ run, selectedCandidates, onSelectCandidate, onClearCand
   const warningBanner = (result?.physics_status === 'physically_invalid' || failedGates.length > 0) && (
     <div className="ec-integrity-warning ec-v2-gate-banner" role="alert">
       <TriangleAlert size={14} />
-      <span>物理门禁否决（{failedGates.map(g => g.gate_id).join('、') || result?.physics_status}）：原始曲线与数据完整保留供排错，所有候选不计入达标。</span>
+      <span>物理门禁否决（{failedGates.map(g => asText(g.gate_id)).filter(Boolean).join('、') || asText(result?.physics_status)}）：原始曲线与数据完整保留供排错，所有候选不计入达标。</span>
       <button type="button" className="ec-text-button" onClick={onOpenDiagnosis}>查看两级诊断 <ArrowRight size={12} /></button>
     </div>
   );
@@ -307,7 +307,7 @@ function V2PrimaryView({ run, selectedCandidates, onSelectCandidate, onClearCand
       <EmptyData
         icon={spec?.engine === 'heat' ? Flame : Waves}
         title={run.status === 'failed' ? '本次 v2 运行未返回结果' : `等待 ${spec ? engineShortLabel(spec.engine) : 'v2'} 仿真结果`}
-        detail={run.error || '这里只显示执行器返回的持久化结果，不填充示意曲线、收敛图或伪造光场。审核并执行后结果会自动刷新。'}
+        detail={asText(run.error) || '这里只显示执行器返回的持久化结果，不填充示意曲线、收敛图或伪造光场。审核并执行后结果会自动刷新。'}
       />
     </section>;
   }
@@ -563,10 +563,11 @@ function V2ModeDispersionView({ run, cornerId, corners, onCornerChange }: { run:
       <h3>候选色散与损耗对比 ({cornerId})</h3>
       <div className="ec-table-wrap"><table className="ec-data-table">
         <thead><tr><th>候选</th><th>n_eff</th><th>n_g</th><th>TE 纯度 %</th><th>损耗 (dB/cm)</th><th>弯曲损耗 (dB)</th><th>边界截断</th></tr></thead>
-        <tbody>{rows.map(r => {
+        <tbody>{rows.map((r, idx) => {
           const rm = recordEntries<number>(r.metrics_map);
-          return <tr key={r.candidate_id}>
-            <td><strong>{r.candidate_id}</strong></td>
+          const candId = asText(r.candidate_id, '—');
+          return <tr key={asText(r.candidate_id) || idx}>
+            <td><strong>{candId}</strong></td>
             <td>{fmt(rm.neff ?? rm.neff_real, 4)}</td>
             <td>{fmt(rm.ng, 4)}</td>
             <td>{typeof rm.te_fraction === 'number' && Number.isFinite(rm.te_fraction) ? `${(rm.te_fraction * 100).toFixed(1)}%` : '—'}</td>
@@ -581,8 +582,8 @@ function V2ModeDispersionView({ run, cornerId, corners, onCornerChange }: { run:
       <h3>本征模列表 (mode_table)</h3>
       <div className="ec-table-wrap"><table className="ec-data-table">
         <thead><tr><th>模式编号 (1-based)</th><th>有效折射率 n_eff</th><th>模式重叠度 (overlap)</th></tr></thead>
-        <tbody>{modeTable.map(row => <tr key={row.mode_index}>
-          <td><strong>Mode #{row.mode_index}</strong></td>
+        <tbody>{modeTable.map((row, idx) => <tr key={typeof row.mode_index === 'number' ? row.mode_index : idx}>
+          <td><strong>Mode #{fmt(row.mode_index, 0)}</strong></td>
           <td>{fmt(row.neff, 6)}</td>
           <td>{typeof row.overlap === 'number' && Number.isFinite(row.overlap) ? `${(row.overlap * 100).toFixed(2)}%` : '—'}</td>
         </tr>)}</tbody>
@@ -708,7 +709,7 @@ function V2ParetoPanel({ run, cornerId, selectedCandidates, onSelectCandidate }:
   </div>;
 }
 
-function V2DiagnosisCard({ run, events, onIterate, onDownloadArtifact, busy }: {
+export function V2DiagnosisCard({ run, events, onIterate, onDownloadArtifact, busy }: {
   run: Run;
   events: RunEvent[];
   onIterate: (request: string, options?: Partial<Omit<ComposerSeed, 'key' | 'request'>>) => void;
@@ -730,17 +731,21 @@ function V2DiagnosisCard({ run, events, onIterate, onDownloadArtifact, busy }: {
         </header>
         <p className="ec-diag-verdict">{diag.tier1.verdictLabel}</p>
         {diag.tier1.telemetry && <div className="ec-diag-kv">
-          <span>收敛状态：<strong>{diag.tier1.telemetry.status || '—'}</strong></span>
+          <span>收敛状态：<strong>{asText(diag.tier1.telemetry.status) || '—'}</strong></span>
           <span>残差：<strong>{typeof diag.tier1.telemetry.residual === 'number' && Number.isFinite(diag.tier1.telemetry.residual) ? diag.tier1.telemetry.residual.toExponential(2) : '—'}</strong></span>
           <span>发散：<strong>{diag.tier1.telemetry.diverged ? '是' : '否'}</strong></span>
           {diag.tier1.peakColumnPower !== null && <span>最大列功率：<strong>{diag.tier1.peakColumnPower.toFixed(4)}</strong></span>}
         </div>}
         {diag.tier1.allGates.length > 0 ? <ul className="ec-gate-list">
-          {diag.tier1.allGates.map(g => <li key={g.gate_id} className={`gate-${g.status}`}>
-            <strong>{g.gate_id}</strong>
-            <span>{g.status}</span>
-            {typeof g.measured === 'number' && Number.isFinite(g.measured) && <em>实测 {g.measured.toPrecision(4)}{typeof g.threshold === 'number' && Number.isFinite(g.threshold) ? ` / 阈值 ${g.threshold}` : ''}</em>}
-          </li>)}
+          {diag.tier1.allGates.map((g, idx) => {
+            const gateId = asText(g.gate_id, '—');
+            const gateStatus = asText(g.status, '—');
+            return <li key={asText(g.gate_id) || idx} className={`gate-${asText(g.status)}`}>
+              <strong>{gateId}</strong>
+              <span>{gateStatus}</span>
+              {typeof g.measured === 'number' && Number.isFinite(g.measured) && <em>实测 {g.measured.toPrecision(4)}{typeof g.threshold === 'number' && Number.isFinite(g.threshold) ? ` / 阈值 ${g.threshold}` : ''}</em>}
+            </li>;
+          })}
         </ul> : <p className="ec-muted-line">尚未生成 Go evidence_bundle 门禁清单。</p>}
         {diag.tier1.setupIssues.length > 0 && <div className="ec-diag-issues">
           <strong>识别到的仿真设置问题：</strong>
@@ -772,18 +777,23 @@ function V2DiagnosisCard({ run, events, onIterate, onDownloadArtifact, busy }: {
     <div className="ec-diag-footer">
       <div className="ec-artifacts-bar">
         <span><FileCode2 size={13} /> 产生产物 ({artifacts.length})</span>
-        {artifacts.length > 0 ? artifacts.map(art => <button
-          key={art.asset_id}
-          type="button"
-          className="ec-artifact-chip"
-          title={`下载 ${art.role} (${art.asset_id}) SHA-256: ${art.sha256 || '无'}`}
-          disabled={!onDownloadArtifact || busy}
-          onClick={() => onDownloadArtifact?.(art)}
-        >
-          <Download size={12} />
-          <strong>{art.role}</strong>
-          <code>{art.sha256 ? art.sha256.slice(0, 8) : (art.asset_id ?? '').slice(0, 10)}</code>
-        </button>) : <small>无 .sparam / .mat 导出产物</small>}
+        {artifacts.length > 0 ? artifacts.map((art, idx) => {
+          const assetId = asText(art.asset_id);
+          const sha = asText(art.sha256);
+          const role = asText(art.role, 'artifact');
+          return <button
+            key={assetId || idx}
+            type="button"
+            className="ec-artifact-chip"
+            title={`下载 ${role} (${assetId}) SHA-256: ${sha || '无'}`}
+            disabled={!onDownloadArtifact || busy}
+            onClick={() => onDownloadArtifact?.(art)}
+          >
+            <Download size={12} />
+            <strong>{role}</strong>
+            <code>{sha ? sha.slice(0, 8) : assetId.slice(0, 10)}</code>
+          </button>;
+        }) : <small>无 .sparam / .mat 导出产物</small>}
       </div>
       <button
         type="button"
@@ -814,29 +824,32 @@ function V2CandidateTable({ run, cornerId, selectedCandidates, onSelectCandidate
   const spec = run.spec as SpecV2 | undefined;
   const specGoals = objectItems<GoalV2>(spec?.goals_v2);
   const specParams = objectItems<ParameterDef>(spec?.parameters);
-  const goalMetrics = specGoals.map(g => g.metric);
+  const goalMetrics = specGoals.map(g => asText(g.metric)).filter(Boolean);
   const metricKeys = [...new Set([...goalMetrics, ...rows.flatMap(r => Object.keys(recordEntries(r.metrics_map)))])].slice(0, 6);
-  const candMap = new Map(objectItems<CandidateTuple>(spec?.candidates).map(c => [c.id, recordEntries<number>(c.values)]));
+  const candMap = new Map(objectItems<CandidateTuple>(spec?.candidates).map(c => [asText(c.id), recordEntries<number>(c.values)]));
   const allCands = availableV2Candidates(run);
 
   return <><table className="ec-data-table ec-candidate-table">
     <thead><tr>
       <th>#</th>
       <th>候选 ID</th>
-      {specParams.slice(0, 3).map(p => <th key={p.name}>{p.name} <small>({p.unit})</small></th>)}
+      {specParams.slice(0, 3).map((p, idx) => <th key={asText(p.name) || idx}>{asText(p.name)} <small>({asText(p.unit)})</small></th>)}
       {metricKeys.map(k => <th key={k}>{k}</th>)}
       <th>数值 / 物理门禁</th>
     </tr></thead>
     <tbody>{rows.map((row, idx) => {
-      const vals = candMap.get(row.candidate_id);
+      const candIdRaw = asText(row.candidate_id);
+      const candId = candIdRaw || '—';
+      const rowCorner = asText(row.corner_id);
+      const vals = candMap.get(candIdRaw);
       const failedGates = validGateIds(row.failed_gates);
       const rowMetrics = recordEntries<number>(row.metrics_map);
       const rowVerdicts = recordEntries<boolean>(row.goal_verdicts);
       const invalid = failedGates.length > 0 || run.result?.physics_status === 'physically_invalid';
-      return <tr key={`${row.candidate_id}-${row.corner_id}`} className={selectedCandidates.includes(row.candidate_id) ? 'selected' : ''} tabIndex={0} onClick={e => onSelectCandidate(row.candidate_id, e.shiftKey || e.ctrlKey || e.metaKey)} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelectCandidate(row.candidate_id, e.shiftKey || e.ctrlKey || e.metaKey); } }}>
+      return <tr key={`${candIdRaw || idx}-${rowCorner}`} className={candIdRaw && selectedCandidates.includes(candIdRaw) ? 'selected' : ''} tabIndex={0} onClick={e => candIdRaw && onSelectCandidate(candIdRaw, e.shiftKey || e.ctrlKey || e.metaKey)} onKeyDown={e => { if (candIdRaw && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onSelectCandidate(candIdRaw, e.shiftKey || e.ctrlKey || e.metaKey); } }}>
         <td><span className="ec-index">{idx + 1}</span></td>
-        <td><i className="ec-series-dot" style={{ background: spectrumColors[Math.max(0, allCands.indexOf(row.candidate_id)) % spectrumColors.length] }} /><strong>{row.candidate_id}</strong></td>
-        {specParams.slice(0, 3).map(p => <td key={p.name}>{fmt(vals?.[p.name], 3)}</td>)}
+        <td><i className="ec-series-dot" style={{ background: spectrumColors[Math.max(0, allCands.indexOf(candIdRaw)) % spectrumColors.length] }} /><strong>{candId}</strong></td>
+        {specParams.slice(0, 3).map((p, pIdx) => <td key={asText(p.name) || pIdx}>{fmt(vals?.[asText(p.name)], 3)}</td>)}
         {metricKeys.map(k => {
           const goal = specGoals.find(g => g.metric === k);
           const missed = goal ? rowVerdicts[goal.id] === false : false;
@@ -865,7 +878,7 @@ function V2RunComparison({ run, baseline, onCompare }: { run: Run; baseline?: Ru
 
   return <div className="ec-comparison-detail">
     <div className="ec-diff-heading">
-      <div><span>当前</span><strong title={run.id}>{run.title}</strong><ArrowRight size={13} /><span>基线</span><strong title={baseline.id}>{baseline.title}</strong></div>
+      <div><span>当前</span><strong title={asText(run.id)}>{asText(run.title)}</strong><ArrowRight size={13} /><span>基线</span><strong title={asText(baseline.id)}>{asText(baseline.title)}</strong></div>
       <button type="button" className="ec-text-button" onClick={onCompare}>更换对照</button>
     </div>
     <div className={`ec-diff-status ${assessment.compatible ? 'aligned' : 'warning'}`}>
@@ -902,13 +915,13 @@ function V2GeometryView({ run, onSpectra, onExport, busy }: { run: Run; onSpectr
   if (!spec) return <EmptyData icon={Network} title="等待 v2 结构规范" detail="实验计划生成后，这里展示引擎、器件包、材料栈、参数映射与上游产物指纹。" />;
   const src = isRecord(spec.project_source) ? spec.project_source : undefined;
   const dims: [string, string][] = [
-    ['求解引擎', ENGINE_META[spec.engine]?.label ?? spec.engine],
-    ['器件包', spec.device_pack],
-    ['工程来源', src?.mode === 'uploaded_asset' ? `上传工程 ${src.asset_id}` : `参数化构建器 ${src?.builder_id ?? '—'}`],
-    ['材料栈', src?.stack_id ? (STACK_LABELS[src.stack_id] || src.stack_id) : '未指定'],
+    ['求解引擎', ENGINE_META[spec.engine]?.label ?? asText(spec.engine, 'v2')],
+    ['器件包', asText(spec.device_pack)],
+    ['工程来源', src?.mode === 'uploaded_asset' ? `上传工程 ${asText(src.asset_id)}` : `参数化构建器 ${asText(src?.builder_id, '—')}`],
+    ['材料栈', typeof src?.stack_id === 'string' && src.stack_id ? (STACK_LABELS[src.stack_id as keyof typeof STACK_LABELS] || src.stack_id) : '未指定'],
     ['波长网格', spec.wavelength_nm ? `${spec.wavelength_nm.start}–${spec.wavelength_nm.stop} nm · ${spec.wavelength_nm.points} 点` : '无光学网格 (HEAT)'],
     ['计划工况', `${objectItems(spec.candidates).length} 候选 × ${objectItems(spec.corners).length} 角点 = ${spec.max_trials}`],
-    ['执行模式', `${spec.execution_mode}${spec.fidelity_tier ? ' · ' + spec.fidelity_tier : ''}`],
+    ['执行模式', `${asText(spec.execution_mode)}${asText(spec.fidelity_tier) ? ' · ' + asText(spec.fidelity_tier) : ''}`],
     ['求解器设置', spec.solver_settings ? JSON.stringify(spec.solver_settings) : '默认'],
   ];
   const upstreamArtifacts = objectItems<ArtifactRef>(spec.upstream_artifacts);
@@ -916,13 +929,17 @@ function V2GeometryView({ run, onSpectra, onExport, busy }: { run: Run; onSpectr
   return <div className="ec-secondary-view">
     <div className="ec-spec-heading">
       <Layers3 size={18} />
-      <div><h3>{spec.template} · {engineShortLabel(spec.engine)}</h3><p>SPEC v{spec.version} · {spec.device_pack}</p></div>
+      <div><h3>{asText(spec.template)} · {engineShortLabel(spec.engine)}</h3><p>SPEC v{asText(spec.version)} · {asText(spec.device_pack)}</p></div>
       <span className="ec-state-tag">规范已归档</span>
     </div>
     <dl className="ec-dimensions">{dims.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>
     {!!upstreamArtifacts.length && <section className="ec-v2-subcard">
       <h3>上游产物 SHA-256 锁定</h3>
-      <div className="sha-list">{upstreamArtifacts.map(a => <span key={a.asset_id} className="sha-chip" title={a.sha256 || a.asset_id}>{a.role} · {a.asset_id}{a.sha256 ? ` · ${a.sha256}` : ''}</span>)}</div>
+      <div className="sha-list">{upstreamArtifacts.map((a, idx) => {
+        const assetId = asText(a.asset_id);
+        const sha = asText(a.sha256);
+        return <span key={assetId || idx} className="sha-chip" title={sha || assetId}>{asText(a.role)} · {assetId}{sha ? ` · ${sha}` : ''}</span>;
+      })}</div>
     </section>}
     <section className="ec-evidence-gap">
       <Network size={28} />
@@ -955,7 +972,7 @@ function V2ModalDetailsView({ run, cornerId, onSpectra, onExport, busy }: { run:
         <div><dt>T_min</dt><dd>{fmt(result?.thermal_summary?.min_k, 2)} K</dd></div>
         <div><dt>T_max</dt><dd>{fmt(result?.thermal_summary?.max_k, 2)} K</dd></div>
         <div><dt>热域检查</dt><dd>{result?.thermal_summary ? (result.thermal_summary.domain_ok ? 'domain_ok = true' : 'domain_ok = false') : '—'}</dd></div>
-        <div><dt>物理门禁状态</dt><dd>{result?.physics_status || '—'}</dd></div>
+        <div><dt>物理门禁状态</dt><dd>{asText(result?.physics_status) || '—'}</dd></div>
       </dl>
     </section>}
     {hasCircuit && <section className="ec-v2-subcard">
@@ -977,12 +994,12 @@ function V2ModalDetailsView({ run, cornerId, onSpectra, onExport, busy }: { run:
 function V2MatrixView({ run, selectedCandidates, onInspect }: { run: Run; selectedCandidates: string[]; onInspect: (cid: string, kid: string) => void }) {
   const spec = run.spec as SpecV2 | undefined;
   if (!spec) return <EmptyData icon={Table2} title="等待 v2 参数矩阵" detail="规范生成后将列出所有 (candidate, corner) 显式试验元组。" />;
-  const rowMap = new Map(objectItems<CandidateResult>(run.result?.candidate_results).map(r => [`${r.candidate_id}::${r.corner_id}`, r]));
+  const rowMap = new Map(objectItems<CandidateResult>(run.result?.candidate_results).map(r => [`${asText(r.candidate_id)}::${asText(r.corner_id)}`, r]));
   const specCandidates = objectItems<CandidateTuple>(spec.candidates);
   const specCorners = objectItems<CornerDef>(spec.corners);
   const specParams = objectItems<ParameterDef>(spec.parameters);
-  const trials = specCandidates.flatMap(cand => specCorners.map(corner => ({ cand, corner, row: rowMap.get(`${cand.id}::${corner.id}`) })));
-  const goalKeys = objectItems<GoalV2>(spec.goals_v2).map(g => g.metric).slice(0, 4);
+  const trials = specCandidates.flatMap(cand => specCorners.map(corner => ({ cand, corner, row: rowMap.get(`${asText(cand.id)}::${asText(corner.id)}`) })));
+  const goalKeys = objectItems<GoalV2>(spec.goals_v2).map(g => asText(g.metric)).filter(Boolean).slice(0, 4);
 
   return <div className="ec-matrix-view">
     <div className="ec-matrix-summary">
@@ -995,26 +1012,28 @@ function V2MatrixView({ run, selectedCandidates, onInspect }: { run: Run; select
         <thead><tr>
           <th>候选</th>
           <th>角点</th>
-          {specParams.slice(0, 3).map(p => <th key={p.name}>{p.name} <small>({p.unit})</small></th>)}
+          {specParams.slice(0, 3).map((p, idx) => <th key={asText(p.name) || idx}>{asText(p.name)} <small>({asText(p.unit)})</small></th>)}
           {goalKeys.map(k => <th key={k}>{k}</th>)}
           <th>状态</th>
           <th />
         </tr></thead>
-        <tbody>{trials.map(({ cand, corner, row }) => {
+        <tbody>{trials.map(({ cand, corner, row }, idx) => {
+          const candId = asText(cand.id);
+          const cornerId = asText(corner.id);
           const failedGates = validGateIds(row?.failed_gates);
           const candVals = recordEntries<number>(cand.values);
           const cornerOffsets = recordEntries<number>(corner.offsets);
           const rowMetrics = recordEntries<number>(row?.metrics_map);
           const invalid = Boolean(row && (failedGates.length > 0 || run.result?.physics_status === 'physically_invalid'));
-          return <tr key={`${cand.id}-${corner.id}`} className={selectedCandidates.includes(cand.id) ? 'selected' : ''}>
-            <td><strong>{cand.id}</strong></td>
-            <td>{corner.id}</td>
-            {specParams.slice(0, 3).map(p => <td key={p.name}>{fmt((candVals[p.name] ?? 0) + (cornerOffsets[p.name] ?? 0), 3)}</td>)}
+          return <tr key={`${candId || idx}-${cornerId}`} className={candId && selectedCandidates.includes(candId) ? 'selected' : ''}>
+            <td><strong>{candId || '—'}</strong></td>
+            <td>{cornerId || '—'}</td>
+            {specParams.slice(0, 3).map((p, pIdx) => <td key={asText(p.name) || pIdx}>{fmt((candVals[asText(p.name)] ?? 0) + (cornerOffsets[asText(p.name)] ?? 0), 3)}</td>)}
             {goalKeys.map(k => <td key={k}>{fmt(rowMetrics[k], 3)}</td>)}
             <td><span className={`ec-target-state ${invalid ? 'miss' : row?.numeric_passes ? 'pass' : ''}`}>
               {!row ? '未返回' : invalid ? '门禁否决' : row.numeric_passes ? '数值达标' : '未达标'}
             </span></td>
-            <td><button type="button" className="ec-text-button" disabled={!row} onClick={() => onInspect(cand.id, corner.id)}>查看 <ArrowRight size={12} /></button></td>
+            <td><button type="button" className="ec-text-button" disabled={!row} onClick={() => onInspect(candId, cornerId)}>查看 <ArrowRight size={12} /></button></td>
           </tr>;
         })}</tbody>
       </table>
@@ -1114,7 +1133,7 @@ function SpectraView({ run, compareRun, selectedWidths, onSelectWidth, onWidthsC
 
   return <section className="ec-chart-section" aria-label="归档结果光谱与读数">
     <div className="ec-chart-controls"><div className="ec-metric-switch" aria-label="光谱指标">{(['er', 'il', 'power'] as const).map(value => <button type="button" className={metric === value ? 'active' : ''} aria-pressed={metric === value} onClick={() => onMetricChange(value)} key={value}>{value === 'er' ? '对比度' : value === 'il' ? '插损' : '功率'}</button>)}</div><div className="ec-corner-switch" aria-label="工艺偏差角点">{corners.map(value => <button type="button" className={corner === value ? 'active' : ''} aria-pressed={corner === value} onClick={() => onCornerChange(value)} key={value}>{cornerLabel(value)}</button>)}</div>{shift && <button type="button" className="ec-text-button ec-jump" onClick={goToShift}
-      title="按当前候选逐点比较偏差与名义工况，定位绝对变化最大的波长">定位最大变化<ArrowRight size={13}/></button>}<span className="ec-chart-definition">{run?.spec?.drive_policy === 'fixed_nominal' ? '固定名义驱动' : run?.spec?.drive_policy ?? '等待规范'} · P₃ 目标输出</span></div>
+      title="按当前候选逐点比较偏差与名义工况，定位绝对变化最大的波长">定位最大变化<ArrowRight size={13}/></button>}<span className="ec-chart-definition">{run?.spec?.drive_policy === 'fixed_nominal' ? '固定名义驱动' : asText(run?.spec?.drive_policy) || '等待规范'} · P₃ 目标输出</span></div>
     {incomplete.length > 0 && <div className="ec-integrity-warning" title={incomplete.map(row => `w=${row.width} μm：${row.reasons.join('；')}`).join('\n')}><TriangleAlert size={13} /><span>{incomplete.length} 个候选数据不完整或不一致；无效光谱未绘制、汇总判定已停用。</span></div>}
     {currentSpectra.length ? <>
       <div className="ec-legend" aria-label="选择要强调的名义宽度">{widths.map((width, index) => <button type="button" className={!isChosen(selectedWidths, width) ? 'muted' : ''} aria-pressed={isChosen(selectedWidths, width)} title="单击聚焦；Shift / Ctrl 多选" onClick={event => onSelectWidth(width, event.shiftKey || event.ctrlKey || event.metaKey)} key={width}><i style={{ background: spectrumColors[index % spectrumColors.length] }} /><span>w = {fmt(width)} <small>μm</small></span></button>)}{selectedWidths.length > 0 && <button type="button" className="ec-reset-selection" onClick={() => onWidthsChange([])}>显示全部</button>}{metric === 'power' && <span className="ec-line-key">实线 P₃ / 短虚线 P₄</span>}
@@ -1141,7 +1160,7 @@ function SpectraView({ run, compareRun, selectedWidths, onSelectWidth, onWidthsC
       <div className="ec-readout" aria-label="对应宽度、角点、波长的实际数据读数"><label><span>读数</span><select aria-label="选择读数对应的名义宽度" value={primary?.width_um ?? ''} onChange={event => onWidthsChange([Number(event.target.value)])}>{!primary && <option value="" disabled>选中候选无有效数据</option>}{currentSpectra.map(s => <option value={s.width_um} key={s.width_um}>w = {fmt(s.width_um)} μm</option>)}</select><ChevronDown size={12} /></label><span className="ec-readout-corner">{cornerLabel(corner)}</span><strong>λ = {fmt(readout?.wavelength_nm, 2)} <small>nm</small></strong><span>P₃ = <b>{fmt(readout?.p3, 5)}</b></span><span>P₄ = <b>{fmt(readout?.p4, 5)}</b></span><span>对比度 <b>{fmt(readout?.er_db)} <small>dB</small></b></span><span>IL <b>{fmt(readout?.il_db, 3)} <small>dB</small></b></span>
         {delta !== undefined && metric === 'er' && <span title="偏差工况对比度 − 同波长名义对比度">较名义值 <b>{signed(delta)} <small>dB</small></b></span>}</div>
       <div className="ec-scrubber"><span>{fmt(primaryPoints[0]?.wavelength_nm, 0)}</span><input type="range" aria-label="波长采样点游标" aria-valuetext={`${fmt(readout?.wavelength_nm, 2)} nm；w ${fmt(primary?.width_um)} μm；${cornerLabel(corner)}`} disabled={!primaryPoints.length} min={0} max={Math.max(0, primaryPoints.length - 1)} step={1} value={Math.max(0, selectedIndex)} onChange={event => { const point = primaryPoints[Number(event.target.value)]; if (point && run) setCursor({ runId: run.id, wavelength: point.wavelength_nm }); }} /><span>{fmt(primaryPoints.at(-1)?.wavelength_nm, 0)} nm</span><span className="ec-sample-note">实际采样 · {primaryPoints.length} 点</span></div>
-    </> : <EmptyData icon={Waves} title={run?.result ? '数据不完整，未绘制曲线' : run ? run.status === 'failed' ? '本次运行未返回光谱' : '等待本次实验的光谱' : '选择实验，开始读取证据'} detail={run?.result ? '当前角点没有与规范一致的完整光谱。没有丢弃坏点后连接曲线，请在参数矩阵和数值观察中检查缺失证据。' : run?.error || (run ? '这里只显示执行器返回的实际数据。任务完成后，曲线与下方指标会一同更新。' : '新建实验，核对并执行后即可查看结果。')} />}
+    </> : <EmptyData icon={Waves} title={run?.result ? '数据不完整，未绘制曲线' : run ? run.status === 'failed' ? '本次运行未返回光谱' : '等待本次实验的光谱' : '选择实验，开始读取证据'} detail={run?.result ? '当前角点没有与规范一致的完整光谱。没有丢弃坏点后连接曲线，请在参数矩阵和数值观察中检查缺失证据。' : asText(run?.error) || (run ? '这里只显示执行器返回的实际数据。任务完成后，曲线与下方指标会一同更新。' : '新建实验，核对并执行后即可查看结果。')} />}
   </section>;
 }
 
@@ -1161,7 +1180,7 @@ function RunComparison({ run, baseline, onCompare }: { run?: Run; baseline?: Run
   const specs = compareSpec(run?.spec, baseline?.spec);
   const metrics = compareMetrics(run, baseline);
   if (!baseline) return <div className="ec-empty-row"><GitCompare size={18} /><span>选择另一次实际运行，检查规范与数值差异。</span><button type="button" className="ec-text-button" onClick={onCompare} disabled={!run}>选择运行 <ArrowRight size={13} /></button></div>;
-  return <div className="ec-comparison-detail"><div className="ec-diff-heading"><div><span>当前</span><strong title={run?.id}>{run?.title ?? '未选择'}</strong><ArrowRight size={13} /><span>基线</span><strong title={baseline.id}>{baseline.title}</strong></div><button type="button" className="ec-text-button" onClick={onCompare}>更换对照</button></div><div className={`ec-diff-status ${assessment.compatible ? 'aligned' : 'warning'}`}>{assessment.compatible ? <Check size={14} /> : <TriangleAlert size={14} />}<span>{assessment.compatible ? '数值定义与采样口径对齐；差值不构成物理改善的独立证明。' : assessment.reasons.join(' ')}</span></div>{assessment.warnings.map(warning => <div className="ec-diff-warning" key={warning}><Info size={13} />{warning}</div>)}<div className="ec-diff-subhead"><h3>实验规范 <span>{specs.filter(s => s.changed).length} 项变化</span></h3><label><input type="checkbox" checked={showUnchanged} onChange={event => setShowUnchanged(event.target.checked)} />显示不变项</label></div>{specs.length ? <table className="ec-data-table ec-diff-table"><thead><tr><th>参数</th><th>基线</th><th>当前</th></tr></thead><tbody>{specs.filter(s => showUnchanged || s.changed).map(row => <tr className={row.changed ? 'changed' : ''} key={row.key}><td>{row.label}</td><td>{row.baseline}</td><td>{row.current}</td></tr>)}{!showUnchanged && !specs.some(s => s.changed) && <tr><td colSpan={3}>已保存的规范字段相同。</td></tr>}</tbody></table> : <p className="ec-muted-line">至少一项运行尚无已保存的规范。</p>}<div className="ec-diff-subhead"><h3>指标差异 <span>当前 − 基线 / dB</span></h3></div>{metrics.length ? <table className="ec-data-table ec-diff-table"><thead><tr><th>宽度 / 指标</th><th>基线</th><th>当前</th><th>差值</th></tr></thead><tbody>{metrics.flatMap(row => ([['er_min_db', '名义对比度'], ['er_change_max_db', '最大变化'], ['il_max_db', '名义 IL']] as const).map(([key, label]) => <tr key={`${row.widthUm}-${key}`}><td><strong>{fmt(row.widthUm)} μm</strong> · {label}</td><td>{fmt(row.baseline?.[key], key === 'il_max_db' ? 3 : 2)}</td><td>{fmt(row.current?.[key], key === 'il_max_db' ? 3 : 2)}</td><td className={row.deltas ? '' : 'ec-muted-cell'}>{row.deltas ? signed(row.deltas[key], key === 'il_max_db' ? 3 : 2) : row.current && row.baseline ? '未配对' : '缺少候选'}</td></tr>))}</tbody></table> : <p className="ec-muted-line">等待两次运行返回真实指标。</p>}</div>;
+  return <div className="ec-comparison-detail"><div className="ec-diff-heading"><div><span>当前</span><strong title={asText(run?.id)}>{asText(run?.title) || '未选择'}</strong><ArrowRight size={13} /><span>基线</span><strong title={asText(baseline.id)}>{asText(baseline.title)}</strong></div><button type="button" className="ec-text-button" onClick={onCompare}>更换对照</button></div><div className={`ec-diff-status ${assessment.compatible ? 'aligned' : 'warning'}`}>{assessment.compatible ? <Check size={14} /> : <TriangleAlert size={14} />}<span>{assessment.compatible ? '数值定义与采样口径对齐；差值不构成物理改善的独立证明。' : assessment.reasons.join(' ')}</span></div>{assessment.warnings.map(warning => <div className="ec-diff-warning" key={warning}><Info size={13} />{warning}</div>)}<div className="ec-diff-subhead"><h3>实验规范 <span>{specs.filter(s => s.changed).length} 项变化</span></h3><label><input type="checkbox" checked={showUnchanged} onChange={event => setShowUnchanged(event.target.checked)} />显示不变项</label></div>{specs.length ? <table className="ec-data-table ec-diff-table"><thead><tr><th>参数</th><th>基线</th><th>当前</th></tr></thead><tbody>{specs.filter(s => showUnchanged || s.changed).map(row => <tr className={row.changed ? 'changed' : ''} key={row.key}><td>{row.label}</td><td>{row.baseline}</td><td>{row.current}</td></tr>)}{!showUnchanged && !specs.some(s => s.changed) && <tr><td colSpan={3}>已保存的规范字段相同。</td></tr>}</tbody></table> : <p className="ec-muted-line">至少一项运行尚无已保存的规范。</p>}<div className="ec-diff-subhead"><h3>指标差异 <span>当前 − 基线 / dB</span></h3></div>{metrics.length ? <table className="ec-data-table ec-diff-table"><thead><tr><th>宽度 / 指标</th><th>基线</th><th>当前</th><th>差值</th></tr></thead><tbody>{metrics.flatMap(row => ([['er_min_db', '名义对比度'], ['er_change_max_db', '最大变化'], ['il_max_db', '名义 IL']] as const).map(([key, label]) => <tr key={`${row.widthUm}-${key}`}><td><strong>{fmt(row.widthUm)} μm</strong> · {label}</td><td>{fmt(row.baseline?.[key], key === 'il_max_db' ? 3 : 2)}</td><td>{fmt(row.current?.[key], key === 'il_max_db' ? 3 : 2)}</td><td className={row.deltas ? '' : 'ec-muted-cell'}>{row.deltas ? signed(row.deltas[key], key === 'il_max_db' ? 3 : 2) : row.current && row.baseline ? '未配对' : '缺少候选'}</td></tr>))}</tbody></table> : <p className="ec-muted-line">等待两次运行返回真实指标。</p>}</div>;
 }
 
 function Observations({ run, selectedWidths, onIterate, busy }: { run?: Run; selectedWidths: number[]; onIterate: (request: string) => void; busy?: boolean }) {
@@ -1174,14 +1193,15 @@ function GeometryView({ run, onSpectra, onExport, busy }: { run?: Run; onSpectra
   if (!run?.spec) return <EmptyData icon={Network} title="等待结构规范" detail="实验计划生成后，这里展示已保存的尺寸与源工程关联。当前没有可据以绘制版图的空间几何数据。" />;
   const spec = run.spec;
   const dimensions = [
-    ['名义干涉臂宽度', `${spec.widths_um.join(' / ')} μm`], ['两臂长度', `${spec.arm_length_um} μm`], ['单臂工艺偏差', `±${spec.width_error_nm} nm`], ['输入模式（计划）', spec.input_mode], ['波长范围', `${spec.wavelength_nm.start}–${spec.wavelength_nm.stop} nm`], ['波长采样', `${spec.wavelength_nm.points} 点`], ['驱动策略', spec.drive_policy], ['计划工况', `${spec.max_trials} = ${spec.widths_um.length} 个宽度 × 3 个角点`],
+    ['名义干涉臂宽度', `${(Array.isArray(spec.widths_um) ? spec.widths_um : []).join(' / ')} μm`], ['两臂长度', `${spec.arm_length_um} μm`], ['单臂工艺偏差', `±${spec.width_error_nm} nm`], ['输入模式（计划）', asText(spec.input_mode)], ['波长范围', `${spec.wavelength_nm?.start}–${spec.wavelength_nm?.stop} nm`], ['波长采样', `${spec.wavelength_nm?.points} 点`], ['驱动策略', asText(spec.drive_policy)], ['计划工况', `${spec.max_trials} = ${(Array.isArray(spec.widths_um) ? spec.widths_um : []).length} 个宽度 × 3 个角点`],
   ];
-  const source = spec.source_asset_id || run.source_asset_id;
-  return <div className="ec-secondary-view"><div className="ec-spec-heading"><Layers3 size={18} /><div><h3>{spec.template}</h3><p>SPEC v{spec.version} · 已保存的规范</p></div><span className="ec-state-tag">尺寸已记录</span></div><dl className="ec-dimensions">{dimensions.map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}</dl><section className="ec-evidence-gap"><Network size={28} /><h3>来源与计算口径</h3><p>单态工作流只计算 P₃ 对 P₄ 的功率对比度，不是跨状态的同口消光比。目标口插损为 −10 log₁₀(P₃)。{source ? '已关联源工程，但当前结果协议没有返回对象坐标、截面轮廓或求解网格。' : '当前计划没有关联源工程，仅有参数化实验规范。'}</p><dl><div><dt>源文件 ID</dt><dd>{source || '未关联'}</dd></div><div><dt>结构 / 网格</dt><dd>无几何数组 · 无网格统计</dd></div></dl><div className="ec-evidence-actions"><button type="button" className="ec-outline-button" onClick={onSpectra}>返回光谱 <ArrowRight size={14} /></button><button type="button" className="ec-text-button" disabled={busy} onClick={onExport}><Download size={14} />导出实验记录</button></div></section>{!!spec.assumptions?.length && <section className="ec-spec-assumptions"><h3>计划中记录的假设</h3><ul>{spec.assumptions.map((assumption, index) => <li key={index}>{assumption}</li>)}</ul></section>}</div>;
+  const source = asText(spec.source_asset_id) || asText(run.source_asset_id);
+  const v1Assumptions = stringItems(spec.assumptions);
+  return <div className="ec-secondary-view"><div className="ec-spec-heading"><Layers3 size={18} /><div><h3>{asText(spec.template)}</h3><p>SPEC v{asText(spec.version)} · 已保存的规范</p></div><span className="ec-state-tag">尺寸已记录</span></div><dl className="ec-dimensions">{dimensions.map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}</dl><section className="ec-evidence-gap"><Network size={28} /><h3>来源与计算口径</h3><p>单态工作流只计算 P₃ 对 P₄ 的功率对比度，不是跨状态的同口消光比。目标口插损为 −10 log₁₀(P₃)。{source ? '已关联源工程，但当前结果协议没有返回对象坐标、截面轮廓或求解网格。' : '当前计划没有关联源工程，仅有参数化实验规范。'}</p><dl><div><dt>源文件 ID</dt><dd>{source || '未关联'}</dd></div><div><dt>结构 / 网格</dt><dd>无几何数组 · 无网格统计</dd></div></dl><div className="ec-evidence-actions"><button type="button" className="ec-outline-button" onClick={onSpectra}>返回光谱 <ArrowRight size={14} /></button><button type="button" className="ec-text-button" disabled={busy} onClick={onExport}><Download size={14} />导出实验记录</button></div></section>{!!v1Assumptions.length && <section className="ec-spec-assumptions"><h3>计划中记录的假设</h3><ul>{v1Assumptions.map((assumption, index) => <li key={index}>{assumption}</li>)}</ul></section>}</div>;
 }
 
 function FieldsView({ run, onSpectra, onExport, busy }: { run?: Run; onSpectra: () => void; onExport: () => void; busy?: boolean }) {
-  return <div className="ec-field-view"><div className="ec-field-state"><ScanLine size={34} /><span className="ec-state-tag">FIELD DATA · 未提供</span><h3>本次结果没有模式或场分布数据</h3><p>现有结果协议仅返回光谱与标量指标。没有 E / H 场数组、空间坐标或本征模式场切片，因此这里不绘制示意场图。</p>{run?.spec && !isSpecV2(run.spec) && <div className="ec-field-input"><span>计划输入模式</span><strong>{run.spec.input_mode}</strong><span>不等于已验证模式纯度</span></div>}<div className="ec-field-requirements"><h4>接入后需要保留的证据</h4><span>场分量与坐标单位</span><span>模式编号与归一化</span><span>波长、截面与源运行</span><span>网格与收敛记录</span></div><div className="ec-evidence-actions"><button type="button" className="ec-outline-button" onClick={onSpectra}>返回光谱 <ArrowRight size={14} /></button><button type="button" className="ec-text-button" disabled={!run || busy} onClick={onExport}><Download size={14} />导出实验记录</button></div></div></div>;
+  return <div className="ec-field-view"><div className="ec-field-state"><ScanLine size={34} /><span className="ec-state-tag">FIELD DATA · 未提供</span><h3>本次结果没有模式或场分布数据</h3><p>现有结果协议仅返回光谱与标量指标。没有 E / H 场数组、空间坐标或本征模式场切片，因此这里不绘制示意场图。</p>{run?.spec && !isSpecV2(run.spec) && <div className="ec-field-input"><span>计划输入模式</span><strong>{asText(run.spec.input_mode)}</strong><span>不等于已验证模式纯度</span></div>}<div className="ec-field-requirements"><h4>接入后需要保留的证据</h4><span>场分量与坐标单位</span><span>模式编号与归一化</span><span>波长、截面与源运行</span><span>网格与收敛记录</span></div><div className="ec-evidence-actions"><button type="button" className="ec-outline-button" onClick={onSpectra}>返回光谱 <ArrowRight size={14} /></button><button type="button" className="ec-text-button" disabled={!run || busy} onClick={onExport}><Download size={14} />导出实验记录</button></div></div></div>;
 }
 
 function MatrixView({ run, selectedWidths, onInspect }: { run?: Run; selectedWidths: number[]; onInspect: (width: number, corner: number) => void }) {

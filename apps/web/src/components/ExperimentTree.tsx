@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Circle, CircleCheck, CircleDashed, FileText, FileChartColumn, FolderOpen, GitBranch, GitCompareArrows, LoaderCircle, Plus, Search, Upload, X } from 'lucide-react';
 import type { Asset, Project, Run } from '../types';
-import { engineShortLabel, isSpecV2, objectItems, statusNames } from '../types';
+import { asText, engineShortLabel, isSpecV2, objectItems, statusNames } from '../types';
 import { formatBytes, formatTime } from './RunStatus';
 
 interface Props {
@@ -48,7 +48,7 @@ export default function ExperimentTree(props: Props) {
     sorted.filter(run => !run.parent_run_id || !known.has(run.parent_run_id)).forEach(run => append(run, 0));
     // Malformed legacy lineage remains inspectable without inventing a parent.
     sorted.filter(run => !seen.has(run.id) && !run.parent_run_id).forEach(run => append(run, 0));
-    return query ? rows.filter(({ run }) => (run.title + ' ' + run.id + ' ' + run.request).toLowerCase().includes(query.toLowerCase())) : rows;
+    return query ? rows.filter(({ run }) => (asText(run.title) + ' ' + asText(run.id) + ' ' + asText(run.request)).toLowerCase().includes(query.toLowerCase())) : rows;
   }, [props.runs, collapsed, query]);
   useEffect(() => {
     const ancestors = new Set<string>();
@@ -76,32 +76,36 @@ export default function ExperimentTree(props: Props) {
     <label className="tree-search"><Search size={13} /><input aria-label="搜索当前项目实验" value={query} onChange={event => setQuery(event.target.value)} placeholder="查找实验…" />{query && <button className="icon-button" onClick={() => setQuery('')} aria-label="清空搜索"><X size={12} /></button>}</label>
     <div className="tree-scroll">
       <ol className="lineage-list" ref={list}>
-        {ordered.map(({ run, depth, children }) => <li className={'lineage-node status-' + run.status + (props.runID === run.id ? ' current' : '') + (props.compareID === run.id ? ' comparing' : '')} key={run.id} style={{ marginInlineStart: Math.min(depth, 6) * 10 }}>
+        {ordered.map(({ run, depth, children }) => {
+          const title = asText(run.title);
+          const statusLabel = statusNames[run.status] ?? asText(run.status);
+          return <li className={'lineage-node status-' + asText(run.status) + (props.runID === run.id ? ' current' : '') + (props.compareID === run.id ? ' comparing' : '')} key={run.id} style={{ marginInlineStart: Math.min(depth, 6) * 10 }}>
           <div className="lineage-node-row">
-            <button className="lineage-toggle" disabled={!children} onClick={() => toggle(run.id)} aria-label={(collapsed.has(run.id) ? '展开 ' : '收起 ') + run.title} aria-expanded={children ? !collapsed.has(run.id) : undefined}>{children ? collapsed.has(run.id) ? <ChevronRight size={12} /> : <ChevronDown size={12} /> : <span />}</button>
-            <button className="lineage-select" aria-current={props.runID === run.id ? 'true' : undefined} aria-label={run.title + '，' + statusNames[run.status] + (props.compareID === run.id ? '，比较基线' : '')} title={run.title + '\n' + run.id} onClick={event => props.onSelect(run.id, event.ctrlKey || event.metaKey)}>
+            <button className="lineage-toggle" disabled={!children} onClick={() => toggle(run.id)} aria-label={(collapsed.has(run.id) ? '展开 ' : '收起 ') + title} aria-expanded={children ? !collapsed.has(run.id) : undefined}>{children ? collapsed.has(run.id) ? <ChevronRight size={12} /> : <ChevronDown size={12} /> : <span />}</button>
+            <button className="lineage-select" aria-current={props.runID === run.id ? 'true' : undefined} aria-label={title + '，' + statusLabel + (props.compareID === run.id ? '，比较基线' : '')} title={title + '\n' + asText(run.id)} onClick={event => props.onSelect(run.id, event.ctrlKey || event.metaKey)}>
               <span className="lineage-status">{run.status === 'completed' ? <CircleCheck size={13} /> : run.status === 'planning' || run.status === 'running' ? <LoaderCircle size={13} className="spin" /> : run.status === 'awaiting_review' || run.status === 'queued' ? <CircleDashed size={13} /> : <Circle size={11} />}</span>
               <span className="lineage-content">
-                <span className="lineage-title"><strong>{run.title}</strong>{props.compareID === run.id && <GitCompareArrows size={12} />}</span>
+                <span className="lineage-title"><strong>{title}</strong>{props.compareID === run.id && <GitCompareArrows size={12} />}</span>
                 {run.spec ? (isSpecV2(run.spec) ? <>
-                  <span className="lineage-meta">{engineShortLabel(run.spec.engine)} · {run.spec.device_pack}</span>
+                  <span className="lineage-meta">{engineShortLabel(run.spec.engine)} · {asText(run.spec.device_pack)}</span>
                   {run.spec.wavelength_nm && <span className="lineage-meta">λ = {run.spec.wavelength_nm.start}–{run.spec.wavelength_nm.stop} nm</span>}
                   <span className="lineage-meta">{objectItems(run.spec.candidates).length}×{objectItems(run.spec.corners).length} = {run.spec.max_trials} 工况</span>
                 </> : <>
                   <span className="lineage-meta">w = {(Array.isArray(run.spec.widths_um) ? run.spec.widths_um : []).join(' / ')} μm</span>
                   <span className="lineage-meta">λ = {run.spec.wavelength_nm.start}–{run.spec.wavelength_nm.stop} nm</span>
                   <span className="lineage-meta">TE₀ · {run.spec.max_trials} 个工况</span>
-                </>) : <span className="lineage-meta">{statusNames[run.status]} · {run.runtime === 'pi' ? 'Pi' : '离线规划'}</span>}
-                <span className="lineage-foot"><time>{formatTime(run.created_at, true)}</time><span>{statusNames[run.status]}</span></span>
+                </>) : <span className="lineage-meta">{statusLabel} · {run.runtime === 'pi' ? 'Pi' : '离线规划'}</span>}
+                <span className="lineage-foot"><time>{formatTime(asText(run.created_at), true)}</time><span>{statusLabel}</span></span>
               </span>
             </button>
           </div>
-        </li>)}
+        </li>;
+        })}
       </ol>
       {props.loading && !props.runs.length ? <div className="tree-empty"><LoaderCircle size={21} className="spin" /><p>正在读取实验记录</p></div> : !ordered.length && <div className="tree-empty"><GitBranch size={24} /><h3>{query ? '没有匹配实验' : '从第一份计划开始'}</h3><p>{query ? '试试实验名称或设计目标。' : '描述目标，确认计划，逐步建立你的实验谱系。'}</p>{!query && <button className="button button-small" onClick={props.onNew} disabled={!props.connected}>新建实验计划</button>}</div>}
     </div>
     {props.runID && <div className="tree-actions"><button className="button button-small" onClick={props.onDerive} disabled={!props.connected || props.busy}><GitBranch size={13} />从当前实验派生</button></div>}
-    <section className={'tree-assets' + (filesOpen ? ' open' : '')}><header><button className="tree-assets-label" onClick={() => setFilesOpen(!filesOpen)} aria-expanded={filesOpen}>{filesOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}<FolderOpen size={14} /><strong>项目资料</strong><span>{props.assets.length}</span></button><button className="icon-button" onClick={props.onUpload} aria-label="上传项目资料" title="上传项目资料" disabled={!props.connected || props.busy}><Upload size={13} /></button></header>{filesOpen && <div className="tree-asset-list">{props.assets.slice(0, 4).map(asset => <button className="tree-asset" onClick={() => props.onDownload(asset)} title={'下载 ' + asset.name} key={asset.id}><FileText size={13} /><span>{asset.name}</span><small>{formatBytes(asset.size)}</small></button>)}{!props.assets.length && <button className="tree-upload-empty" onClick={props.onUpload} disabled={!props.connected}>添加工程、论文或跨引擎产物</button>}<button className="text-button tree-all-assets" onClick={props.onAssets}>查看全部资料</button></div>}</section>
+    <section className={'tree-assets' + (filesOpen ? ' open' : '')}><header><button className="tree-assets-label" onClick={() => setFilesOpen(!filesOpen)} aria-expanded={filesOpen}>{filesOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}<FolderOpen size={14} /><strong>项目资料</strong><span>{props.assets.length}</span></button><button className="icon-button" onClick={props.onUpload} aria-label="上传项目资料" title="上传项目资料" disabled={!props.connected || props.busy}><Upload size={13} /></button></header>{filesOpen && <div className="tree-asset-list">{props.assets.slice(0, 4).map(asset => <button className="tree-asset" onClick={() => props.onDownload(asset)} title={'下载 ' + asText(asset.name)} key={asset.id}><FileText size={13} /><span>{asText(asset.name)}</span><small>{formatBytes(asset.size)}</small></button>)}{!props.assets.length && <button className="tree-upload-empty" onClick={props.onUpload} disabled={!props.connected}>添加工程、论文或跨引擎产物</button>}<button className="text-button tree-all-assets" onClick={props.onAssets}>查看全部资料</button></div>}</section>
     <footer className="tree-footer">本项目 · {props.runs.length} 次实验<span>{props.runs.filter(run => run.status === 'awaiting_review').length} 待确认</span></footer>
   </aside>;
 }

@@ -20,7 +20,7 @@ import {
   spectrumIntegrity,
 } from '../src/lab-data.ts';
 import type { Run, Spec, SpecV2 } from '../src/types.ts';
-import ExperimentCanvas from '../src/components/ExperimentCanvas.tsx';
+import ExperimentCanvas, { V2DiagnosisCard } from '../src/components/ExperimentCanvas.tsx';
 import PiPanel from '../src/components/PiPanel.tsx';
 import SpecReview, { ParentResult } from '../src/components/SpecReview.tsx';
 import { CompareDialog } from '../src/components/Dialogs.tsx';
@@ -605,4 +605,129 @@ test('extreme +/-1e308 Pareto metrics never overflow into NaN or Infinity SVG co
   assert.match(normalHtml, /ec-pareto-svg/);
   assert.match(normalHtml, />20\.00<\/text>/);
   assert.doesNotMatch(normalHtml, /NaN|Infinity/);
+});
+
+test('non-string payload fields (sha256 number, summary/candidate_id/gate_id/title/error objects) never throw in .slice or React rendering', () => {
+  // 1. produced_artifacts with numeric sha256 -> buildTwoTierDiagnosis (.slice) & ExperimentCanvas
+  const numericShaRun = makeV2Run('r_num_sha', {
+    produced_artifacts: [{ role: 'sparam_compact_model', asset_id: 'asset', sha256: 123 }, { role: {}, asset_id: {}, sha256: {} }],
+  });
+  const diagSha = buildTwoTierDiagnosis(numericShaRun, []);
+  assert.ok(diagSha);
+  assert.match(diagSha.followUpRequest, /sparam_compact_model\(asset\)/);
+
+  // 2. summary: {} in PiPanel
+  const objSummaryRun = makeV2Run('r_obj_summary', {
+    summary: {},
+    validation_status: {},
+    physics_status: {},
+  });
+  (objSummaryRun as unknown as Record<string, unknown>).request = {};
+  (objSummaryRun as unknown as Record<string, unknown>).error = {};
+  const piHtml = renderToStaticMarkup(createElement(PiPanel, {
+    run: objSummaryRun,
+    assets: [],
+    runtimes: [{ id: 'demo', name: '离线演示', available: true, detail: 'ok' }],
+    workers: [],
+    events: [{ id: 1, run_id: 'r_obj_summary', type: 'completed', message: {} as unknown as string, created_at: '2026-12-27T00:01:00Z' }],
+    eventsConnected: false,
+    eventsFinished: true,
+    connected: true,
+    busy: false,
+    onCreate: async () => {},
+    onApprove: async () => {},
+    onCancel: noop,
+    onIterate: noop,
+    onEnvironment: noop,
+    onUpload: noop,
+    onCommand: noop,
+    onClose: noop,
+  }));
+  assert.ok(piHtml.length > 0);
+
+  // 3. candidate_results[0].candidate_id: {} in ExperimentCanvas & ParentResult
+  const objCandIdRun = makeV2Run('r_obj_cand_id', {
+    candidate_results: [
+      {
+        candidate_id: {},
+        corner_id: {},
+        metrics_map: { IL_max_db: 3.3, imbalance_max_db: 0.15 },
+        goal_verdicts: { loss: true },
+        numeric_passes: true,
+        physics_ok: false,
+        failed_gates: [],
+      },
+    ],
+  });
+  const objCandHtml = renderToStaticMarkup(createElement(ExperimentCanvas, {
+    run: objCandIdRun,
+    tab: 'spectra',
+    selectedWidths: [],
+    cornerNm: 0,
+    onTabChange: noop,
+    onWidthsChange: noop,
+    onCornerChange: noop,
+    onCompare: noop,
+    onIterate: noop,
+    onExport: noop,
+  }));
+  assert.ok(objCandHtml.length > 0);
+
+  // 4. evidence_bundle.gates: [{ gate_id: {}, status: "fail" }] in ExperimentCanvas & buildTwoTierDiagnosis
+  const objGateRun = makeV2Run('r_obj_gate', {
+    produced_artifacts: [{ role: 'sparam_compact_model', asset_id: 'asset', sha256: 123 }],
+    solver_telemetry: { status: {}, residual: null, diverged: false },
+    evidence_bundle: {
+      rubric_version: 'universal-gates-v2',
+      verdict: 'rejected',
+      artifact_sha256: 456,
+      claims: [],
+      gates: [{ gate_id: {}, status: 'fail', measured: null, threshold: null, message: {} }],
+    },
+  });
+  const diagObjGate = buildTwoTierDiagnosis(objGateRun, []);
+  assert.ok(diagObjGate);
+  assert.equal(diagObjGate.tier1.status, 'fail');
+
+  const diagCardHtml = renderToStaticMarkup(createElement(V2DiagnosisCard, {
+    run: objGateRun,
+    events: [],
+    onIterate: noop,
+  }));
+  assert.match(diagCardHtml, /ec-diagnosis-card/);
+  assert.match(diagCardHtml, /ec-gate-list/);
+  assert.match(diagCardHtml, /sparam_compact_model/);
+
+  for (const tab of ['spectra', 'geometry', 'fields', 'matrix'] as const) {
+    const html = renderToStaticMarkup(createElement(ExperimentCanvas, {
+      run: objGateRun,
+      tab,
+      selectedWidths: [],
+      cornerNm: 0,
+      onTabChange: noop,
+      onWidthsChange: noop,
+      onCornerChange: noop,
+      onCompare: noop,
+      onIterate: noop,
+      onExport: noop,
+    }));
+    assert.ok(html.length > 0, `objGate-${tab}`);
+  }
+
+  // ParentResult with non-string candidate_id/corner_id/device_pack
+  const parentHtml = renderToStaticMarkup(createElement(ParentResult, {
+    evidence: {
+      run_id: {},
+      status: 'completed',
+      execution_mode: 'demo',
+      engine: {},
+      device_pack: {},
+      provenance: 'analytic-demo',
+      validation_status: {},
+      candidate_results: [
+        { candidate_id: {}, corner_id: {}, metrics_map: { IL_max_db: 3.3 }, goal_verdicts: {}, numeric_passes: true, physics_ok: false, failed_gates: [] },
+      ],
+    } as unknown as NonNullable<Run['parent_evidence']>,
+  }));
+  assert.ok(parentHtml.length > 0);
 });

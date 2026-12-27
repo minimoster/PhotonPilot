@@ -21,7 +21,7 @@ import type {
   SpecV2,
   Spectrum,
 } from './types';
-import { engineShortLabel, isRecord, isResultV2, isSpecV2, normalizedProvenance, objectItems, recordEntries, stringItems, validGateIds } from './types';
+import { asText, engineShortLabel, isRecord, isResultV2, isSpecV2, normalizedProvenance, objectItems, recordEntries, stringItems, validGateIds } from './types';
 
 export type SpectrumField = 'er_db' | 'il_db' | 'p3' | 'p4';
 export type PlotMetric = 'er' | 'il' | 'power';
@@ -278,8 +278,10 @@ export function compareCompatibility(current?: Run, baseline?: Run): ComparisonA
       const provB = normalizedProvenance(baseline.result.provenance);
       if (!provA || !provB) reasons.push('至少一项运行缺少结果来源 (provenance)，不作改善量比较。');
       else if (provA !== provB) reasons.push('结果来源不同，解析演示、开源数值与 Lumerical 数据不作改善量比较。');
-      if (!current.result.validation_status || !baseline.result.validation_status) reasons.push('至少一项运行缺少结果验证状态，不作改善量比较。');
-      else if (current.result.validation_status !== baseline.result.validation_status) reasons.push('结果验证状态不同。');
+      const statusA = asText(current.result.validation_status);
+      const statusB = asText(baseline.result.validation_status);
+      if (!statusA || !statusB) reasons.push('至少一项运行缺少结果验证状态，不作改善量比较。');
+      else if (statusA !== statusB) reasons.push('结果验证状态不同。');
       const rowsA = objectItems<CandidateResult>(current.result.candidate_results);
       const rowsB = objectItems<CandidateResult>(baseline.result.candidate_results);
       const bKey = new Set(rowsB.map(r => `${r.candidate_id}::${r.corner_id}`));
@@ -307,8 +309,10 @@ export function compareCompatibility(current?: Run, baseline?: Run): ComparisonA
     const provB = normalizedProvenance(baseline.result.provenance);
     if (!provA || !provB) reasons.push('至少一项运行缺少结果来源 (provenance)，不作改善量比较。');
     else if (provA !== provB) reasons.push('结果来源不同，解析演示与 Lumerical 数据不作改善量比较。');
-    if (!current.result.validation_status || !baseline.result.validation_status) reasons.push('至少一项运行缺少结果验证状态，不作改善量比较。');
-    else if (current.result.validation_status !== baseline.result.validation_status) reasons.push('结果验证状态不同。');
+    const statusA = asText(current.result.validation_status);
+    const statusB = asText(baseline.result.validation_status);
+    if (!statusA || !statusB) reasons.push('至少一项运行缺少结果验证状态，不作改善量比较。');
+    else if (statusA !== statusB) reasons.push('结果验证状态不同。');
     if (!matchedWidths.length) reasons.push('没有共同的名义宽度，无法按宽度配对。');
     for (const width of matchedWidths) {
       for (const [label, selectedRun] of [['当前', current], ['基线', baseline]] as const) {
@@ -329,16 +333,16 @@ export function compareSpec(current?: Spec, baseline?: Spec): SpecDifference[] {
       ? (isRecord(s.project_source) && s.project_source.mode === 'uploaded_asset' ? `上传工程 ${s.project_source.asset_id}` : `构建器 ${isRecord(s.project_source) ? s.project_source.builder_id : '—'}${isRecord(s.project_source) && s.project_source.stack_id ? ' · ' + s.project_source.stack_id : ''}`)
       : (s.source_asset_id || 'MZI 参数化');
     const fields: [string, string, (s: Spec) => string][] = [
-      ['version', '规范版本 / 模板', s => `v${s.version} · ${s.template}`],
+      ['version', '规范版本 / 模板', s => `v${asText(s.version)} · ${asText(s.template)}`],
       ['engine', '求解引擎', s => isSpecV2(s) ? engineShortLabel(s.engine) : 'v1 MZI'],
-      ['device_pack', '器件包', s => isSpecV2(s) ? s.device_pack : 'mzi-width-sweep'],
+      ['device_pack', '器件包', s => isSpecV2(s) ? asText(s.device_pack) : 'mzi-width-sweep'],
       ['project_source', '工程来源', fmtSource],
       ['wavelength_nm', '波长 / 采样', fmtGrid],
-      ['parameters', '优化参数', s => isSpecV2(s) ? objectItems<ParameterDef>(s.parameters).map(p => `${p.name} (${p.unit})`).join(', ') : `widths_um (${(Array.isArray(s.widths_um) ? s.widths_um : []).join('/')})`],
-      ['candidates', '候选数量', s => isSpecV2(s) ? `${objectItems<CandidateTuple>(s.candidates).length} 个 (${objectItems<CandidateTuple>(s.candidates).map(c => c.id).join(', ')})` : `${(Array.isArray(s.widths_um) ? s.widths_um : []).length} 个宽度`],
-      ['corners', '工艺角点', s => isSpecV2(s) ? objectItems<CornerDef>(s.corners).map(c => c.id).join(', ') : `0 / ±${s.width_error_nm} nm`],
+      ['parameters', '优化参数', s => isSpecV2(s) ? objectItems<ParameterDef>(s.parameters).map(p => `${asText(p.name)} (${asText(p.unit)})`).join(', ') : `widths_um (${(Array.isArray(s.widths_um) ? s.widths_um : []).join('/')})`],
+      ['candidates', '候选数量', s => isSpecV2(s) ? `${objectItems<CandidateTuple>(s.candidates).length} 个 (${objectItems<CandidateTuple>(s.candidates).map(c => asText(c.id)).join(', ')})` : `${(Array.isArray(s.widths_um) ? s.widths_um : []).length} 个宽度`],
+      ['corners', '工艺角点', s => isSpecV2(s) ? objectItems<CornerDef>(s.corners).map(c => asText(c.id)).join(', ') : `0 / ±${s.width_error_nm} nm`],
       ['solver_settings', '求解器设置', s => isSpecV2(s) && s.solver_settings ? JSON.stringify(s.solver_settings) : '默认'],
-      ['goals', '性能目标', s => isSpecV2(s) ? objectItems<GoalV2>(s.goals_v2).map(g => `${g.metric} ${g.comparator === 'lte' ? '≤' : '≥'} ${g.threshold}`).join(' · ') : `ER≥${s.goals?.nominal_er_db} ΔER≤${s.goals?.max_delta_er_db} IL≤${s.goals?.max_il_db}`],
+      ['goals', '性能目标', s => isSpecV2(s) ? objectItems<GoalV2>(s.goals_v2).map(g => `${asText(g.metric)} ${g.comparator === 'lte' ? '≤' : '≥'} ${g.threshold}`).join(' · ') : `ER≥${s.goals?.nominal_er_db} ΔER≤${s.goals?.max_delta_er_db} IL≤${s.goals?.max_il_db}`],
       ['max_trials', '计划工况', s => `${s.max_trials}`],
       ['execution_mode', '执行模式', s => s.execution_mode],
       ['fidelity_tier', '保真度层级', s => s.fidelity_tier || '默认'],
@@ -399,11 +403,11 @@ export function compareV2Metrics(current?: Run, baseline?: Run): V2MetricDiffRow
   const rowsA = objectItems<CandidateResult>(current?.result?.candidate_results);
   const rowsB = objectItems<CandidateResult>(baseline?.result?.candidate_results);
   if (!rowsA.length && !rowsB.length) return [];
-  const mapA = new Map(rowsA.map(r => [`${r.candidate_id}::${r.corner_id}`, r]));
-  const mapB = new Map(rowsB.map(r => [`${r.candidate_id}::${r.corner_id}`, r]));
+  const mapA = new Map(rowsA.map(r => [`${asText(r.candidate_id)}::${asText(r.corner_id)}`, r]));
+  const mapB = new Map(rowsB.map(r => [`${asText(r.candidate_id)}::${asText(r.corner_id)}`, r]));
   const pairKeys = [...new Set([...mapA.keys(), ...mapB.keys()])];
   const metricKeys = [...new Set([
-    ...(isSpecV2(current?.spec) ? objectItems<GoalV2>(current.spec.goals_v2).map(g => g.metric) : []),
+    ...(isSpecV2(current?.spec) ? objectItems<GoalV2>(current.spec.goals_v2).map(g => asText(g.metric)).filter(Boolean) : []),
     ...rowsA.flatMap(r => Object.keys(recordEntries(r.metrics_map))),
     ...rowsB.flatMap(r => Object.keys(recordEntries(r.metrics_map))),
   ])].slice(0, 12);
@@ -445,8 +449,8 @@ export function numericalObservations(run?: Run, selectedWidths: number[] = []):
     const evidence = run.result.evidence_bundle;
     const titles = { supported: '物理门禁：当前证据支持数值筛选', rejected: '物理门禁：否决，不计入达标', inconclusive: '物理门禁：证据不足，待复核' } as const;
     const gates = objectItems<PhysicsGate>(evidence.gates);
-    const sha = typeof evidence.artifact_sha256 === 'string' && evidence.artifact_sha256 ? evidence.artifact_sha256.slice(0, 12) : '无';
-    observations.unshift({ id: 'physics-gates', tone: evidence.verdict === 'supported' ? 'neutral' : 'warning', title: titles[evidence.verdict] ?? '物理门禁：待复核', detail: (gates.length ? gates.map(g => g.gate_id + '：' + g.status).join('；') : '无门禁明细') + '。证据 SHA‑256：' + sha });
+    const sha = asText(evidence.artifact_sha256) ? asText(evidence.artifact_sha256).slice(0, 12) : '无';
+    observations.unshift({ id: 'physics-gates', tone: evidence.verdict === 'supported' ? 'neutral' : 'warning', title: titles[evidence.verdict] ?? '物理门禁：待复核', detail: (gates.length ? gates.map(g => asText(g.gate_id) + '：' + asText(g.status)).join('；') : '无门禁明细') + '。证据 SHA‑256：' + sha });
   }
   if (!metrics.length || (run.result.physics_status === 'physically_invalid' && !metrics.some(m => m.physics_ok))) return observations;
   const lowER = metrics.reduce((a, b) => a.er_min_db < b.er_min_db ? a : b);
@@ -691,7 +695,7 @@ const METRIC_LABELS: Record<string, { label: string; lowerBetter: boolean }> = {
 };
 
 export function metricDisplayLabel(metric: string): string {
-  return METRIC_LABELS[metric]?.label ?? metric;
+  return typeof metric === 'string' ? (METRIC_LABELS[metric]?.label ?? metric) : '';
 }
 
 function metricLowerBetter(metric: string, spec?: Spec): boolean {
@@ -754,8 +758,8 @@ export function paretoScatter(run?: Run, cornerId = 'nominal', xMetric?: string,
       const failedGates = validGateIds(r.failed_gates);
       const physically_invalid = runInvalid || failedGates.length > 0;
       return {
-        candidate_id: r.candidate_id,
-        corner_id: r.corner_id,
+        candidate_id: asText(r.candidate_id),
+        corner_id: asText(r.corner_id),
         x: rm[xKey],
         y: rm[yKey],
         numeric_passes: r.numeric_passes,
@@ -817,7 +821,7 @@ export interface TwoTierDiagnosis {
 }
 
 export function tryParseAgentDiagnosis(raw?: string): AgentDiagnosis | null {
-  if (!raw || !raw.trim().startsWith('{')) return null;
+  if (typeof raw !== 'string' || !raw.trim().startsWith('{')) return null;
   try {
     const obj = JSON.parse(raw) as Partial<AgentDiagnosis>;
     if (typeof obj.parent_run_id === 'string' && typeof obj.simulation_valid === 'boolean' && Array.isArray(obj.setup_issues) && typeof obj.recommended_action === 'string') {
@@ -837,7 +841,7 @@ export function buildTwoTierDiagnosis(run?: Run, events: readonly RunEvent[] = [
   const allGates = objectItems<PhysicsGate>(evidence?.gates);
   const failedGates = allGates.filter(g => g.status === 'fail');
   const reviewGates = allGates.filter(g => g.status === 'needs_review');
-  const setupIssues = [...(parsed?.setup_issues ?? [])];
+  const setupIssues = stringItems(parsed?.setup_issues);
   const telemetry = isRecord(result?.solver_telemetry) ? result.solver_telemetry : undefined;
   if (telemetry?.diverged && !setupIssues.some(s => /diverg/i.test(s))) {
     setupIssues.push('求解器遥测报告发散 (diverged=true)，先修正网格/边界/时间设置。');
@@ -852,25 +856,28 @@ export function buildTwoTierDiagnosis(run?: Run, events: readonly RunEvent[] = [
       : 'Tier-1 待人工复核（尚未独立验证物理收敛）';
 
   const workerNotes = stringItems(result?.diagnosis);
-  const bottlenecks = parsed?.bottlenecks ?? [];
+  const bottlenecks = stringItems(parsed?.bottlenecks);
   const suggestedEngine = parsed?.engine ?? (isSpecV2(run.spec) ? run.spec.engine : undefined);
 
   const engineName = isSpecV2(run.spec) ? engineShortLabel(run.spec.engine) : 'MZI';
-  const packName = isSpecV2(run.spec) ? run.spec.device_pack : 'mzi-width-sweep';
+  const packName = isSpecV2(run.spec) ? asText(run.spec.device_pack) : 'mzi-width-sweep';
   const producedArtifacts = objectItems<ArtifactRef>(result?.produced_artifacts);
   const artifactsNote = producedArtifacts.length
-    ? ` 可引用已产生产物：${producedArtifacts.map(a => `${a.role}(${a.asset_id}${a.sha256 ? ', sha256=' + a.sha256.slice(0, 12) : ''})`).join('；')}。`
+    ? ` 可引用已产生产物：${producedArtifacts.map(a => {
+      const sha = asText(a.sha256);
+      return `${asText(a.role, 'artifact')}(${asText(a.asset_id)}${sha ? ', sha256=' + sha.slice(0, 12) : ''})`;
+    }).join('；')}。`
     : '';
   let followUpRequest: string;
   if (tier1Failed) {
-    const reasons = [...failedGates.map(g => g.gate_id), ...setupIssues].join('、') || '仿真门禁未通过';
-    followUpRequest = `基于运行 ${run.id}（${engineName} / ${packName}），Tier-1 仿真有效性检查未通过（${reasons}）。请冻结器件几何，仅修正求解器设置（网格、截断、模式数或边界条件）并生成下一轮待审实验计划。`;
-  } else if (parsed?.hypothesis) {
-    followUpRequest = `基于运行 ${run.id}（${engineName} / ${packName}），采纳诊断动作 ${parsed.recommended_action}，围绕假设「${parsed.hypothesis}」生成下一轮受约束待审实验计划。${artifactsNote}`;
+    const reasons = [...failedGates.map(g => asText(g.gate_id)).filter(Boolean), ...setupIssues].join('、') || '仿真门禁未通过';
+    followUpRequest = `基于运行 ${asText(run.id)}（${engineName} / ${packName}），Tier-1 仿真有效性检查未通过（${reasons}）。请冻结器件几何，仅修正求解器设置（网格、截断、模式数或边界条件）并生成下一轮待审实验计划。`;
+  } else if (asText(parsed?.hypothesis)) {
+    followUpRequest = `基于运行 ${asText(run.id)}（${engineName} / ${packName}），采纳诊断动作 ${asText(parsed?.recommended_action)}，围绕假设「${asText(parsed?.hypothesis)}」生成下一轮受约束待审实验计划。${artifactsNote}`;
   } else if (workerNotes.length) {
-    followUpRequest = `基于运行 ${run.id}（${engineName} / ${packName}），结合诊断提示（${workerNotes[0]}），在保持预算与物理边界约束下提出下一轮待审参数验证方案。${artifactsNote}`;
+    followUpRequest = `基于运行 ${asText(run.id)}（${engineName} / ${packName}），结合诊断提示（${workerNotes[0]}），在保持预算与物理边界约束下提出下一轮待审参数验证方案。${artifactsNote}`;
   } else {
-    followUpRequest = `基于运行 ${run.id}（${engineName} / ${packName}）的已归档指标与物理门禁状态，提出下一轮受约束待审实验计划（不直接执行）。${artifactsNote}`;
+    followUpRequest = `基于运行 ${asText(run.id)}（${engineName} / ${packName}）的已归档指标与物理门禁状态，提出下一轮受约束待审实验计划（不直接执行）。${artifactsNote}`;
   }
 
   return {
@@ -882,19 +889,19 @@ export function buildTwoTierDiagnosis(run?: Run, events: readonly RunEvent[] = [
       allGates,
       setupIssues,
       telemetry,
-      artifactSha: typeof evidence?.artifact_sha256 === 'string' && evidence.artifact_sha256 ? evidence.artifact_sha256 : undefined,
+      artifactSha: asText(evidence?.artifact_sha256) || undefined,
       peakColumnPower: sMatrixPeakColumnPower(result),
     },
     tier2: {
       hasStructured: Boolean(parsed),
       bottlenecks,
-      lossAttribution: parsed?.loss_attribution,
-      hypothesis: parsed?.hypothesis,
+      lossAttribution: asText(parsed?.loss_attribution) || undefined,
+      hypothesis: asText(parsed?.hypothesis) || undefined,
       recommendedAction: parsed?.recommended_action,
       suggestedEngine: parsed?.engine,
       suggestedSettings: parsed?.solver_settings,
       workerNotes,
-      parentRunId: parsed?.parent_run_id ?? run.parent_run_id,
+      parentRunId: asText(parsed?.parent_run_id) || asText(run.parent_run_id) || undefined,
     },
     followUpRequest,
     suggestedEngine,

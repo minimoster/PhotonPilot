@@ -241,12 +241,16 @@ export interface CreateRun {
 
 export const isSpecV2 = (spec?: Spec | SpecV2 | null): spec is SpecV2 => Boolean(spec && spec.version === '2.0');
 export const isResultV2 = (result?: Result | ResultV2 | null): result is ResultV2 => Boolean(result && (result.schema_version === '2.0' || Array.isArray(result.candidate_results)));
+export function asText(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value : fallback;
+}
 export function normalizedProvenance(provenance: unknown): string | undefined {
   if (typeof provenance !== 'string') return undefined;
   const trimmed = provenance.trim();
   return trimmed || undefined;
 }
-export const engineShortLabel = (engine?: string): string => (engine && ENGINE_META[engine as EngineID]?.shortLabel) || engine || 'v2';
+export const engineShortLabel = (engine?: unknown): string =>
+  typeof engine === 'string' && engine ? (ENGINE_META[engine as EngineID]?.shortLabel || engine) : 'v2';
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -362,16 +366,16 @@ export const STACK_LABELS: Record<StackID, string> = {
 };
 
 export function isWorkerOnline(worker: WorkerStatus, now = Date.now()): boolean {
-  return !['offline', 'unavailable'].includes(worker.status) && now - Date.parse(worker.last_seen) < 90_000;
+  return !['offline', 'unavailable'].includes(asText(worker.status)) && now - Date.parse(asText(worker.last_seen)) < 90_000;
 }
 
 export function workerSupportsEngine(worker: WorkerStatus, mode: ExecutionMode, engine?: EngineID, now = Date.now()): boolean {
   if (!isWorkerOnline(worker, now) || worker.mode !== mode) return false;
-  if (!engine || !worker.engines?.length) return true;
+  if (!engine || !Array.isArray(worker.engines) || !worker.engines.length) return true;
   return worker.engines.includes(engine);
 }
 
 export function assetMatchesEngine(asset: Asset, engine: EngineID): boolean {
   const ext = ENGINE_META[engine].ext;
-  return asset.kind.toLowerCase() === ext || asset.name.toLowerCase().endsWith('.' + ext);
+  return asText(asset.kind).toLowerCase() === ext || asText(asset.name).toLowerCase().endsWith('.' + ext);
 }

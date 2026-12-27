@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { BookOpen, Check, Cpu, Download, FileText, FlaskConical, GitCompareArrows, KeyRound, LoaderCircle, Plus, Upload, X } from 'lucide-react';
 import type { Asset, Run, RuntimeStatus, WorkerStatus } from '../types';
-import { engineShortLabel, isSpecV2, isWorkerOnline, normalizedProvenance, stringItems } from '../types';
+import { asText, engineShortLabel, isSpecV2, isWorkerOnline, normalizedProvenance, stringItems } from '../types';
 import { getToken, setToken } from '../api';
 import { formatBytes, formatTime, StatusBadge } from './RunStatus';
 
@@ -65,16 +65,16 @@ export function GuideDialog({ onClose }: { onClose: () => void }) {
 
 export function CompareDialog({ run, runs, compareID, onSelect, onClose }: { run: Run; runs: Run[]; compareID?: string; onSelect: (id: string) => void; onClose: () => void }) {
   const [query, setQuery] = useState('');
-  const candidates = runs.filter(item => item.id !== run.id && (item.title + ' ' + item.id).toLowerCase().includes(query.toLowerCase()));
-  return <Modal title="选择比较基线" subtitle={'当前实验：' + run.title} onClose={onClose}>
+  const candidates = runs.filter(item => item.id !== run.id && (asText(item.title) + ' ' + asText(item.id)).toLowerCase().includes(query.toLowerCase()));
+  return <Modal title="选择比较基线" subtitle={'当前实验：' + asText(run.title)} onClose={onClose}>
     <label className="field">查找实验<input autoFocus value={query} onChange={event => setQuery(event.target.value)} placeholder="实验名称或 ID" /></label>
     <div className="compare-options">
       {candidates.length ? candidates.map(item => {
-        const tag = item.spec && isSpecV2(item.spec) ? `${engineShortLabel(item.spec.engine)} · ${item.spec.device_pack}` : 'MZI v1.0';
+        const tag = item.spec && isSpecV2(item.spec) ? `${engineShortLabel(item.spec.engine)} · ${asText(item.spec.device_pack)}` : 'MZI v1.0';
         const resultSummary = item.result ? (normalizedProvenance(item.result.provenance) ?? '来源未记录') : item.spec ? '计划已生成，暂无结果' : '等待计划';
         return <button className={'compare-option' + (compareID === item.id ? ' selected' : '')} key={item.id} onClick={() => { onSelect(item.id); onClose(); }}>
           <GitCompareArrows size={17} />
-          <span><strong>{item.title}</strong><small>{tag} · {formatTime(item.created_at, true)} · {resultSummary}</small></span>
+          <span><strong>{asText(item.title)}</strong><small>{tag} · {formatTime(asText(item.created_at), true)} · {resultSummary}</small></span>
           <StatusBadge status={item.status} />
         </button>;
       }) : <p className="empty-copy">{runs.length > 1 ? '没有匹配的实验。' : '至少需要两次实验。先从当前实验派生一个新版本。'}</p>}
@@ -89,11 +89,11 @@ export function AssetsDialog({ assets, canUpload, busy, onUpload, onDownload, on
       {assets.length ? assets.map(asset => <div className="asset-detail-row" key={asset.id}>
         <FileText size={19} />
         <div>
-          <strong>{asset.name}</strong>
-          <p>{formatBytes(asset.size)} · {asset.kind || 'file'}{asset.run_id ? ` · 产自 ${asset.run_id}` : ''} · {formatTime(asset.created_at, true)}</p>
-          <code title={asset.sha256}>SHA-256 {asset.sha256}</code>
+          <strong>{asText(asset.name)}</strong>
+          <p>{formatBytes(asset.size)} · {asText(asset.kind) || 'file'}{asText(asset.run_id) ? ` · 产自 ${asText(asset.run_id)}` : ''} · {formatTime(asText(asset.created_at), true)}</p>
+          <code title={asText(asset.sha256)}>SHA-256 {asText(asset.sha256)}</code>
         </div>
-        <button className="icon-button" onClick={() => onDownload(asset)} aria-label={'下载 ' + asset.name}><Download size={16} /></button>
+        <button className="icon-button" onClick={() => onDownload(asset)} aria-label={'下载 ' + asText(asset.name)}><Download size={16} /></button>
       </div>) : <div className="empty-copy">尚未上传资料。添加原生工程（.fsp/.lms/.ldev/.icp）或论文后，可以在实验规划时关联。</div>}
     </div>
     <footer className="modal-actions"><button className="button" onClick={onClose}>关闭</button><button className="button button-primary" onClick={onUpload} disabled={!canUpload || busy}><Upload size={14} />上传资料</button></footer>
@@ -108,7 +108,7 @@ export function EnvironmentDialog({ runtimes, workers, onRefresh, onToken, onClo
         const item = runtimes.find(runtime => runtime.id === id);
         return <div className="environment-row" key={id}>
           <FlaskConical size={18} />
-          <div><strong>{id === 'pi' ? 'Pi Agent' : '离线演示模板'}</strong><p>{item?.detail || '尚未收到服务状态'}</p></div>
+          <div><strong>{id === 'pi' ? 'Pi Agent' : '离线演示模板'}</strong><p>{asText(item?.detail) || '尚未收到服务状态'}</p></div>
           <span className={'connection-label' + (item?.available ? ' online' : '')}>{item?.available ? '可用' : '未就绪'}</span>
         </div>;
       })}
@@ -118,8 +118,8 @@ export function EnvironmentDialog({ runtimes, workers, onRefresh, onToken, onClo
       {workers.length ? workers.map(worker => <div className="environment-row" key={worker.id}>
         <Cpu size={19} />
         <div>
-          <strong>{worker.name}</strong>
-          <p>{worker.mode === 'demo' ? '离线/开源求解器' : 'Lumerical 原生执行器'} · {worker.status}<br />最后心跳 {formatTime(worker.last_seen, true)}</p>
+          <strong>{asText(worker.name)}</strong>
+          <p>{worker.mode === 'demo' ? '离线/开源求解器' : 'Lumerical 原生执行器'} · {asText(worker.status)}<br />最后心跳 {formatTime(asText(worker.last_seen), true)}</p>
           {stringItems(worker.engines).length > 0 && <div className="worker-engine-tags">
             {stringItems(worker.engines).map(eng => <span key={eng} className="engine-tag">{engineShortLabel(eng)}</span>)}
           </div>}
