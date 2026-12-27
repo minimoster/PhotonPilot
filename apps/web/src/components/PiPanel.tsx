@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, Bot, Check, ChevronDown, CircleDashed, Cpu, GitBranch, Info, Layers, LoaderCircle, Paperclip, PanelRightClose, Send, SlidersHorizontal, Sparkles, Square, UserRound, X } from 'lucide-react';
 import type { ArtifactRef, Asset, CreateRun, DevicePackID, EngineID, Run, RunEvent, RuntimeStatus, Spec, StackID, WorkerStatus, Workflow } from '../types';
-import { ALL_DEVICE_PACKS, ALL_ENGINES, assetMatchesEngine, DEVICE_PACK_FAMILIES, ENGINE_META, engineShortLabel, isPending, isSpecV2, normalizedProvenance, runtimeNames, STACK_LABELS, workerSupportsEngine, workflowNames } from '../types';
+import { ALL_DEVICE_PACKS, ALL_ENGINES, assetMatchesEngine, DEVICE_PACK_FAMILIES, ENGINE_META, engineShortLabel, isPending, isSpecV2, normalizedProvenance, objectItems, runtimeNames, STACK_LABELS, stringItems, workerSupportsEngine, workflowNames } from '../types';
 import { exampleRequest } from './Dialogs';
 import { formatTime, StatusBadge } from './RunStatus';
 import SpecReview, { PlanSummary } from './SpecReview';
@@ -443,7 +443,7 @@ export default function PiPanel(props: Props) {
           {run.spec && <details className="pi-details readonly-plan">
             <summary>实验计划 <span>v{run.spec.version} · 只读</span></summary>
             <PlanSummary spec={run.spec} />
-            {!!run.spec.assumptions?.length && <ul className="assumption-list">{run.spec.assumptions.map((item, index) => <li key={index}>{item}</li>)}</ul>}
+            {!!stringItems(run.spec.assumptions).length && <ul className="assumption-list">{stringItems(run.spec.assumptions).map((item, index) => <li key={index}>{item}</li>)}</ul>}
             <details className="raw-spec"><summary>查看完整规范 JSON</summary><pre>{JSON.stringify(run.spec, null, 2)}</pre></details>
           </details>}
           {run.result && <div className="pi-result-note">
@@ -461,7 +461,7 @@ export default function PiPanel(props: Props) {
                 if (isSpecV2(run.spec)) {
                   props.onIterate(
                     `基于运行 ${run.id}（${engineShortLabel(run.spec.engine)} / ${run.spec.device_pack}）的已归档结果与门禁状态，继续优化候选参数或修正仿真设置，请给出待审计划。`,
-                    { parent: run, specVersion: '2.0', engine: run.spec.engine, devicePack: run.spec.device_pack, upstreamArtifacts: run.result?.produced_artifacts },
+                    { parent: run, specVersion: '2.0', engine: run.spec.engine, devicePack: run.spec.device_pack, upstreamArtifacts: objectItems<ArtifactRef>(run.result?.produced_artifacts) },
                   );
                 } else {
                   props.onIterate('基于当前实验结果，继续优化候选臂宽，降低工艺偏差引起的 ER 变化。', { parent: run, specVersion: '1.0' });
@@ -495,9 +495,9 @@ export default function PiPanel(props: Props) {
         <span title={parent.title}>派生自：{parent.title} ({parent.id})</span>
         <button type="button" className="icon-button" onClick={() => { markDraftChanged(); setParent(undefined); setUpstreamRefs([]); }} aria-label="移除父实验关联"><X size={12} /></button>
       </div>}
-      {upstreamRefs.length > 0 && <div className="composer-upstream-chips">
-        {upstreamRefs.map(art => <span key={art.asset_id} className="sha-chip" title={art.sha256 || art.asset_id}>
-          {art.role} · {art.asset_id.slice(0, 12)}{art.sha256 ? ` · ${art.sha256.slice(0, 8)}` : ''}
+      {objectItems<ArtifactRef>(upstreamRefs).length > 0 && <div className="composer-upstream-chips">
+        {objectItems<ArtifactRef>(upstreamRefs).map(art => <span key={art.asset_id} className="sha-chip" title={art.sha256 || art.asset_id}>
+          {art.role} · {(art.asset_id ?? '').slice(0, 12)}{art.sha256 ? ` · ${art.sha256.slice(0, 8)}` : ''}
         </span>)}
       </div>}
       {parent && runtime === 'pi' && <p className="composer-source-note">Pi 将读取父实验的已归档指标与物理门禁状态，进行两级诊断后再生成待审计划。</p>}

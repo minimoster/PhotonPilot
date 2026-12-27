@@ -3,14 +3,21 @@ import { Check, ChevronDown, CircleDashed, ClipboardCheck, Cpu, FileCode2, LockK
 import {
   ENGINE_META,
   engineShortLabel,
+  isRecord,
   isSpecV2,
   normalizedProvenance,
+  objectItems,
+  recordEntries,
   STACK_LABELS,
   statusNames,
+  validGateIds,
   workerSupportsEngine,
+  type ArtifactRef,
+  type CandidateResult,
   type CandidateTuple,
   type CornerDef,
   type GoalV2,
+  type Metric,
   type ParameterDef,
   type ParentEvidence,
   type Run,
@@ -45,22 +52,27 @@ function reviewedSpec(original: Spec, fields: Fields, budget: number): { spec?: 
 
 export function PlanSummary({ spec }: { spec: Spec }) {
   if (isSpecV2(spec)) {
-    const src = spec.project_source;
-    const sourceText = src.mode === 'uploaded_asset'
+    const src = isRecord(spec.project_source) ? spec.project_source : undefined;
+    const sourceText = src?.mode === 'uploaded_asset'
       ? `上传工程 ${src.asset_id}`
-      : `${src.builder_id}${src.stack_id ? ' · ' + (STACK_LABELS[src.stack_id] || src.stack_id) : ''}`;
-    const settingsEntries = Object.entries(spec.solver_settings ?? {}).filter(([, v]) => v !== undefined && v !== '');
+      : `${src?.builder_id ?? '—'}${src?.stack_id ? ' · ' + (STACK_LABELS[src.stack_id] || src.stack_id) : ''}`;
+    const settingsEntries = Object.entries(recordEntries(spec.solver_settings)).filter(([, v]) => v !== undefined && v !== '');
+    const params = objectItems<ParameterDef>(spec.parameters);
+    const cands = objectItems<CandidateTuple>(spec.candidates);
+    const corners = objectItems<CornerDef>(spec.corners);
+    const goals = objectItems<GoalV2>(spec.goals_v2);
+    const upstream = objectItems<ArtifactRef>(spec.upstream_artifacts);
     return <dl className="plan-summary">
       <div><dt>求解引擎</dt><dd>{ENGINE_META[spec.engine]?.label ?? spec.engine}</dd></div>
       <div><dt>器件包</dt><dd>{spec.device_pack}</dd></div>
       <div><dt>工程来源</dt><dd>{sourceText}</dd></div>
       {spec.wavelength_nm && <div><dt>波长网格</dt><dd>{spec.wavelength_nm.start}–{spec.wavelength_nm.stop}<small>nm</small> · {spec.wavelength_nm.points} 点</dd></div>}
-      <div><dt>参数 / 候选</dt><dd>{spec.parameters.map(p => `${p.name}(${p.unit})`).join(', ')} · {spec.candidates.length} 组</dd></div>
-      <div><dt>工况数量</dt><dd>{spec.candidates.length} × {spec.corners.length} = {spec.max_trials}{spec.fidelity_tier ? ` · ${spec.fidelity_tier}` : ''}</dd></div>
-      <div><dt>工艺角点</dt><dd>{spec.corners.map(c => c.id).join(' / ')}</dd></div>
+      <div><dt>参数 / 候选</dt><dd>{params.map(p => `${p.name}(${p.unit})`).join(', ')} · {cands.length} 组</dd></div>
+      <div><dt>工况数量</dt><dd>{cands.length} × {corners.length} = {spec.max_trials}{spec.fidelity_tier ? ` · ${spec.fidelity_tier}` : ''}</dd></div>
+      <div><dt>工艺角点</dt><dd>{corners.map(c => c.id).join(' / ')}</dd></div>
       {settingsEntries.length > 0 && <div><dt>求解器设置</dt><dd>{settingsEntries.map(([k, v]) => `${k}=${v}`).join(' · ')}</dd></div>}
-      <div><dt>性能目标</dt><dd>{spec.goals_v2.map(g => `${g.metric} ${g.comparator === 'lte' ? '≤' : '≥'} ${g.threshold}${g.unit ? ' ' + g.unit : ''}`).join(' · ')}</dd></div>
-      {!!spec.upstream_artifacts?.length && <div><dt>上游产物</dt><dd className="sha-list">{spec.upstream_artifacts.map(a => <span key={a.asset_id} className="sha-chip" title={a.sha256 || a.asset_id}>{a.role} · {a.asset_id.slice(0, 10)}{a.sha256 ? ` · ${a.sha256.slice(0, 8)}` : ''}</span>)}</dd></div>}
+      <div><dt>性能目标</dt><dd>{goals.map(g => `${g.metric} ${g.comparator === 'lte' ? '≤' : '≥'} ${g.threshold}${g.unit ? ' ' + g.unit : ''}`).join(' · ')}</dd></div>
+      {!!upstream.length && <div><dt>上游产物</dt><dd className="sha-list">{upstream.map(a => <span key={a.asset_id} className="sha-chip" title={a.sha256 || a.asset_id}>{a.role} · {(a.asset_id ?? '').slice(0, 10)}{a.sha256 ? ` · ${a.sha256.slice(0, 8)}` : ''}</span>)}</dd></div>}
     </dl>;
   }
   return <dl className="plan-summary">
@@ -99,8 +111,8 @@ function PlanNoteCard({ summary }: { summary: string }) {
 export function ParentResult({ evidence }: { evidence: ParentEvidence }) {
   const fmtMetric = (value: unknown, digits = 2) => typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '—';
   if (evidence.engine || evidence.candidate_results) {
-    const rows = Array.isArray(evidence.candidate_results) ? evidence.candidate_results : [];
-    const keys = [...new Set(rows.flatMap(r => Object.keys(r.metrics_map ?? {})))].slice(0, 4);
+    const rows = objectItems<CandidateResult>(evidence.candidate_results);
+    const keys = [...new Set(rows.flatMap(r => Object.keys(recordEntries(r.metrics_map))))].slice(0, 4);
     const prov = normalizedProvenance(evidence.provenance);
     const metaLine = [prov, evidence.validation_status].filter(Boolean).join(' · ');
     return <details className="pi-details parent-result">
@@ -110,8 +122,8 @@ export function ParentResult({ evidence }: { evidence: ParentEvidence }) {
       {rows.length > 0 ? <div className="parent-metrics"><table aria-label="父实验 v2 候选指标">
         <thead><tr><th>候选</th><th>角点</th>{keys.map(k => <th key={k}>{k}</th>)}<th>门禁</th></tr></thead>
         <tbody>{rows.map(row => {
-          const rm = row.metrics_map ?? {};
-          const failedGates = Array.isArray(row.failed_gates) ? row.failed_gates : [];
+          const rm = recordEntries<number>(row.metrics_map);
+          const failedGates = validGateIds(row.failed_gates);
           return <tr key={`${row.candidate_id}-${row.corner_id}`}>
             <th scope="row">{row.candidate_id}</th>
             <td>{row.corner_id}</td>
@@ -123,16 +135,17 @@ export function ParentResult({ evidence }: { evidence: ParentEvidence }) {
     </details>;
   }
   const { result, conditions } = evidence;
-  const v1Metrics = Array.isArray(result?.metrics) ? result.metrics : [];
+  const v1Result = isRecord(result) ? result : undefined;
+  const v1Metrics = objectItems<Metric>(v1Result?.metrics);
   return <details className="pi-details parent-result">
-    <summary>父实验依据 <span>{result ? v1Metrics.length + ' 个候选宽度' : '派生时无指标'}</span></summary>
+    <summary>父实验依据 <span>{v1Result ? v1Metrics.length + ' 个候选宽度' : '派生时无指标'}</span></summary>
     <p><code>{evidence.run_id}</code> · {statusNames[evidence.status]}</p>
-    {conditions && <>
+    {isRecord(conditions) && isRecord(conditions.wavelength_nm) && isRecord(conditions.goals) && <>
       <p>{conditions.wavelength_nm.start}–{conditions.wavelength_nm.stop} nm（{conditions.wavelength_nm.points} 点） · 臂长 {conditions.arm_length_um} μm · 单臂偏差 ±{conditions.width_error_nm} nm</p>
       <p>父实验门槛（dB）　对比度 ≥ {conditions.goals.nominal_er_db}，变化 ≤ {conditions.goals.max_delta_er_db}，IL ≤ {conditions.goals.max_il_db}</p>
     </>}
-    {result ? <>
-      <p>{normalizedProvenance(result.provenance) ?? '来源未记录'} · {result.validation_status || '状态未记录'}</p>
+    {v1Result ? <>
+      <p>{normalizedProvenance(v1Result.provenance) ?? '来源未记录'} · {v1Result.validation_status || '状态未记录'}</p>
       <div className="parent-metrics"><table aria-label="父实验候选指标">
         <thead><tr><th>宽度 μm</th><th>最低对比度</th><th>最大变化</th><th>最大 IL</th><th>达标</th></tr></thead>
         <tbody>{v1Metrics.map(m => <tr key={m.width_um}><th scope="row">{m.width_um}</th><td>{fmtMetric(m.er_min_db)}</td><td>{fmtMetric(m.er_change_max_db)}</td><td>{fmtMetric(m.il_max_db)}</td><td>{m.passes ? '是' : '否'}</td></tr>)}</tbody>

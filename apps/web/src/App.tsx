@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, BookOpen, Check, Download, FileChartColumn, Focus, FolderPlus, GitBranch, GitCompareArrows, Grid2X2, LoaderCircle, Moon, Network, PanelLeft, PanelRightOpen, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, Sparkles, Sun, Upload, Waves, Wifi, WifiOff, X } from 'lucide-react';
 import { api, APIError, download, post } from './api';
-import type { ArtifactRef, Asset, CreateRun, EngineID, ExecutionMode, Project, Run, RuntimeStatus, Spec, WorkerStatus } from './types';
-import { engineShortLabel, isActive, isPending, isSpecV2, normalizedProvenance, statusNames, workerSupportsEngine } from './types';
+import type { ArtifactRef, Asset, CreateRun, EngineID, ExecutionMode, Metric, Project, Run, RuntimeStatus, Spec, Spectrum, WorkerStatus } from './types';
+import { engineShortLabel, isActive, isPending, isSpecV2, normalizedProvenance, objectItems, statusNames, workerSupportsEngine } from './types';
 import ExperimentCanvas from './components/ExperimentCanvas';
 import type { CanvasTab } from './components/ExperimentCanvas';
 import ExperimentTree from './components/ExperimentTree';
@@ -211,9 +211,10 @@ export default function App() {
   useEffect(() => { setSelectedWidths([]); setCornerNm(0); }, [selectedRun?.id]);
   useEffect(() => {
     if (isSpecV2(selectedRun?.spec)) return;
-    const widths = Array.isArray(selectedRun?.spec?.widths_um) ? selectedRun.spec.widths_um : Array.isArray(selectedRun?.result?.metrics) ? selectedRun.result.metrics.map(metric => metric.width_um) : [];
+    const widths = Array.isArray(selectedRun?.spec?.widths_um) ? selectedRun.spec.widths_um : objectItems<Metric>(selectedRun?.result?.metrics).map(metric => metric.width_um);
     setSelectedWidths(previous => previous.filter(width => widths.some(candidate => Math.abs(candidate - width) < 1e-5)));
-    const corners = Array.isArray(selectedRun?.result?.spectra) ? selectedRun.result.spectra.map(spectrum => spectrum.corner_nm) : [0];
+    const rawCorners = objectItems<Spectrum>(selectedRun?.result?.spectra).map(spectrum => spectrum.corner_nm);
+    const corners = rawCorners.length ? rawCorners : [0];
     setCornerNm(previous => corners.includes(previous) ? previous : 0);
   }, [selectedRun?.spec, selectedRun?.result]);
 
@@ -316,7 +317,7 @@ export default function App() {
     if (selectedRun?.spec && isSpecV2(selectedRun.spec)) {
       iterate(
         `基于运行 ${selectedRun.id}（${engineShortLabel(selectedRun.spec.engine)} / ${selectedRun.spec.device_pack}）继续优化候选参数或修正仿真设置，请生成下一轮待审计划。`,
-        { parent: selectedRun, specVersion: '2.0', engine: selectedRun.spec.engine, devicePack: selectedRun.spec.device_pack, upstreamArtifacts: selectedRun.result?.produced_artifacts },
+        { parent: selectedRun, specVersion: '2.0', engine: selectedRun.spec.engine, devicePack: selectedRun.spec.device_pack, upstreamArtifacts: objectItems<ArtifactRef>(selectedRun.result?.produced_artifacts) },
       );
       return;
     }

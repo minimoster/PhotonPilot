@@ -4,7 +4,11 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { formatStatusSource } from '../src/App.tsx';
 import {
+  availableCorners,
   availablePortPairs,
+  availableV2Candidates,
+  availableV2Corners,
+  availableWidths,
   buildTwoTierDiagnosis,
   compareCompatibility,
   compareV2Metrics,
@@ -349,4 +353,256 @@ test('partial v1 result and parent_evidence with null metrics/points/evidence_bu
     onApprove: async () => {},
   }));
   assert.match(reviewHtml, /确认并执行/);
+});
+
+test('malformed array elements and non-array candidate_results/metrics_map do not crash selectors or views', () => {
+  // 1. candidate_results: [null]
+  const nullCandRun = makeV2Run('r_null_cand', { candidate_results: [null] });
+  assert.deepEqual(availableV2Candidates(nullCandRun), ['c1']);
+  assert.deepEqual(availableV2Corners(nullCandRun), ['nominal']);
+  assert.equal(paretoScatter(nullCandRun, 'nominal'), null);
+
+  // 2. evidence_bundle.gates: [null]
+  const nullGateRun = makeV2Run('r_null_gate', {
+    evidence_bundle: { rubric_version: 'universal-gates-v2', verdict: 'inconclusive', gates: [null] },
+  });
+  const diag = buildTwoTierDiagnosis(nullGateRun, []);
+  assert.ok(diag);
+  assert.deepEqual(diag.tier1.allGates, []);
+
+  // 3. v1 spectra: [null] and metrics: [null]
+  const v1NullElements = {
+    id: 'r_v1_null_el',
+    project_id: 'prj_1',
+    title: 'V1 null elements',
+    request: 'MZI sweep',
+    workflow: 'improve',
+    runtime: 'demo',
+    execution_mode: 'demo',
+    status: 'completed',
+    budget: { max_trials: 3, timeout_seconds: 60 },
+    created_at: '2026-12-27T00:00:00Z',
+    updated_at: '2026-12-27T00:01:00Z',
+    spec: {
+      version: '1.0',
+      template: 'mzi-width-sweep',
+      wavelength_nm: { start: 1500, stop: 1600, points: 3 },
+      widths_um: [1.5],
+      arm_length_um: 200,
+      width_error_nm: 10,
+      input_mode: 'TE0',
+      metric: 'output_contrast',
+      drive_policy: 'fixed_nominal',
+      goals: { nominal_er_db: 30, max_delta_er_db: 5, max_il_db: 1 },
+      max_trials: 3,
+      execution_mode: 'demo',
+    },
+    result: {
+      provenance: 'analytic-demo',
+      validation_status: 'demo_only',
+      summary: 'null array elements',
+      metrics: [null],
+      spectra: [null],
+    },
+  } as unknown as Run;
+  assert.deepEqual(availableWidths(v1NullElements), [1.5]);
+  assert.deepEqual(availableCorners(v1NullElements), []);
+
+  // 4. candidate_results: {} (with and without s_matrix)
+  const objCandWithS = makeV2Run('r_obj_cand_s', {
+    candidate_results: {},
+    s_matrix: [{ candidate_id: 'c1', corner_id: 'nominal', wavelength_nm: 1550, port_in: 'p1', outputs: { p2: [0.7, 0] } }],
+  });
+  const objCandNoS = makeV2Run('r_obj_cand_nos', { candidate_results: {}, s_matrix: [] });
+
+  // 5. metrics_map: "" on fields tab
+  const strMetricsRun = makeV2Run('r_str_metrics', {
+    candidate_results: [
+      { candidate_id: 'c1', corner_id: 'nominal', metrics_map: '', goal_verdicts: '', numeric_passes: false, physics_ok: false, failed_gates: [] },
+    ],
+  });
+
+  for (const [label, run, tab] of [
+    ['nullCand', nullCandRun, 'spectra'],
+    ['nullGate', nullGateRun, 'spectra'],
+    ['v1NullElements', v1NullElements, 'spectra'],
+    ['objCandWithS', objCandWithS, 'spectra'],
+    ['objCandNoS', objCandNoS, 'spectra'],
+    ['strMetricsFields', strMetricsRun, 'fields'],
+  ] as const) {
+    const html = renderToStaticMarkup(createElement(ExperimentCanvas, {
+      run,
+      tab,
+      selectedWidths: [],
+      cornerNm: 0,
+      onTabChange: noop,
+      onWidthsChange: noop,
+      onCornerChange: noop,
+      onCompare: noop,
+      onIterate: noop,
+      onExport: noop,
+    }));
+    assert.ok(html.length > 0, label);
+  }
+
+  // 6. parent_evidence.candidate_results: [null] in SpecReview
+  const reviewNullParent = makeV2Run('r_rev_null_parent', {});
+  reviewNullParent.status = 'awaiting_review';
+  reviewNullParent.parent_evidence = {
+    run_id: 'r_parent_bad',
+    status: 'completed',
+    execution_mode: 'demo',
+    engine: 'mode_eme',
+    device_pack: 'mmi_splitter',
+    candidate_results: [null],
+  } as unknown as Run['parent_evidence'];
+  const reviewHtml = renderToStaticMarkup(createElement(SpecReview, {
+    run: reviewNullParent as Run & { spec: Spec },
+    workers: [],
+    busy: false,
+    connected: true,
+    onApprove: async () => {},
+  }));
+  assert.match(reviewHtml, /确认并执行/);
+});
+
+test('non-string failed_gates entries like [null] are never counted as gate rejections', () => {
+  const run = makeV2Run('r_null_failed_gate', {
+    candidate_results: [
+      {
+        candidate_id: 'c1',
+        corner_id: 'nominal',
+        metrics_map: { IL_max_db: 3.3, imbalance_max_db: 0.15 },
+        goal_verdicts: { loss: true },
+        numeric_passes: true,
+        physics_ok: false,
+        failed_gates: [null, '', '   '],
+      },
+    ],
+  });
+
+  const spectraHtml = renderToStaticMarkup(createElement(ExperimentCanvas, {
+    run,
+    tab: 'spectra',
+    selectedWidths: [],
+    cornerNm: 0,
+    onTabChange: noop,
+    onWidthsChange: noop,
+    onCornerChange: noop,
+    onCompare: noop,
+    onIterate: noop,
+    onExport: noop,
+  }));
+  assert.doesNotMatch(spectraHtml, /门禁否决/);
+  assert.match(spectraHtml, /数值达标/);
+
+  const matrixHtml = renderToStaticMarkup(createElement(ExperimentCanvas, {
+    run,
+    tab: 'matrix',
+    selectedWidths: [],
+    cornerNm: 0,
+    onTabChange: noop,
+    onWidthsChange: noop,
+    onCornerChange: noop,
+    onCompare: noop,
+    onIterate: noop,
+    onExport: noop,
+  }));
+  assert.doesNotMatch(matrixHtml, /门禁否决/);
+
+  const pareto = paretoScatter(run, 'nominal');
+  assert.ok(pareto);
+  assert.equal(pareto.points[0].physically_invalid, false);
+  assert.deepEqual(pareto.points[0].failed_gates, []);
+});
+
+test('extreme +/-1e308 Pareto metrics never overflow into NaN or Infinity SVG coordinates', () => {
+  const heatRun = makeV2Run(
+    'r_pareto_extreme',
+    {
+      provenance: 'lumerical',
+      validation_status: 'needs_review',
+      thermal_summary: { min_k: 300, max_k: 500, domain_ok: true },
+      candidate_results: [
+        {
+          candidate_id: 'c1',
+          corner_id: 'nominal',
+          metrics_map: { p_pi_mw: 1e308, crosstalk_pct: -1e308 },
+          goal_verdicts: {},
+          numeric_passes: true,
+          physics_ok: false,
+          failed_gates: [],
+        },
+        {
+          candidate_id: 'c2',
+          corner_id: 'nominal',
+          metrics_map: { p_pi_mw: -1e308, crosstalk_pct: 1e308 },
+          goal_verdicts: {},
+          numeric_passes: true,
+          physics_ok: false,
+          failed_gates: [],
+        },
+      ],
+    },
+    {
+      engine: 'heat',
+      device_pack: 'thermal_phase_shifter',
+      wavelength_nm: undefined,
+      candidates: [{ id: 'c1', values: { mmi_length: 30 } }, { id: 'c2', values: { mmi_length: 40 } }],
+      max_trials: 2,
+    },
+  );
+
+  const html = renderToStaticMarkup(createElement(ExperimentCanvas, {
+    run: heatRun,
+    tab: 'spectra',
+    selectedWidths: [],
+    cornerNm: 0,
+    onTabChange: noop,
+    onWidthsChange: noop,
+    onCornerChange: noop,
+    onCompare: noop,
+    onIterate: noop,
+    onExport: noop,
+  }));
+  assert.match(html, /LUMERICAL · NEEDS REVIEW/);
+  assert.match(html, /ec-pareto-svg/);
+  assert.doesNotMatch(html, /NaN|Infinity/);
+
+  // Normal-range Pareto metrics retain accurate finite coordinates without regression
+  const normalHeat = makeV2Run(
+    'r_pareto_normal',
+    {
+      provenance: 'analytic-demo',
+      validation_status: 'demo_only',
+      thermal_summary: { min_k: 300, max_k: 500, domain_ok: true },
+      candidate_results: [
+        { candidate_id: 'c1', corner_id: 'nominal', metrics_map: { p_pi_mw: 18, crosstalk_pct: 2.5 }, goal_verdicts: {}, numeric_passes: true, physics_ok: false, failed_gates: [] },
+        { candidate_id: 'c2', corner_id: 'nominal', metrics_map: { p_pi_mw: 22, crosstalk_pct: 1.5 }, goal_verdicts: {}, numeric_passes: true, physics_ok: false, failed_gates: [] },
+      ],
+    },
+    {
+      engine: 'heat',
+      device_pack: 'thermal_phase_shifter',
+      wavelength_nm: undefined,
+      candidates: [{ id: 'c1', values: { mmi_length: 30 } }, { id: 'c2', values: { mmi_length: 40 } }],
+      max_trials: 2,
+    },
+  );
+  const normalHtml = renderToStaticMarkup(createElement(ExperimentCanvas, {
+    run: normalHeat,
+    tab: 'spectra',
+    selectedWidths: [],
+    cornerNm: 0,
+    onTabChange: noop,
+    onWidthsChange: noop,
+    onCornerChange: noop,
+    onCompare: noop,
+    onIterate: noop,
+    onExport: noop,
+  }));
+  assert.match(normalHtml, /ANALYTIC-DEMO · DEMO ONLY/);
+  assert.match(normalHtml, /ec-pareto-svg/);
+  assert.match(normalHtml, />20\.00<\/text>/);
+  assert.doesNotMatch(normalHtml, /NaN|Infinity/);
 });

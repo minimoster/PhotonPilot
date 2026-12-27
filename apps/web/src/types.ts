@@ -247,6 +247,23 @@ export function normalizedProvenance(provenance: unknown): string | undefined {
   return trimmed || undefined;
 }
 export const engineShortLabel = (engine?: string): string => (engine && ENGINE_META[engine as EngineID]?.shortLabel) || engine || 'v2';
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+export function objectItems<T>(value: unknown): T[] {
+  return Array.isArray(value) ? value.filter(isRecord) as T[] : [];
+}
+export function recordEntries<V = unknown>(value: unknown): Record<string, V> {
+  return isRecord(value) ? (value as Record<string, V>) : {};
+}
+export function validGateIds(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map(item => item.trim())
+    : [];
+}
+export function stringItems(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : [];
+}
 export const isActive = (status: RunStatus) => ['planning', 'queued', 'running'].includes(status);
 export const isPending = (status: RunStatus) => isActive(status) || status === 'awaiting_review';
 export const runtimeNames: Record<RuntimeID, string> = { demo: '离线演示', pi: 'Pi Agent' };

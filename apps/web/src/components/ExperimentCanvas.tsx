@@ -1,8 +1,8 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent, PointerEvent as ReactPointerEvent, RefObject } from 'react';
 import { Activity, ArrowRight, Check, ChevronDown, CircleDot, Download, FileCode2, Flame, GitBranch, GitCompare, GripHorizontal, Info, Layers3, Network, ScanLine, ShieldAlert, ShieldCheck, Sparkles, Table2, TriangleAlert, Waves } from 'lucide-react';
-import type { ArtifactRef, CandidateResult, Run, RunEvent, SpecV2, Spectrum } from '../types';
-import { ENGINE_META, engineShortLabel, isResultV2, isSpecV2, normalizedProvenance, STACK_LABELS } from '../types';
+import type { ArtifactRef, CandidateResult, CandidateTuple, CornerDef, GoalV2, Metric, ModeRow, ParameterDef, PhysicsGate, Run, RunEvent, SMatrixSample, SpecV2, Spectrum } from '../types';
+import { ENGINE_META, engineShortLabel, isRecord, isResultV2, isSpecV2, normalizedProvenance, objectItems, recordEntries, STACK_LABELS, stringItems, validGateIds } from '../types';
 import type { ComposerSeed } from './PiPanel';
 import {
   availableCorners,
@@ -63,6 +63,23 @@ const cornerLabel = (corner: number) => corner === 0 ? '名义 0 nm' : `${corner
 const isChosen = (selected: number[], width: number) => selected.length === 0 || selected.includes(width);
 const isChosenStr = (selected: string[], id: string) => selected.length === 0 || selected.includes(id);
 
+function normCoord(value: number, lo: number, hi: number): number {
+  const halfSpan = hi / 2 - lo / 2;
+  if (!Number.isFinite(halfSpan) || halfSpan <= 1e-12) return 0.5;
+  const ratio = (value / 2 - lo / 2) / halfSpan;
+  return Number.isFinite(ratio) ? ratio : 0.5;
+}
+
+function paretoBounds(values: number[]): { lo: number; hi: number; ticks: [number, number, number] } {
+  const min = Math.min(...values), max = Math.max(...values);
+  const halfSpan = max / 2 - min / 2;
+  const halfPad = Math.max(halfSpan * 0.12, Math.abs(min / 2) * 0.05, 0.025);
+  const halfLo = Math.max(-Number.MAX_VALUE / 2, min / 2 - halfPad);
+  const halfHi = Math.min(Number.MAX_VALUE / 2, max / 2 + halfPad);
+  const lo = halfLo * 2, hi = halfHi * 2;
+  return { lo, hi, ticks: [lo, halfLo + halfHi, hi] };
+}
+
 function provenancePill(run?: Run): { text: string; tone: 'demo' | 'review' | 'none' } {
   const res = run?.result;
   if (!res) return { text: run ? '等待数据' : 'NO DATA', tone: 'none' };
@@ -114,7 +131,7 @@ export default function ExperimentCanvas(props: ExperimentCanvasProps) {
   const activeV2Corner = v2Corners.includes(v2Corner) ? v2Corner : v2Corners[0] ?? 'nominal';
   const comparison = useMemo(() => compareCompatibility(run, compareRun), [run, compareRun]);
   const pill = provenancePill(run);
-  const physicallyInvalid = run?.result?.physics_status === 'physically_invalid' || run?.result?.evidence_bundle?.verdict === 'rejected';
+  const physicallyInvalid = run?.result?.physics_status === 'physically_invalid' || (isRecord(run?.result?.evidence_bundle) && run.result.evidence_bundle.verdict === 'rejected');
 
   useEffect(() => {
     setDrawer(compareRun ? 'comparison' : 'candidates');
@@ -208,7 +225,7 @@ export default function ExperimentCanvas(props: ExperimentCanvasProps) {
             <div className="ec-drawer-tabs">
               <div role="tablist" aria-label="v2 数据抽屉内容">
                 <button type="button" role="tab" aria-selected={v2Drawer === 'candidates'} className={v2Drawer === 'candidates' ? 'active' : ''} onClick={() => setV2Drawer('candidates')}>
-                  候选结果 <span>{run?.result?.candidate_results?.length ?? 0}</span>
+                  候选结果 <span>{objectItems<CandidateResult>(run?.result?.candidate_results).length}</span>
                 </button>
                 <button type="button" role="tab" aria-selected={v2Drawer === 'pareto'} className={v2Drawer === 'pareto' ? 'active' : ''} onClick={() => setV2Drawer('pareto')}>
                   Pareto 权衡
@@ -246,7 +263,7 @@ export default function ExperimentCanvas(props: ExperimentCanvasProps) {
               onPointerDown={event => { if (event.button !== 0) return; event.preventDefault(); drag.current = { y: event.clientY, height: actualDrawerHeight }; event.currentTarget.setPointerCapture(event.pointerId); }}
               onPointerMove={event => { if (drag.current) resize(drag.current.height + drag.current.y - event.clientY); }}
               onPointerUp={event => { drag.current = null; if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId); }} onPointerCancel={() => { drag.current = null; }}><GripHorizontal size={18} /><span>拖动调整 · ↑ ↓</span></div>
-            <div className="ec-drawer-tabs"><div role="tablist" aria-label="数据抽屉内容"><button type="button" role="tab" aria-selected={drawer === 'candidates'} className={drawer === 'candidates' ? 'active' : ''} onClick={() => setDrawer('candidates')}>候选参数 <span>{run?.result?.metrics?.length ?? 0}</span></button><button type="button" role="tab" aria-selected={drawer === 'comparison'} className={drawer === 'comparison' ? 'active' : ''} onClick={() => compareRun ? setDrawer('comparison') : compare()} disabled={!run || props.canCompare === false}>运行对照 {compareRun && <span className={!comparison.compatible ? 'warning' : ''}>{comparison.compatible ? 'DIFF' : '参考'}</span>}</button><button type="button" role="tab" aria-selected={drawer === 'observations'} className={drawer === 'observations' ? 'active' : ''} onClick={() => setDrawer('observations')}>数值观察</button></div><span className="ec-drawer-hint">{drawer === 'candidates' ? '点击行聚焦曲线 · Shift 多选' : drawer === 'comparison' ? '差值 = 当前 − 基线' : '建议只预填，运行前仍需确认'}</span></div>
+            <div className="ec-drawer-tabs"><div role="tablist" aria-label="数据抽屉内容"><button type="button" role="tab" aria-selected={drawer === 'candidates'} className={drawer === 'candidates' ? 'active' : ''} onClick={() => setDrawer('candidates')}>候选参数 <span>{objectItems<Metric>(run?.result?.metrics).length}</span></button><button type="button" role="tab" aria-selected={drawer === 'comparison'} className={drawer === 'comparison' ? 'active' : ''} onClick={() => compareRun ? setDrawer('comparison') : compare()} disabled={!run || props.canCompare === false}>运行对照 {compareRun && <span className={!comparison.compatible ? 'warning' : ''}>{comparison.compatible ? 'DIFF' : '参考'}</span>}</button><button type="button" role="tab" aria-selected={drawer === 'observations'} className={drawer === 'observations' ? 'active' : ''} onClick={() => setDrawer('observations')}>数值观察</button></div><span className="ec-drawer-hint">{drawer === 'candidates' ? '点击行聚焦曲线 · Shift 多选' : drawer === 'comparison' ? '差值 = 当前 − 基线' : '建议只预填，运行前仍需确认'}</span></div>
             <div className="ec-drawer-content">
               {drawer === 'candidates' && <CandidateTable run={run} selectedWidths={selectedWidths} onSelectWidth={selectWidth} widths={widths} />}
               {drawer === 'comparison' && <RunComparison run={run} baseline={compareRun} onCompare={onCompare} />}
@@ -275,8 +292,8 @@ function V2PrimaryView({ run, selectedCandidates, onSelectCandidate, onClearCand
 }) {
   const spec = run.spec as SpecV2 | undefined;
   const result = run.result;
-  const hasSMatrix = Boolean(result?.s_matrix?.length);
-  const failedGates = Array.isArray(result?.evidence_bundle?.gates) ? result.evidence_bundle.gates.filter(g => g.status === 'fail') : [];
+  const hasSMatrix = objectItems<SMatrixSample>(result?.s_matrix).length > 0;
+  const failedGates = objectItems<PhysicsGate>(isRecord(result?.evidence_bundle) ? result.evidence_bundle.gates : undefined).filter(g => g.status === 'fail');
   const warningBanner = (result?.physics_status === 'physically_invalid' || failedGates.length > 0) && (
     <div className="ec-integrity-warning ec-v2-gate-banner" role="alert">
       <TriangleAlert size={14} />
@@ -308,14 +325,14 @@ function V2PrimaryView({ run, selectedCandidates, onSelectCandidate, onClearCand
     />;
   }
 
-  if (spec?.engine === 'heat' || result.thermal_summary) {
+  if (spec?.engine === 'heat' || isRecord(result.thermal_summary)) {
     return <section className="ec-chart-section ec-v2-scroll-section">
       {warningBanner}
       <V2ThermalView run={run} cornerId={cornerId} corners={corners} onCornerChange={onCornerChange} selectedCandidates={selectedCandidates} onSelectCandidate={onSelectCandidate} />
     </section>;
   }
 
-  if (spec?.engine === 'mode_fde' || result.mode_table?.length) {
+  if (spec?.engine === 'mode_fde' || objectItems<ModeRow>(result.mode_table).length > 0) {
     return <section className="ec-chart-section ec-v2-scroll-section">
       {warningBanner}
       <V2ModeDispersionView run={run} cornerId={cornerId} corners={corners} onCornerChange={onCornerChange} />
@@ -364,7 +381,7 @@ function V2SMatrixView({ run, selectedCandidates, onSelectCandidate, onClearCand
   const allPoints = seriesList.flatMap(s => s.points);
   const lowX = allPoints.length ? Math.min(...allPoints.map(p => p.wavelength_nm)) : 1500;
   const highX = allPoints.length ? Math.max(...allPoints.map(p => p.wavelength_nm)) : 1600;
-  const desiredWl = cursor && cursor.runId === run.id ? cursor.wavelength : (lowX + highX) / 2;
+  const desiredWl = cursor && cursor.runId === run.id ? cursor.wavelength : (lowX / 2 + highX / 2);
   const readout = nearestSMatrixPoint(primaryPoints, Math.max(lowX, Math.min(highX, desiredWl)));
 
   const yValue = (p: (typeof primaryPoints)[number]): number | null => {
@@ -380,12 +397,20 @@ function V2SMatrixView({ run, selectedCandidates, onSelectCandidate, onClearCand
     const min = plotMode === 'linear' ? Math.min(0, ...values) : Math.min(...values);
     const max = plotMode === 'linear' ? Math.max(1, ...values) : Math.max(...values);
     const span = Math.max(max - min, plotMode === 'linear' ? 0.05 : 0.2);
+    if (!Number.isFinite(span)) {
+      const b = paretoBounds(values);
+      return { low: plotMode === 'linear' ? Math.max(0, b.lo) : b.lo, high: b.hi, ticks: b.ticks };
+    }
     const padding = span * 0.08;
     const rough = (span + 2 * padding) / 4;
     const mag = 10 ** Math.floor(Math.log10(rough));
     const step = ([1, 2, 2.5, 5, 10].find(n => n >= rough / mag) ?? 10) * mag;
     const low = plotMode === 'linear' ? 0 : Math.floor((min - padding) / step) * step;
     const high = Math.ceil((max + padding) / step) * step;
+    if (!Number.isFinite(low) || !Number.isFinite(high)) {
+      const b = paretoBounds(values);
+      return { low: plotMode === 'linear' ? Math.max(0, b.lo) : b.lo, high: b.hi, ticks: b.ticks };
+    }
     const count = Math.min(12, Math.max(2, Math.round((high - low) / step) + 1));
     return { low, high, ticks: Array.from({ length: count }, (_, i) => low + (high - low) * i / (count - 1)) };
   }, [seriesList, plotMode]);
@@ -396,21 +421,25 @@ function V2SMatrixView({ run, selectedCandidates, onSelectCandidate, onClearCand
   const extraChars = Math.max(4, ...tickLabels.map(label => label.length)) - 4;
   const left = 58 + 7 * extraChars, right = 18, top = 16, bottom = 40;
   const innerWidth = plotWidth - left - right, innerHeight = plotHeight - top - bottom;
-  const x = (wl: number) => left + (wl - lowX) / Math.max(highX - lowX, 1e-6) * innerWidth;
-  const y = (v: number) => top + (scale.high - v) / Math.max(scale.high - scale.low, 1e-6) * innerHeight;
+  const x = (wl: number) => left + normCoord(wl, lowX, highX) * innerWidth;
+  const y = (v: number) => top + (1 - normCoord(v, scale.low, scale.high)) * innerHeight;
   const xTickCount = plotWidth < 450 ? 4 : 6;
-  const xTicks = Array.from({ length: xTickCount }, (_, i) => lowX + (highX - lowX) * i / Math.max(1, xTickCount - 1));
+  const xTicks = Array.from({ length: xTickCount }, (_, i) => {
+    const t = i / Math.max(1, xTickCount - 1);
+    return lowX * (1 - t) + highX * t;
+  });
 
   const cursorFromPointer = (event: ReactPointerEvent<SVGSVGElement>) => {
     if (!primaryPoints.length) return;
     const rect = event.currentTarget.getBoundingClientRect();
     const px = (event.clientX - rect.left) / rect.width * plotWidth;
     if (px < left || px > plotWidth - right) return;
-    const pt = nearestSMatrixPoint(primaryPoints, lowX + (px - left) / innerWidth * (highX - lowX));
+    const t = (px - left) / innerWidth;
+    const pt = nearestSMatrixPoint(primaryPoints, lowX * (1 - t) + highX * t);
     if (pt) setCursor({ runId: run.id, wavelength: pt.wavelength_nm });
   };
 
-  const selectedRow = run.result?.candidate_results?.find(r => r.candidate_id === primary?.candidateId && r.corner_id === cornerId);
+  const selectedRow = objectItems<CandidateResult>(run.result?.candidate_results).find(r => r.candidate_id === primary?.candidateId && r.corner_id === cornerId);
   const lossSegments = useMemo(() => lossBudgetSegments(selectedRow), [selectedRow]);
   const selectedIndex = readout ? primaryPoints.findIndex(p => p.wavelength_nm === readout.wavelength_nm) : 0;
   const yAxisTitle = plotMode === 'db' ? '|Sij|² (dB)' : plotMode === 'linear' ? '|Sij|²' : plotMode === 'phase' ? '∠Sij (rad)' : 'τg (ps)';
@@ -511,10 +540,10 @@ function V2SMatrixView({ run, selectedCandidates, onSelectCandidate, onClearCand
 }
 
 function V2ModeDispersionView({ run, cornerId, corners, onCornerChange }: { run: Run; cornerId: string; corners: string[]; onCornerChange: (c: string) => void }) {
-  const rows = (Array.isArray(run.result?.candidate_results) ? run.result.candidate_results : []).filter(r => r.corner_id === cornerId);
-  const modeTable = Array.isArray(run.result?.mode_table) ? run.result.mode_table : [];
+  const rows = objectItems<CandidateResult>(run.result?.candidate_results).filter(r => r.corner_id === cornerId);
+  const modeTable = objectItems<ModeRow>(run.result?.mode_table);
   const primary = rows[0];
-  const m = primary?.metrics_map ?? {};
+  const m = recordEntries<number>(primary?.metrics_map);
   return <div className="ec-v2-card-stack">
     <div className="ec-chart-controls">
       <div className="ec-corner-switch" aria-label="工艺角点">
@@ -535,7 +564,7 @@ function V2ModeDispersionView({ run, cornerId, corners, onCornerChange }: { run:
       <div className="ec-table-wrap"><table className="ec-data-table">
         <thead><tr><th>候选</th><th>n_eff</th><th>n_g</th><th>TE 纯度 %</th><th>损耗 (dB/cm)</th><th>弯曲损耗 (dB)</th><th>边界截断</th></tr></thead>
         <tbody>{rows.map(r => {
-          const rm = r.metrics_map ?? {};
+          const rm = recordEntries<number>(r.metrics_map);
           return <tr key={r.candidate_id}>
             <td><strong>{r.candidate_id}</strong></td>
             <td>{fmt(rm.neff ?? rm.neff_real, 4)}</td>
@@ -570,10 +599,13 @@ function V2ThermalView({ run, cornerId, corners, onCornerChange, selectedCandida
   selectedCandidates: string[];
   onSelectCandidate: (id: string, additive?: boolean) => void;
 }) {
-  const ts = run.result?.thermal_summary;
-  const rows = (Array.isArray(run.result?.candidate_results) ? run.result.candidate_results : []).filter(r => r.corner_id === cornerId);
-  const first = rows[0]?.metrics_map ?? {};
-  const hotWarning = (ts && Number.isFinite(ts.max_k) && ts.max_k > 750) || rows.some(r => (r.metrics_map?.max_t_heater_k ?? 0) > 750);
+  const ts = isRecord(run.result?.thermal_summary) ? run.result.thermal_summary : undefined;
+  const rows = objectItems<CandidateResult>(run.result?.candidate_results).filter(r => r.corner_id === cornerId);
+  const first = recordEntries<number>(rows[0]?.metrics_map);
+  const hotWarning = (ts && Number.isFinite(ts.max_k) && ts.max_k > 750) || rows.some(r => {
+    const maxT = recordEntries<number>(r.metrics_map).max_t_heater_k;
+    return typeof maxT === 'number' && Number.isFinite(maxT) && maxT > 750;
+  });
   return <div className="ec-v2-card-stack">
     <div className="ec-chart-controls">
       <div className="ec-corner-switch" aria-label="工艺角点">
@@ -594,9 +626,10 @@ function V2ThermalView({ run, cornerId, corners, onCornerChange, selectedCandida
 }
 
 function V2CircuitSummaryStrip({ run, cornerId, compact = false }: { run: Run; cornerId: string; compact?: boolean }) {
-  const cs = run.result?.circuit_summary?.metrics_map;
-  const row = run.result?.candidate_results?.find(r => r.corner_id === cornerId) ?? run.result?.candidate_results?.[0];
-  const m = { ...(row?.metrics_map ?? {}), ...(cs ?? {}) };
+  const cs = isRecord(run.result?.circuit_summary) ? recordEntries<number>(run.result.circuit_summary.metrics_map) : undefined;
+  const candRows = objectItems<CandidateResult>(run.result?.candidate_results);
+  const row = candRows.find(r => r.corner_id === cornerId) ?? candRows[0];
+  const m = { ...recordEntries<number>(row?.metrics_map), ...(cs ?? {}) };
   const keys = ['fsr_nm', 'q_factor', 'extinction_ratio_db', 'insertion_loss_db', 'bandwidth_3db_nm', 'group_delay_ps'] as const;
   const present = keys.filter(k => Number.isFinite(m[k]));
   if (!present.length && !cs) return null;
@@ -624,13 +657,10 @@ function V2ParetoPanel({ run, cornerId, selectedCandidates, onSelectCandidate }:
 
   const w = 520, h = 195, left = 56, right = 18, top = 16, bottom = 36;
   const iw = w - left - right, ih = h - top - bottom;
-  const xs = pareto.points.map(p => p.x), ys = pareto.points.map(p => p.y);
-  const xMin = Math.min(...xs), xMax = Math.max(...xs), yMin = Math.min(...ys), yMax = Math.max(...ys);
-  const xPad = Math.max((xMax - xMin) * 0.12, Math.abs(xMin) * 0.05, 0.05);
-  const yPad = Math.max((yMax - yMin) * 0.12, Math.abs(yMin) * 0.05, 0.05);
-  const loX = xMin - xPad, hiX = xMax + xPad, loY = yMin - yPad, hiY = yMax + yPad;
-  const px = (v: number) => left + (v - loX) / Math.max(hiX - loX, 1e-9) * iw;
-  const py = (v: number) => top + (hiY - v) / Math.max(hiY - loY, 1e-9) * ih;
+  const xBounds = paretoBounds(pareto.points.map(p => p.x));
+  const yBounds = paretoBounds(pareto.points.map(p => p.y));
+  const px = (v: number) => left + normCoord(v, xBounds.lo, xBounds.hi) * iw;
+  const py = (v: number) => top + (1 - normCoord(v, yBounds.lo, yBounds.hi)) * ih;
   const frontier = pareto.points.filter(p => p.pareto).sort((a, b) => a.x - b.x);
   const frontierPath = frontier.length > 1 ? frontier.map((p, i) => `${i ? 'L' : 'M'}${px(p.x).toFixed(1)},${py(p.y).toFixed(1)}`).join(' ') : '';
 
@@ -654,11 +684,11 @@ function V2ParetoPanel({ run, cornerId, selectedCandidates, onSelectCandidate }:
     </div>
     <svg className="ec-pareto-svg" viewBox={`0 0 ${w} ${h}`} role="img" aria-label={`Pareto 权衡散点：${pareto.xLabel} vs ${pareto.yLabel}`}>
       <rect className="ec-axis-border" x={left} y={top} width={iw} height={ih} />
-      {[loY, (loY + hiY) / 2, hiY].map((val, i) => <g key={i}>
+      {yBounds.ticks.map((val, i) => <g key={i}>
         <line className="ec-grid-line" x1={left} x2={w - right} y1={py(val)} y2={py(val)} />
         <text className="ec-axis-label" x={left - 6} y={py(val) + 4} textAnchor="end">{fmt(val, 2)}</text>
       </g>)}
-      {[loX, (loX + hiX) / 2, hiX].map((val, i) => <g key={i}>
+      {xBounds.ticks.map((val, i) => <g key={i}>
         <line className="ec-grid-line vertical" x1={px(val)} x2={px(val)} y1={top} y2={h - bottom} />
         <text className="ec-axis-label" x={px(val)} y={h - bottom + 15} textAnchor="middle">{fmt(val, 2)}</text>
       </g>)}
@@ -687,7 +717,7 @@ function V2DiagnosisCard({ run, events, onIterate, onDownloadArtifact, busy }: {
 }) {
   const diag = useMemo(() => buildTwoTierDiagnosis(run, events), [run, events]);
   const spec = run.spec as SpecV2 | undefined;
-  const artifacts = Array.isArray(run.result?.produced_artifacts) ? run.result.produced_artifacts : [];
+  const artifacts = objectItems<ArtifactRef>(run.result?.produced_artifacts);
   if (!diag) return <div className="ec-empty-row"><Info size={18} /><span>尚无诊断信息。</span></div>;
 
   return <div className="ec-diagnosis-card">
@@ -779,34 +809,36 @@ function V2CandidateTable({ run, cornerId, selectedCandidates, onSelectCandidate
   selectedCandidates: string[];
   onSelectCandidate: (id: string, additive?: boolean) => void;
 }) {
-  const rows: CandidateResult[] = (Array.isArray(run.result?.candidate_results) ? run.result.candidate_results : []).filter(r => r.corner_id === cornerId);
+  const rows: CandidateResult[] = objectItems<CandidateResult>(run.result?.candidate_results).filter(r => r.corner_id === cornerId);
   if (!rows.length) return <div className="ec-empty-row"><Table2 size={19} /><span>该角点尚无候选指标。计划参数不会被当作仿真结果。</span></div>;
   const spec = run.spec as SpecV2 | undefined;
-  const goalMetrics = (spec?.goals_v2 ?? []).map(g => g.metric);
-  const metricKeys = [...new Set([...goalMetrics, ...rows.flatMap(r => Object.keys(r.metrics_map ?? {}))])].slice(0, 6);
-  const candMap = new Map((spec?.candidates ?? []).map(c => [c.id, c.values ?? {}]));
+  const specGoals = objectItems<GoalV2>(spec?.goals_v2);
+  const specParams = objectItems<ParameterDef>(spec?.parameters);
+  const goalMetrics = specGoals.map(g => g.metric);
+  const metricKeys = [...new Set([...goalMetrics, ...rows.flatMap(r => Object.keys(recordEntries(r.metrics_map)))])].slice(0, 6);
+  const candMap = new Map(objectItems<CandidateTuple>(spec?.candidates).map(c => [c.id, recordEntries<number>(c.values)]));
   const allCands = availableV2Candidates(run);
 
   return <><table className="ec-data-table ec-candidate-table">
     <thead><tr>
       <th>#</th>
       <th>候选 ID</th>
-      {(spec?.parameters ?? []).slice(0, 3).map(p => <th key={p.name}>{p.name} <small>({p.unit})</small></th>)}
+      {specParams.slice(0, 3).map(p => <th key={p.name}>{p.name} <small>({p.unit})</small></th>)}
       {metricKeys.map(k => <th key={k}>{k}</th>)}
       <th>数值 / 物理门禁</th>
     </tr></thead>
     <tbody>{rows.map((row, idx) => {
       const vals = candMap.get(row.candidate_id);
-      const failedGates = Array.isArray(row.failed_gates) ? row.failed_gates : [];
-      const rowMetrics = row.metrics_map ?? {};
-      const rowVerdicts = row.goal_verdicts ?? {};
+      const failedGates = validGateIds(row.failed_gates);
+      const rowMetrics = recordEntries<number>(row.metrics_map);
+      const rowVerdicts = recordEntries<boolean>(row.goal_verdicts);
       const invalid = failedGates.length > 0 || run.result?.physics_status === 'physically_invalid';
       return <tr key={`${row.candidate_id}-${row.corner_id}`} className={selectedCandidates.includes(row.candidate_id) ? 'selected' : ''} tabIndex={0} onClick={e => onSelectCandidate(row.candidate_id, e.shiftKey || e.ctrlKey || e.metaKey)} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelectCandidate(row.candidate_id, e.shiftKey || e.ctrlKey || e.metaKey); } }}>
         <td><span className="ec-index">{idx + 1}</span></td>
         <td><i className="ec-series-dot" style={{ background: spectrumColors[Math.max(0, allCands.indexOf(row.candidate_id)) % spectrumColors.length] }} /><strong>{row.candidate_id}</strong></td>
-        {(spec?.parameters ?? []).slice(0, 3).map(p => <td key={p.name}>{fmt(vals?.[p.name], 3)}</td>)}
+        {specParams.slice(0, 3).map(p => <td key={p.name}>{fmt(vals?.[p.name], 3)}</td>)}
         {metricKeys.map(k => {
-          const goal = (spec?.goals_v2 ?? []).find(g => g.metric === k);
+          const goal = specGoals.find(g => g.metric === k);
           const missed = goal ? rowVerdicts[goal.id] === false : false;
           return <td key={k} className={missed ? 'miss' : ''}>{fmt(rowMetrics[k], 3)}</td>;
         })}
@@ -868,17 +900,19 @@ function V2RunComparison({ run, baseline, onCompare }: { run: Run; baseline?: Ru
 function V2GeometryView({ run, onSpectra, onExport, busy }: { run: Run; onSpectra: () => void; onExport: () => void; busy?: boolean }) {
   const spec = run.spec as SpecV2 | undefined;
   if (!spec) return <EmptyData icon={Network} title="等待 v2 结构规范" detail="实验计划生成后，这里展示引擎、器件包、材料栈、参数映射与上游产物指纹。" />;
-  const src = spec.project_source;
+  const src = isRecord(spec.project_source) ? spec.project_source : undefined;
   const dims: [string, string][] = [
     ['求解引擎', ENGINE_META[spec.engine]?.label ?? spec.engine],
     ['器件包', spec.device_pack],
     ['工程来源', src?.mode === 'uploaded_asset' ? `上传工程 ${src.asset_id}` : `参数化构建器 ${src?.builder_id ?? '—'}`],
     ['材料栈', src?.stack_id ? (STACK_LABELS[src.stack_id] || src.stack_id) : '未指定'],
     ['波长网格', spec.wavelength_nm ? `${spec.wavelength_nm.start}–${spec.wavelength_nm.stop} nm · ${spec.wavelength_nm.points} 点` : '无光学网格 (HEAT)'],
-    ['计划工况', `${(spec.candidates ?? []).length} 候选 × ${(spec.corners ?? []).length} 角点 = ${spec.max_trials}`],
+    ['计划工况', `${objectItems(spec.candidates).length} 候选 × ${objectItems(spec.corners).length} 角点 = ${spec.max_trials}`],
     ['执行模式', `${spec.execution_mode}${spec.fidelity_tier ? ' · ' + spec.fidelity_tier : ''}`],
     ['求解器设置', spec.solver_settings ? JSON.stringify(spec.solver_settings) : '默认'],
   ];
+  const upstreamArtifacts = objectItems<ArtifactRef>(spec.upstream_artifacts);
+  const specAssumptions = stringItems(spec.assumptions);
   return <div className="ec-secondary-view">
     <div className="ec-spec-heading">
       <Layers3 size={18} />
@@ -886,9 +920,9 @@ function V2GeometryView({ run, onSpectra, onExport, busy }: { run: Run; onSpectr
       <span className="ec-state-tag">规范已归档</span>
     </div>
     <dl className="ec-dimensions">{dims.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>
-    {!!spec.upstream_artifacts?.length && <section className="ec-v2-subcard">
+    {!!upstreamArtifacts.length && <section className="ec-v2-subcard">
       <h3>上游产物 SHA-256 锁定</h3>
-      <div className="sha-list">{spec.upstream_artifacts.map(a => <span key={a.asset_id} className="sha-chip" title={a.sha256 || a.asset_id}>{a.role} · {a.asset_id}{a.sha256 ? ` · ${a.sha256}` : ''}</span>)}</div>
+      <div className="sha-list">{upstreamArtifacts.map(a => <span key={a.asset_id} className="sha-chip" title={a.sha256 || a.asset_id}>{a.role} · {a.asset_id}{a.sha256 ? ` · ${a.sha256}` : ''}</span>)}</div>
     </section>}
     <section className="ec-evidence-gap">
       <Network size={28} />
@@ -899,16 +933,16 @@ function V2GeometryView({ run, onSpectra, onExport, busy }: { run: Run; onSpectr
         <button type="button" className="ec-text-button" disabled={busy} onClick={onExport}><Download size={14} />导出实验记录</button>
       </div>
     </section>
-    {!!spec.assumptions?.length && <section className="ec-spec-assumptions"><h3>计划中记录的假设</h3><ul>{spec.assumptions.map((a, i) => <li key={i}>{a}</li>)}</ul></section>}
+    {!!specAssumptions.length && <section className="ec-spec-assumptions"><h3>计划中记录的假设</h3><ul>{specAssumptions.map((a, i) => <li key={i}>{a}</li>)}</ul></section>}
   </div>;
 }
 
 function V2ModalDetailsView({ run, cornerId, onSpectra, onExport, busy }: { run: Run; cornerId: string; onSpectra: () => void; onExport: () => void; busy?: boolean }) {
   const result = run.result;
-  const candRows = Array.isArray(result?.candidate_results) ? result.candidate_results : [];
-  const hasMode = Boolean(result?.mode_table?.length || candRows.some(r => r.metrics_map != null && 'neff' in r.metrics_map));
-  const hasThermal = Boolean(result?.thermal_summary || candRows.some(r => r.metrics_map != null && 'p_pi_mw' in r.metrics_map));
-  const hasCircuit = Boolean(result?.circuit_summary || candRows.some(r => r.metrics_map != null && ('fsr_nm' in r.metrics_map || 'q_factor' in r.metrics_map)));
+  const candRows = objectItems<CandidateResult>(result?.candidate_results);
+  const hasMode = Boolean(objectItems<ModeRow>(result?.mode_table).length || candRows.some(r => 'neff' in recordEntries(r.metrics_map)));
+  const hasThermal = Boolean(isRecord(result?.thermal_summary) || candRows.some(r => 'p_pi_mw' in recordEntries(r.metrics_map)));
+  const hasCircuit = Boolean(isRecord(result?.circuit_summary) || candRows.some(r => { const rm = recordEntries(r.metrics_map); return 'fsr_nm' in rm || 'q_factor' in rm; }));
   if (!hasMode && !hasThermal && !hasCircuit) {
     return <FieldsView run={run} onSpectra={onSpectra} onExport={onExport} busy={busy} />;
   }
@@ -943,14 +977,17 @@ function V2ModalDetailsView({ run, cornerId, onSpectra, onExport, busy }: { run:
 function V2MatrixView({ run, selectedCandidates, onInspect }: { run: Run; selectedCandidates: string[]; onInspect: (cid: string, kid: string) => void }) {
   const spec = run.spec as SpecV2 | undefined;
   if (!spec) return <EmptyData icon={Table2} title="等待 v2 参数矩阵" detail="规范生成后将列出所有 (candidate, corner) 显式试验元组。" />;
-  const rowMap = new Map((Array.isArray(run.result?.candidate_results) ? run.result.candidate_results : []).map(r => [`${r.candidate_id}::${r.corner_id}`, r]));
-  const trials = (spec.candidates ?? []).flatMap(cand => (spec.corners ?? []).map(corner => ({ cand, corner, row: rowMap.get(`${cand.id}::${corner.id}`) })));
-  const goalKeys = (spec.goals_v2 ?? []).map(g => g.metric).slice(0, 4);
+  const rowMap = new Map(objectItems<CandidateResult>(run.result?.candidate_results).map(r => [`${r.candidate_id}::${r.corner_id}`, r]));
+  const specCandidates = objectItems<CandidateTuple>(spec.candidates);
+  const specCorners = objectItems<CornerDef>(spec.corners);
+  const specParams = objectItems<ParameterDef>(spec.parameters);
+  const trials = specCandidates.flatMap(cand => specCorners.map(corner => ({ cand, corner, row: rowMap.get(`${cand.id}::${corner.id}`) })));
+  const goalKeys = objectItems<GoalV2>(spec.goals_v2).map(g => g.metric).slice(0, 4);
 
   return <div className="ec-matrix-view">
     <div className="ec-matrix-summary">
-      <span><strong>{spec.candidates.length}</strong> 组候选</span>
-      <span><strong>{spec.corners.length}</strong> 个角点</span>
+      <span><strong>{specCandidates.length}</strong> 组候选</span>
+      <span><strong>{specCorners.length}</strong> 个角点</span>
       <span><strong>{trials.filter(t => t.row).length} / {trials.length}</strong> 条试验已返回</span>
     </div>
     <div className="ec-matrix-scroll">
@@ -958,19 +995,22 @@ function V2MatrixView({ run, selectedCandidates, onInspect }: { run: Run; select
         <thead><tr>
           <th>候选</th>
           <th>角点</th>
-          {spec.parameters.slice(0, 3).map(p => <th key={p.name}>{p.name} <small>({p.unit})</small></th>)}
+          {specParams.slice(0, 3).map(p => <th key={p.name}>{p.name} <small>({p.unit})</small></th>)}
           {goalKeys.map(k => <th key={k}>{k}</th>)}
           <th>状态</th>
           <th />
         </tr></thead>
         <tbody>{trials.map(({ cand, corner, row }) => {
-          const failedGates = Array.isArray(row?.failed_gates) ? row.failed_gates : [];
+          const failedGates = validGateIds(row?.failed_gates);
+          const candVals = recordEntries<number>(cand.values);
+          const cornerOffsets = recordEntries<number>(corner.offsets);
+          const rowMetrics = recordEntries<number>(row?.metrics_map);
           const invalid = Boolean(row && (failedGates.length > 0 || run.result?.physics_status === 'physically_invalid'));
           return <tr key={`${cand.id}-${corner.id}`} className={selectedCandidates.includes(cand.id) ? 'selected' : ''}>
             <td><strong>{cand.id}</strong></td>
             <td>{corner.id}</td>
-            {(spec.parameters ?? []).slice(0, 3).map(p => <td key={p.name}>{fmt((cand.values?.[p.name] ?? 0) + (corner.offsets?.[p.name] ?? 0), 3)}</td>)}
-            {goalKeys.map(k => <td key={k}>{fmt(row?.metrics_map?.[k], 3)}</td>)}
+            {specParams.slice(0, 3).map(p => <td key={p.name}>{fmt((candVals[p.name] ?? 0) + (cornerOffsets[p.name] ?? 0), 3)}</td>)}
+            {goalKeys.map(k => <td key={k}>{fmt(rowMetrics[k], 3)}</td>)}
             <td><span className={`ec-target-state ${invalid ? 'miss' : row?.numeric_passes ? 'pass' : ''}`}>
               {!row ? '未返回' : invalid ? '门禁否决' : row.numeric_passes ? '数值达标' : '未达标'}
             </span></td>
@@ -1017,7 +1057,7 @@ function SpectraView({ run, compareRun, selectedWidths, onSelectWidth, onWidthsC
   const allCurrentPoints = useMemo(() => currentSpectra.flatMap(s => finitePoints(s)), [currentSpectra]);
   const lowX = allCurrentPoints.length ? Math.min(...allCurrentPoints.map(p => p.wavelength_nm)) : 0;
   const highX = allCurrentPoints.length ? Math.max(...allCurrentPoints.map(p => p.wavelength_nm)) : 1;
-  const desiredWavelength = cursor && cursor.runId === run?.id ? cursor.wavelength : (lowX + highX) / 2;
+  const desiredWavelength = cursor && cursor.runId === run?.id ? cursor.wavelength : (lowX / 2 + highX / 2);
   const readout = nearestPoint(primaryPoints, Math.max(lowX, Math.min(highX, desiredWavelength)));
   const curves = useMemo<Curve[]>(() => {
     const fields: SpectrumField[] = metric === 'er' ? ['er_db'] : metric === 'il' ? ['il_db'] : ['p3', 'p4'];
@@ -1030,22 +1070,34 @@ function SpectraView({ run, compareRun, selectedWidths, onSelectWidth, onWidthsC
     if (!values.length) return { low: 0, high: 1, ticks: [0, 0.25, 0.5, 0.75, 1] };
     const min = values.reduce((a,b) => Math.min(a,b), metric === 'power' ? 0 : Infinity);
     const max = values.reduce((a,b) => Math.max(a,b), metric === 'power' ? 1 : -Infinity);
-    const padding = Math.max((max - min) * 0.06, metric === 'power' ? 0.03 : 0.1);
-    const rough = (max - min + 2 * padding) / 4;
+    const diff = max - min;
+    if (!Number.isFinite(diff)) {
+      const b = paretoBounds(values);
+      return { low: metric === 'power' ? Math.max(0, b.lo) : b.lo, high: b.hi, ticks: b.ticks };
+    }
+    const padding = Math.max(diff * 0.06, metric === 'power' ? 0.03 : 0.1);
+    const rough = (diff + 2 * padding) / 4;
     const magnitude = 10 ** Math.floor(Math.log10(rough));
     const step = ([1, 2, 2.5, 5, 10].find(n => n >= rough / magnitude) ?? 10) * magnitude;
     const low = metric === 'power' ? 0 : Math.floor((min - padding) / step) * step;
     const high = Math.ceil((max + padding) / step) * step;
-    return { low, high, ticks: Array.from({ length: Math.round((high - low) / step) + 1 }, (_, i) => low + i * step) };
+    if (!Number.isFinite(low) || !Number.isFinite(high)) {
+      const b = paretoBounds(values);
+      return { low: metric === 'power' ? Math.max(0, b.lo) : b.lo, high: b.hi, ticks: b.ticks };
+    }
+    return { low, high, ticks: Array.from({ length: Math.min(20, Math.max(2, Math.round((high - low) / step) + 1)) }, (_, i) => low + (high - low) * i / Math.max(1, Math.min(20, Math.max(2, Math.round((high - low) / step) + 1)) - 1)) };
   }, [curves, threshold, lowX, highX, metric]);
   const plotWidth = Math.max(box.width, 280), plotHeight = Math.max(box.height, 180);
   const left = 66, right = 24, top = 18, bottom = 43;
   const innerWidth = plotWidth - left - right, innerHeight = plotHeight - top - bottom;
-  const x = (lambda: number) => left + (lambda - lowX) / Math.max(highX - lowX, 1e-6) * innerWidth;
-  const y = (value: number) => top + (scale.high - value) / Math.max(scale.high - scale.low, 1e-6) * innerHeight;
-  const paths = useMemo(() => curves.map(curve => ({ ...curve, path: curve.spectrum.points.map((point, index) => `${index ? 'L' : 'M'}${(left + (point.wavelength_nm - lowX) / Math.max(highX - lowX, 1e-6) * innerWidth).toFixed(2)},${(top + (scale.high - point[curve.field]) / Math.max(scale.high - scale.low, 1e-6) * innerHeight).toFixed(2)}`).join(' ') })), [curves, left, lowX, highX, innerWidth, innerHeight, scale]);
+  const x = (lambda: number) => left + normCoord(lambda, lowX, highX) * innerWidth;
+  const y = (value: number) => top + (1 - normCoord(value, scale.low, scale.high)) * innerHeight;
+  const paths = useMemo(() => curves.map(curve => ({ ...curve, path: curve.spectrum.points.map((point, index) => `${index ? 'L' : 'M'}${(left + normCoord(point.wavelength_nm, lowX, highX) * innerWidth).toFixed(2)},${(top + (1 - normCoord(point[curve.field], scale.low, scale.high)) * innerHeight).toFixed(2)}`).join(' ') })), [curves, left, lowX, highX, innerWidth, innerHeight, scale]);
   const xTickCount = plotWidth < 450 ? 4 : 6;
-  const xTicks = Array.from({ length: xTickCount }, (_, index) => lowX + (highX - lowX) * index / (xTickCount - 1));
+  const xTicks = Array.from({ length: xTickCount }, (_, index) => {
+    const t = index / (xTickCount - 1);
+    return lowX * (1 - t) + highX * t;
+  });
   const cursorFromPointer = (event: ReactPointerEvent<SVGSVGElement>) => {
     if (!run || !primaryPoints.length) return;
     const rect = event.currentTarget.getBoundingClientRect();
@@ -1095,7 +1147,7 @@ function SpectraView({ run, compareRun, selectedWidths, onSelectWidth, onWidthsC
 
 function CandidateTable({ run, selectedWidths, onSelectWidth, widths }: { run?: Run; selectedWidths: number[]; onSelectWidth: (width: number, additive?: boolean) => void; widths: number[] }) {
   if (!run?.result) return <div className="ec-empty-row"><Table2 size={19} /><span>尚无候选指标。计划参数不会被当作仿真结果。</span></div>;
-  const expected = run.spec?.widths_um ?? widths;
+  const expected = Array.isArray(run.spec?.widths_um) ? run.spec.widths_um : widths;
   return <><table className="ec-data-table ec-candidate-table"><thead><tr><th aria-label="选择候选">#</th><th>臂宽 w <small>(μm)</small></th><th>最低对比度 <small>(dB)</small></th><th>最大变化 <small>(dB)</small></th><th>最大插损 <small>(dB)</small></th><th>目标</th></tr></thead><tbody>{expected.map((width, index) => {
     const checked = candidateIntegrity(run, width);
     const m = checked.valid ? checked.metric : undefined;

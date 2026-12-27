@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { BookOpen, Check, Cpu, Download, FileText, FlaskConical, GitCompareArrows, KeyRound, LoaderCircle, Plus, Upload, X } from 'lucide-react';
 import type { Asset, Run, RuntimeStatus, WorkerStatus } from '../types';
-import { ENGINE_META, engineShortLabel, isSpecV2, isWorkerOnline, normalizedProvenance } from '../types';
+import { engineShortLabel, isSpecV2, isWorkerOnline, normalizedProvenance, stringItems } from '../types';
 import { getToken, setToken } from '../api';
 import { formatBytes, formatTime, StatusBadge } from './RunStatus';
 
@@ -120,8 +120,8 @@ export function EnvironmentDialog({ runtimes, workers, onRefresh, onToken, onClo
         <div>
           <strong>{worker.name}</strong>
           <p>{worker.mode === 'demo' ? '离线/开源求解器' : 'Lumerical 原生执行器'} · {worker.status}<br />最后心跳 {formatTime(worker.last_seen, true)}</p>
-          {worker.engines && worker.engines.length > 0 && <div className="worker-engine-tags">
-            {worker.engines.map(eng => <span key={eng} className="engine-tag">{ENGINE_META[eng]?.shortLabel || eng}</span>)}
+          {stringItems(worker.engines).length > 0 && <div className="worker-engine-tags">
+            {stringItems(worker.engines).map(eng => <span key={eng} className="engine-tag">{engineShortLabel(eng)}</span>)}
           </div>}
         </div>
         <span className={'connection-label' + (isWorkerOnline(worker) ? ' online' : '')}>{isWorkerOnline(worker) ? '在线' : '离线'}</span>
