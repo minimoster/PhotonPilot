@@ -35,6 +35,7 @@ from photonpilot_worker.solvers.l1_fdms import DependencyMissing
 
 
 class MockLumericalHost:
+    grid = [1520, 1550, 1580]
     """In-memory mock lumapi host for MODE and FDTD native adapter unit testing."""
 
     mode_data_override: dict[str, dict[str, object]] = {}
@@ -157,14 +158,14 @@ class MockLumericalHost:
         if dataset == "S":
             port = obj.split("::")[-1]
             if port in self.fdtd_port_s_override:
-                return {"S": self.fdtd_port_s_override[port]}
+                return {"wavelength_nm": self.grid, "S": self.fdtd_port_s_override[port]}
             if port == "p1":
-                return {"S": [0.03 + 0.01j, 0.02 + 0.01j, 0.03 + 0.0j]}
+                return {"wavelength_nm": self.grid, "S": [0.03 + 0.01j, 0.02 + 0.01j, 0.03 + 0.0j]}
             if port == "p2":
-                return {"S": [0.68 + 0.05j, 0.69 + 0.04j, 0.67 + 0.05j]}
+                return {"wavelength_nm": self.grid, "S": [0.68 + 0.05j, 0.69 + 0.04j, 0.67 + 0.05j]}
             if port == "p3":
-                return {"S": [0.67 - 0.05j, 0.68 - 0.04j, 0.66 - 0.05j]}
-            return {"S": [0.01 + 0j, 0.01 + 0j, 0.01 + 0j]}
+                return {"wavelength_nm": self.grid, "S": [0.67 - 0.05j, 0.68 - 0.04j, 0.66 - 0.05j]}
+            return {"wavelength_nm": self.grid, "S": [0.01 + 0j, 0.01 + 0j, 0.01 + 0j]}
         if dataset == "expansion for port monitor":
             res = {"neff": 2.44, "overlap": 0.988}
             if self.fdtd_mode_powers is not None:
@@ -419,10 +420,13 @@ class PassiveEnginesTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 FDTDSolverAdapter(spec, api=self._mock_api()).run(spec, source=source, work_dir=self.root / "custom_fail")
         # With explicit LUMERICAL_MAPPING_FILE, native passthrough executes cleanly.
+        class CustomHost(MockLumericalHost):
+            grid = [1530, 1550, 1570]
+
         mapping_file = self.root / "mapping.json"
         mapping_file.write_text(json.dumps({"approved_parameters": {"w": ["user_core", "y span", "nm"]}}), encoding="utf-8")
         with patch.dict(os.environ, {"LUMERICAL_MAPPING_FILE": str(mapping_file)}):
-            res = FDTDSolverAdapter(spec, api=self._mock_api()).run(spec, source=source, work_dir=self.root / "custom_ok")
+            res = FDTDSolverAdapter(spec, api=self._mock_api(CustomHost)).run(spec, source=source, work_dir=self.root / "custom_ok")
         attached = attach_evidence_v2(spec, res)
         self.assertEqual(attached["provenance"], "lumerical")
         self.assertEqual(len(attached["s_matrix"]), 3)
