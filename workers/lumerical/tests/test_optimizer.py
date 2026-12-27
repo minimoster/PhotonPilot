@@ -1,8 +1,30 @@
+import math
 import random
+import sys
 import unittest
 from photonpilot_worker.optimizer import suggest,suggest_vectors
 
 class OptimizerTest(unittest.TestCase):
+    def test_extreme_scores(self):
+        limit = sys.float_info.max
+        for scores in [(1e200, -1e200), (1e308, -1e308), (1e308, 1e308),
+                       (limit, -limit), (-limit, -limit)]:
+            with self.subTest(scores=scores):
+                rows = [dict(width_um=x, score=y) for x, y in enumerate(scores, 1)]
+                result = suggest(rows, 4)
+                self.assertEqual(result["strategy"], "gp_ei")
+                self.assertTrue(result["candidates"])
+                for c in result["candidates"]:
+                    self.assertTrue(.8 <= c["widths_um"][0] <= 3.)
+                    self.assertTrue(math.isfinite(c["predicted_mean"]))
+                    self.assertTrue(0 <= c["uncertainty"] <= limit)
+
+    def test_invalid_observation(self):
+        for row in [{}, {"score": 1}, *[dict(width_um=1, score=0) | {key: v}
+                    for key in ("width_um", "score") for v in (math.nan, math.inf, -math.inf)]]:
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                suggest([row], 1)
+
     def test_vector_single_step_precision(self):
         for hi, initial, seed in [(2e-6, [0., 2e-6], 0), (4e-7, [0.], 42)]:
             with self.subTest(hi=hi):
