@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, BookOpen, Check, Download, FileChartColumn, Focus, FolderPlus, GitBranch, GitCompareArrows, Grid2X2, LoaderCircle, Moon, Network, PanelLeft, PanelRightOpen, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, Sparkles, Sun, Upload, Waves, Wifi, WifiOff, X } from 'lucide-react';
 import { api, APIError, download, post } from './api';
-import type { ArtifactRef, Asset, CreateRun, Project, Run, RuntimeStatus, Spec, WorkerStatus } from './types';
-import { ENGINE_META, isActive, isPending, isSpecV2, statusNames, workerSupportsEngine } from './types';
+import type { ArtifactRef, Asset, CreateRun, EngineID, ExecutionMode, Project, Run, RuntimeStatus, Spec, WorkerStatus } from './types';
+import { engineShortLabel, isActive, isPending, isSpecV2, normalizedProvenance, statusNames, workerSupportsEngine } from './types';
 import ExperimentCanvas from './components/ExperimentCanvas';
 import type { CanvasTab } from './components/ExperimentCanvas';
 import ExperimentTree from './components/ExperimentTree';
@@ -88,6 +88,15 @@ export async function applyCancellation(
 
 export function isLatestGlobalLoad(requestSeq: number, latestSeq: number): boolean {
   return requestSeq === latestSeq;
+}
+
+export function formatStatusSource(run?: Pick<Run, 'result'>, mode: ExecutionMode = 'demo', activeEngine?: EngineID): string {
+  if (run?.result) {
+    const provenance = normalizedProvenance(run.result.provenance);
+    return provenance ? provenance.toUpperCase() : 'UNKNOWN PROVENANCE';
+  }
+  if (activeEngine) return `LUMERICAL ${engineShortLabel(activeEngine)}`;
+  return mode === 'demo' ? 'DEMO WORKSPACE' : 'LUMERICAL FDTD';
 }
 
 export default function App() {
@@ -202,9 +211,9 @@ export default function App() {
   useEffect(() => { setSelectedWidths([]); setCornerNm(0); }, [selectedRun?.id]);
   useEffect(() => {
     if (isSpecV2(selectedRun?.spec)) return;
-    const widths = selectedRun?.spec?.widths_um || selectedRun?.result?.metrics?.map(metric => metric.width_um) || [];
+    const widths = Array.isArray(selectedRun?.spec?.widths_um) ? selectedRun.spec.widths_um : Array.isArray(selectedRun?.result?.metrics) ? selectedRun.result.metrics.map(metric => metric.width_um) : [];
     setSelectedWidths(previous => previous.filter(width => widths.some(candidate => Math.abs(candidate - width) < 1e-5)));
-    const corners = selectedRun?.result?.spectra?.map(spectrum => spectrum.corner_nm) || [0];
+    const corners = Array.isArray(selectedRun?.result?.spectra) ? selectedRun.result.spectra.map(spectrum => spectrum.corner_nm) : [0];
     setCornerNm(previous => corners.includes(previous) ? previous : 0);
   }, [selectedRun?.spec, selectedRun?.result]);
 
@@ -306,7 +315,7 @@ export default function App() {
   const derive = () => {
     if (selectedRun?.spec && isSpecV2(selectedRun.spec)) {
       iterate(
-        `基于运行 ${selectedRun.id}（${ENGINE_META[selectedRun.spec.engine].shortLabel} / ${selectedRun.spec.device_pack}）继续优化候选参数或修正仿真设置，请生成下一轮待审计划。`,
+        `基于运行 ${selectedRun.id}（${engineShortLabel(selectedRun.spec.engine)} / ${selectedRun.spec.device_pack}）继续优化候选参数或修正仿真设置，请生成下一轮待审计划。`,
         { parent: selectedRun, specVersion: '2.0', engine: selectedRun.spec.engine, devicePack: selectedRun.spec.device_pack, upstreamArtifacts: selectedRun.result?.produced_artifacts },
       );
       return;
@@ -450,7 +459,7 @@ export default function App() {
     ...runs.map(item => ({ id: 'run-' + item.id, label: item.title, detail: statusNames[item.status] + ' · ' + formatTime(item.created_at, true), group: '本项目实验', icon: GitBranch, run: () => selectRun(item.id) })),
   ], [selectedRun, runs, compareRun, busy, connected, theme, narrow, treeOpen, piOpen, projects, selectedWidths, project]);
 
-  const envLabel = activeEngine ? ENGINE_META[activeEngine].shortLabel : mode === 'demo' ? 'DEMO' : 'FDTD';
+  const envLabel = activeEngine ? engineShortLabel(activeEngine) : mode === 'demo' ? 'DEMO' : 'FDTD';
 
   return <div className={'lab-app' + (!treeOpen ? ' tree-collapsed' : '') + (!piOpen ? ' pi-collapsed' : '')} data-theme={theme}>
     <header className="lab-toolbar">
@@ -518,7 +527,7 @@ export default function App() {
       <span className="status-current">{screen === 'audit' ? '光谱复核' : selectedRun ? statusNames[selectedRun.status] + (selectedRun.spec ? ' · ' + selectedRun.spec.max_trials + ' 个工况' : '') : '等待新实验'}</span>
       <span className="statusbar-spacer" />
       <span className="project-running"><Activity size={11} />本项目 {runningCount} 运行 · {reviewCount} 待确认</span>
-      <span className="status-source">{selectedRun?.result ? selectedRun.result.provenance.toUpperCase() : activeEngine ? `LUMERICAL ${ENGINE_META[activeEngine].shortLabel}` : mode === 'demo' ? 'DEMO WORKSPACE' : 'LUMERICAL FDTD'}</span>
+      <span className="status-source">{formatStatusSource(selectedRun, mode, activeEngine)}</span>
       <button className="status-help" onClick={() => setDialog('guide')}>帮助</button>
       {compareRun && <button className="status-help exit-comparison" onClick={() => setCompareID('')}>退出比较</button>}
     </footer>

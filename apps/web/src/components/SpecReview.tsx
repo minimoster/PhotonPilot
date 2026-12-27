@@ -2,7 +2,9 @@ import { useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, CircleDashed, ClipboardCheck, Cpu, FileCode2, LockKeyhole, Pencil, Play, Plus, Trash2, TriangleAlert, Undo2 } from 'lucide-react';
 import {
   ENGINE_META,
+  engineShortLabel,
   isSpecV2,
+  normalizedProvenance,
   STACK_LABELS,
   statusNames,
   workerSupportsEngine,
@@ -49,7 +51,7 @@ export function PlanSummary({ spec }: { spec: Spec }) {
       : `${src.builder_id}${src.stack_id ? ' · ' + (STACK_LABELS[src.stack_id] || src.stack_id) : ''}`;
     const settingsEntries = Object.entries(spec.solver_settings ?? {}).filter(([, v]) => v !== undefined && v !== '');
     return <dl className="plan-summary">
-      <div><dt>求解引擎</dt><dd>{ENGINE_META[spec.engine].label}</dd></div>
+      <div><dt>求解引擎</dt><dd>{ENGINE_META[spec.engine]?.label ?? spec.engine}</dd></div>
       <div><dt>器件包</dt><dd>{spec.device_pack}</dd></div>
       <div><dt>工程来源</dt><dd>{sourceText}</dd></div>
       {spec.wavelength_nm && <div><dt>波长网格</dt><dd>{spec.wavelength_nm.start}–{spec.wavelength_nm.stop}<small>nm</small> · {spec.wavelength_nm.points} 点</dd></div>}
@@ -95,37 +97,45 @@ function PlanNoteCard({ summary }: { summary: string }) {
 }
 
 export function ParentResult({ evidence }: { evidence: ParentEvidence }) {
+  const fmtMetric = (value: unknown, digits = 2) => typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '—';
   if (evidence.engine || evidence.candidate_results) {
-    const rows = evidence.candidate_results ?? [];
-    const keys = [...new Set(rows.flatMap(r => Object.keys(r.metrics_map)))].slice(0, 4);
+    const rows = Array.isArray(evidence.candidate_results) ? evidence.candidate_results : [];
+    const keys = [...new Set(rows.flatMap(r => Object.keys(r.metrics_map ?? {})))].slice(0, 4);
+    const prov = normalizedProvenance(evidence.provenance);
+    const metaLine = [prov, evidence.validation_status].filter(Boolean).join(' · ');
     return <details className="pi-details parent-result">
       <summary>父实验依据 (v2) <span>{rows.length ? `${rows.length} 条试验行` : '派生时无指标'}</span></summary>
-      <p><code>{evidence.run_id}</code> · {statusNames[evidence.status]} · {evidence.engine ? ENGINE_META[evidence.engine].shortLabel : '—'} / {evidence.device_pack || '—'}</p>
-      {evidence.provenance && <p>{evidence.provenance} · {evidence.validation_status}</p>}
+      <p><code>{evidence.run_id}</code> · {statusNames[evidence.status]} · {evidence.engine ? engineShortLabel(evidence.engine) : '—'} / {evidence.device_pack || '—'}</p>
+      {metaLine && <p>{metaLine}</p>}
       {rows.length > 0 ? <div className="parent-metrics"><table aria-label="父实验 v2 候选指标">
         <thead><tr><th>候选</th><th>角点</th>{keys.map(k => <th key={k}>{k}</th>)}<th>门禁</th></tr></thead>
-        <tbody>{rows.map(row => <tr key={`${row.candidate_id}-${row.corner_id}`}>
-          <th scope="row">{row.candidate_id}</th>
-          <td>{row.corner_id}</td>
-          {keys.map(k => <td key={k}>{Number.isFinite(row.metrics_map[k]) ? row.metrics_map[k].toFixed(3) : '—'}</td>)}
-          <td>{row.failed_gates.length ? `否决(${row.failed_gates.length})` : row.numeric_passes ? '数值达标' : '未达标'}</td>
-        </tr>)}</tbody>
+        <tbody>{rows.map(row => {
+          const rm = row.metrics_map ?? {};
+          const failedGates = Array.isArray(row.failed_gates) ? row.failed_gates : [];
+          return <tr key={`${row.candidate_id}-${row.corner_id}`}>
+            <th scope="row">{row.candidate_id}</th>
+            <td>{row.corner_id}</td>
+            {keys.map(k => <td key={k}>{fmtMetric(rm[k], 3)}</td>)}
+            <td>{failedGates.length ? `否决(${failedGates.length})` : row.numeric_passes ? '数值达标' : '未达标'}</td>
+          </tr>;
+        })}</tbody>
       </table></div> : <p>创建此计划时，父实验没有已归档的候选指标。</p>}
     </details>;
   }
   const { result, conditions } = evidence;
+  const v1Metrics = Array.isArray(result?.metrics) ? result.metrics : [];
   return <details className="pi-details parent-result">
-    <summary>父实验依据 <span>{result ? result.metrics.length + ' 个候选宽度' : '派生时无指标'}</span></summary>
+    <summary>父实验依据 <span>{result ? v1Metrics.length + ' 个候选宽度' : '派生时无指标'}</span></summary>
     <p><code>{evidence.run_id}</code> · {statusNames[evidence.status]}</p>
     {conditions && <>
       <p>{conditions.wavelength_nm.start}–{conditions.wavelength_nm.stop} nm（{conditions.wavelength_nm.points} 点） · 臂长 {conditions.arm_length_um} μm · 单臂偏差 ±{conditions.width_error_nm} nm</p>
       <p>父实验门槛（dB）　对比度 ≥ {conditions.goals.nominal_er_db}，变化 ≤ {conditions.goals.max_delta_er_db}，IL ≤ {conditions.goals.max_il_db}</p>
     </>}
     {result ? <>
-      <p>{result.provenance} · {result.validation_status}</p>
+      <p>{normalizedProvenance(result.provenance) ?? '来源未记录'} · {result.validation_status || '状态未记录'}</p>
       <div className="parent-metrics"><table aria-label="父实验候选指标">
         <thead><tr><th>宽度 μm</th><th>最低对比度</th><th>最大变化</th><th>最大 IL</th><th>达标</th></tr></thead>
-        <tbody>{result.metrics.map(m => <tr key={m.width_um}><th scope="row">{m.width_um}</th><td>{m.er_min_db.toFixed(2)}</td><td>{m.er_change_max_db.toFixed(2)}</td><td>{m.il_max_db.toFixed(2)}</td><td>{m.passes ? '是' : '否'}</td></tr>)}</tbody>
+        <tbody>{v1Metrics.map(m => <tr key={m.width_um}><th scope="row">{m.width_um}</th><td>{fmtMetric(m.er_min_db)}</td><td>{fmtMetric(m.er_change_max_db)}</td><td>{fmtMetric(m.il_max_db)}</td><td>{m.passes ? '是' : '否'}</td></tr>)}</tbody>
       </table></div>
     </> : <p>创建此计划时，父实验没有已归档的候选指标。</p>}
   </details>;
@@ -434,7 +444,7 @@ function SpecReviewV2({ run, planSummary, workers, busy, connected, onApprove }:
 
         <div className="plan-fixed">
           <LockKeyhole size={12} />
-          <span>{ENGINE_META[original.engine].shortLabel} · {original.device_pack} · {original.execution_mode === 'demo' ? '离线/开源模型' : 'Lumerical 原生'}<br />执行模式与已授权源工程不可在审核阶段修改。</span>
+          <span>{engineShortLabel(original.engine)} · {original.device_pack} · {original.execution_mode === 'demo' ? '离线/开源模型' : 'Lumerical 原生'}<br />执行模式与已授权源工程不可在审核阶段修改。</span>
         </div>
         {edited && <button className="text-button" type="button" onClick={() => { setDraft(cloneSpecV2(original)); setSubmitError(''); }}><Undo2 size={12} />恢复原始计划</button>}
       </div> : <PlanSummary spec={normalizedDraft as unknown as Spec} />}
@@ -443,7 +453,7 @@ function SpecReviewV2({ run, planSummary, workers, busy, connected, onApprove }:
     <section className="preflight-card">
       <header><h3>执行前检查 <span>Spec v2 预检</span></h3></header>
       <div><ClipboardCheck size={14} /><span>边界与预算</span><strong className={validation.valid ? 'success-text' : 'warning-text'}>{validation.valid ? (edited ? '待服务端复核' : '已校验') : `${validation.errors.length} 项待修正`}</strong></div>
-      <div><Cpu size={14} /><span>匹配 {ENGINE_META[normalizedDraft.engine].shortLabel} 执行器</span><strong className={compatibleWorkers.length ? 'success-text' : 'muted'}>{compatibleWorkers.length ? `${compatibleWorkers.length} 个在线` : '暂无在线'}</strong></div>
+      <div><Cpu size={14} /><span>匹配 {engineShortLabel(normalizedDraft.engine)} 执行器</span><strong className={compatibleWorkers.length ? 'success-text' : 'muted'}>{compatibleWorkers.length ? `${compatibleWorkers.length} 个在线` : '暂无在线'}</strong></div>
       <p>
         预计工况：{draft.candidates.length} 候选 × {draft.corners.length} 角点 = {validation.trials} / {run.budget.max_trials}
         {validation.estimatedCostUnits !== null ? ` · 成本 ${validation.estimatedCostUnits} 单位` : ''}

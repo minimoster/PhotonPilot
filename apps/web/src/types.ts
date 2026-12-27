@@ -241,6 +241,12 @@ export interface CreateRun {
 
 export const isSpecV2 = (spec?: Spec | SpecV2 | null): spec is SpecV2 => Boolean(spec && spec.version === '2.0');
 export const isResultV2 = (result?: Result | ResultV2 | null): result is ResultV2 => Boolean(result && (result.schema_version === '2.0' || Array.isArray(result.candidate_results)));
+export function normalizedProvenance(provenance: unknown): string | undefined {
+  if (typeof provenance !== 'string') return undefined;
+  const trimmed = provenance.trim();
+  return trimmed || undefined;
+}
+export const engineShortLabel = (engine?: string): string => (engine && ENGINE_META[engine as EngineID]?.shortLabel) || engine || 'v2';
 export const isActive = (status: RunStatus) => ['planning', 'queued', 'running'].includes(status);
 export const isPending = (status: RunStatus) => isActive(status) || status === 'awaiting_review';
 export const runtimeNames: Record<RuntimeID, string> = { demo: '离线演示', pi: 'Pi Agent' };

@@ -15,7 +15,7 @@ import type {
   SpecV2,
   Spectrum,
 } from './types';
-import { ENGINE_META, isResultV2, isSpecV2 } from './types';
+import { engineShortLabel, isResultV2, isSpecV2, normalizedProvenance } from './types';
 
 export type SpectrumField = 'er_db' | 'il_db' | 'p3' | 'p4';
 export type PlotMetric = 'er' | 'il' | 'power';
@@ -29,7 +29,7 @@ const VALID_ENGINES = new Set<string>(['fdtd', 'mode_fde', 'mode_eme', 'mode_var
 const VALID_ARTIFACT_ROLES = new Set<string>(['temperature_map', 'sparam_compact_model', 'project_manifest']);
 const TIER_COSTS: Record<FidelityTier, number> = { L0_analytic: 1, L1_fast_physics: 10, L2_high_fidelity_lumerical: 100 };
 
-const finite = (value: number) => Number.isFinite(value);
+const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 const validText = (value: unknown) => typeof value === 'string' && value.trim().length > 0 && [...value].length <= 160;
 // Go ValidateResult uses an absolute 1e-5 tolerance for result/Spec and derived values.
 // This is not a grid spacing: declared cross-run grids and duplicate samples stay strict.
@@ -72,7 +72,8 @@ export function spectrumAt(run: Run | undefined, widthUm: number, cornerNm: numb
 }
 
 export function finitePoints(spectrum: Spectrum): Point[] {
-  return spectrum.points.filter(p => finite(p.wavelength_nm) && finite(p.er_db) && finite(p.il_db) && finite(p.p3) && finite(p.p4)).slice().sort((a, b) => a.wavelength_nm - b.wavelength_nm);
+  if (!Array.isArray(spectrum?.points)) return [];
+  return spectrum.points.filter(p => p != null && finite(p.wavelength_nm) && finite(p.er_db) && finite(p.il_db) && finite(p.p3) && finite(p.p4)).slice().sort((a, b) => a.wavelength_nm - b.wavelength_nm);
 }
 
 function validPoint(point: Point): boolean {
@@ -89,6 +90,7 @@ export function spectrumIntegrity(spectrum: Spectrum | undefined, spec: Spec): S
   if (!spectrum) return { valid: false, reason: '缺少该工艺角点的原始光谱' };
   const grid = spec.wavelength_nm;
   if (!grid || ![grid.start, grid.stop, grid.points].every(finite) || grid.stop <= grid.start || !Number.isInteger(grid.points) || grid.points < 2) return { valid: false, reason: '实验规范中的波长网格无效' };
+  if (!Array.isArray(spectrum.points)) return { valid: false, reason: '缺少该工艺角点的原始光谱采样点' };
   if (spectrum.points.length !== grid.points) return { valid: false, reason: `采样点不完整：${spectrum.points.length} / ${grid.points}` };
   for (let index = 0; index < spectrum.points.length; index++) {
     const point = spectrum.points[index];
@@ -102,7 +104,7 @@ export function spectrumIntegrity(spectrum: Spectrum | undefined, spec: Spec): S
 
 /** Canonicalize only width/corner identity; measured wavelengths and powers stay untouched. */
 export function validSpectraAtCorner(run: Run | undefined, corner: number): Spectrum[] {
-  if (!run?.spec || !run.result || isSpecV2(run.spec) || !Array.isArray(run.result.spectra)) return [];
+  if (!run?.spec || !run.result || isSpecV2(run.spec) || !Array.isArray(run.spec.widths_um) || !Array.isArray(run.result.spectra)) return [];
   const spec = run.spec;
   const canonicalCorner = specIdentity(corner, [-spec.width_error_nm, 0, spec.width_error_nm]);
   if (canonicalCorner === undefined) return [];
@@ -116,7 +118,7 @@ export function validSpectraAtCorner(run: Run | undefined, corner: number): Spec
 export interface CandidateIntegrity { valid: boolean; reasons: string[]; metric?: Metric }
 export function candidateIntegrity(run: Run | undefined, widthUm: number): CandidateIntegrity {
   const reasons: string[] = [];
-  if (!run?.spec || !run.result || isSpecV2(run.spec) || !Array.isArray(run.result.metrics)) return { valid: false, reasons: ['缺少实验规范或结果'] };
+  if (!run?.spec || !run.result || isSpecV2(run.spec) || !Array.isArray(run.spec.widths_um) || !Array.isArray(run.result.metrics)) return { valid: false, reasons: ['缺少实验规范或结果'] };
   const spec = run.spec;
   const canonicalWidth = specIdentity(widthUm, spec.widths_um);
   if (canonicalWidth === undefined) return { valid: false, reasons: ['该宽度不唯一地对应已保存的实验规范'] };
@@ -125,7 +127,7 @@ export function candidateIntegrity(run: Run | undefined, widthUm: number): Candi
   if (!metric) reasons.push(metrics.length ? '候选指标重复' : '缺少候选指标');
   else if (![metric.er_min_db, metric.il_max_db, metric.er_change_max_db].every(finite)) reasons.push('候选指标包含无效数值');
   const expectedCorners = [-spec.width_error_nm, 0, spec.width_error_nm];
-  const group = (run.result.spectra ?? []).filter(s => contractNear(s.width_um, canonicalWidth));
+  const group = (Array.isArray(run.result.spectra) ? run.result.spectra : []).filter(s => contractNear(s.width_um, canonicalWidth));
   const spectra: Spectrum[] = [];
   if (group.length !== 3) reasons.push(`原始角点数量不完整：${group.length} / 3`);
   for (const corner of expectedCorners) {
@@ -168,7 +170,7 @@ export interface ContrastShift {
 /** Locate the largest absolute *paired* shift, but retain its sign for the readout.
  * A missing or shifted sample cannot be replaced by an independent band minimum. */
 export function worstContrastShift(run: Run | undefined, selected: number[] = []): ContrastShift | undefined {
-  if (!run?.spec || !run.result) return;
+  if (!run?.spec || !run.result || !Array.isArray(run.spec.widths_um)) return;
   let worst: ContrastShift | undefined;
   for (const width of run.spec.widths_um) {
     if (selected.length && !selected.includes(width)) continue;
@@ -200,7 +202,7 @@ export interface PairedDifference {
 export function pairedSpectrumDifference(current: Spectrum, baseline: Spectrum, field: SpectrumField = 'er_db'): PairedDifference {
   const reject = (reason: string): PairedDifference => ({ paired: false, reason, points: [], maxAbsDelta: null });
   if (!contractNear(current.width_um, baseline.width_um) || !contractNear(current.corner_nm, baseline.corner_nm)) return reject('名义宽度或工艺角点不同，未计算配对差异。');
-  if (!current.points.length || current.points.length !== baseline.points.length) return reject('光谱采样点数量不同或为空，未计算配对差异。');
+  if (!Array.isArray(current?.points) || !Array.isArray(baseline?.points) || !current.points.length || current.points.length !== baseline.points.length) return reject('光谱采样点数量不同或为空，未计算配对差异。');
   const a = [...current.points].sort((x, y) => x.wavelength_nm - y.wavelength_nm);
   const b = [...baseline.points].sort((x, y) => x.wavelength_nm - y.wavelength_nm);
   const points: PairedDifference['points'] = [];
@@ -259,10 +261,14 @@ export function compareCompatibility(current?: Run, baseline?: Run): ComparisonA
     }
     let matchedPairs: { candidate_id: string; corner_id: string }[] = [];
     if (current.result && baseline.result) {
-      if (current.result.provenance !== baseline.result.provenance) reasons.push('结果来源不同，解析演示、开源数值与 Lumerical 数据不作改善量比较。');
-      if (current.result.validation_status !== baseline.result.validation_status) reasons.push('结果验证状态不同。');
-      const rowsA = current.result.candidate_results ?? [];
-      const rowsB = baseline.result.candidate_results ?? [];
+      const provA = normalizedProvenance(current.result.provenance);
+      const provB = normalizedProvenance(baseline.result.provenance);
+      if (!provA || !provB) reasons.push('至少一项运行缺少结果来源 (provenance)，不作改善量比较。');
+      else if (provA !== provB) reasons.push('结果来源不同，解析演示、开源数值与 Lumerical 数据不作改善量比较。');
+      if (!current.result.validation_status || !baseline.result.validation_status) reasons.push('至少一项运行缺少结果验证状态，不作改善量比较。');
+      else if (current.result.validation_status !== baseline.result.validation_status) reasons.push('结果验证状态不同。');
+      const rowsA = Array.isArray(current.result.candidate_results) ? current.result.candidate_results : [];
+      const rowsB = Array.isArray(baseline.result.candidate_results) ? baseline.result.candidate_results : [];
       const bKey = new Set(rowsB.map(r => `${r.candidate_id}::${r.corner_id}`));
       matchedPairs = rowsA.filter(r => bKey.has(`${r.candidate_id}::${r.corner_id}`)).map(r => ({ candidate_id: r.candidate_id, corner_id: r.corner_id }));
       if (!matchedPairs.length) reasons.push('没有共同的 (candidate_id, corner_id) 试验行，无法配对计算差值。');
@@ -284,8 +290,12 @@ export function compareCompatibility(current?: Run, baseline?: Run): ComparisonA
     if (Object.keys(a.goals).some(key => a.goals[key as keyof Spec['goals']] !== b.goals[key as keyof Spec['goals']])) warnings.push('目标门槛已改变，目标判定需要分别阅读。');
   }
   if (current?.result && baseline?.result) {
-    if (current.result.provenance !== baseline.result.provenance) reasons.push('结果来源不同，解析演示与 Lumerical 数据不作改善量比较。');
-    if (current.result.validation_status !== baseline.result.validation_status) reasons.push('结果验证状态不同。');
+    const provA = normalizedProvenance(current.result.provenance);
+    const provB = normalizedProvenance(baseline.result.provenance);
+    if (!provA || !provB) reasons.push('至少一项运行缺少结果来源 (provenance)，不作改善量比较。');
+    else if (provA !== provB) reasons.push('结果来源不同，解析演示与 Lumerical 数据不作改善量比较。');
+    if (!current.result.validation_status || !baseline.result.validation_status) reasons.push('至少一项运行缺少结果验证状态，不作改善量比较。');
+    else if (current.result.validation_status !== baseline.result.validation_status) reasons.push('结果验证状态不同。');
     if (!matchedWidths.length) reasons.push('没有共同的名义宽度，无法按宽度配对。');
     for (const width of matchedWidths) {
       for (const [label, selectedRun] of [['当前', current], ['基线', baseline]] as const) {
@@ -307,7 +317,7 @@ export function compareSpec(current?: Spec, baseline?: Spec): SpecDifference[] {
       : (s.source_asset_id || 'MZI 参数化');
     const fields: [string, string, (s: Spec) => string][] = [
       ['version', '规范版本 / 模板', s => `v${s.version} · ${s.template}`],
-      ['engine', '求解引擎', s => isSpecV2(s) ? ENGINE_META[s.engine].shortLabel : 'v1 MZI'],
+      ['engine', '求解引擎', s => isSpecV2(s) ? engineShortLabel(s.engine) : 'v1 MZI'],
       ['device_pack', '器件包', s => isSpecV2(s) ? s.device_pack : 'mzi-width-sweep'],
       ['project_source', '工程来源', fmtSource],
       ['wavelength_nm', '波长 / 采样', fmtGrid],
@@ -371,16 +381,16 @@ export interface V2MetricDiffRow {
 
 export function compareV2Metrics(current?: Run, baseline?: Run): V2MetricDiffRow[] {
   const assessment = compareCompatibility(current, baseline);
-  const rowsA = current?.result?.candidate_results ?? [];
-  const rowsB = baseline?.result?.candidate_results ?? [];
+  const rowsA = Array.isArray(current?.result?.candidate_results) ? current.result.candidate_results : [];
+  const rowsB = Array.isArray(baseline?.result?.candidate_results) ? baseline.result.candidate_results : [];
   if (!rowsA.length && !rowsB.length) return [];
   const mapA = new Map(rowsA.map(r => [`${r.candidate_id}::${r.corner_id}`, r]));
   const mapB = new Map(rowsB.map(r => [`${r.candidate_id}::${r.corner_id}`, r]));
   const pairKeys = [...new Set([...mapA.keys(), ...mapB.keys()])];
   const metricKeys = [...new Set([
-    ...(isSpecV2(current?.spec) ? current.spec.goals_v2.map(g => g.metric) : []),
-    ...rowsA.flatMap(r => Object.keys(r.metrics_map)),
-    ...rowsB.flatMap(r => Object.keys(r.metrics_map)),
+    ...(isSpecV2(current?.spec) ? (current.spec.goals_v2 ?? []).map(g => g.metric) : []),
+    ...rowsA.flatMap(r => Object.keys(r.metrics_map ?? {})),
+    ...rowsB.flatMap(r => Object.keys(r.metrics_map ?? {})),
   ])].slice(0, 12);
   const out: V2MetricDiffRow[] = [];
   for (const key of pairKeys) {
@@ -388,8 +398,8 @@ export function compareV2Metrics(current?: Run, baseline?: Run): V2MetricDiffRow
     const a = mapA.get(key);
     const b = mapB.get(key);
     for (const metric of metricKeys) {
-      const va = a && finite(a.metrics_map[metric]) ? a.metrics_map[metric] : null;
-      const vb = b && finite(b.metrics_map[metric]) ? b.metrics_map[metric] : null;
+      const va = finite(a?.metrics_map?.[metric]) ? a!.metrics_map[metric] : null;
+      const vb = finite(b?.metrics_map?.[metric]) ? b!.metrics_map[metric] : null;
       out.push({
         candidate_id,
         corner_id,
@@ -417,7 +427,9 @@ export function numericalObservations(run?: Run, selectedWidths: number[] = []):
   if (run.result.evidence_bundle) {
     const evidence = run.result.evidence_bundle;
     const titles = { supported: '物理门禁：当前证据支持数值筛选', rejected: '物理门禁：否决，不计入达标', inconclusive: '物理门禁：证据不足，待复核' } as const;
-    observations.unshift({ id: 'physics-gates', tone: evidence.verdict === 'supported' ? 'neutral' : 'warning', title: titles[evidence.verdict], detail: evidence.gates.map(g => g.gate_id + '：' + g.status).join('；') + '。证据 SHA‑256：' + evidence.artifact_sha256.slice(0, 12) });
+    const gates = Array.isArray(evidence.gates) ? evidence.gates : [];
+    const sha = typeof evidence.artifact_sha256 === 'string' && evidence.artifact_sha256 ? evidence.artifact_sha256.slice(0, 12) : '无';
+    observations.unshift({ id: 'physics-gates', tone: evidence.verdict === 'supported' ? 'neutral' : 'warning', title: titles[evidence.verdict] ?? '物理门禁：待复核', detail: (gates.length ? gates.map(g => g.gate_id + '：' + g.status).join('；') : '无门禁明细') + '。证据 SHA‑256：' + sha });
   }
   if (!metrics.length || (run.result.physics_status === 'physically_invalid' && !metrics.some(m => m.physics_ok))) return observations;
   const lowER = metrics.reduce((a, b) => a.er_min_db < b.er_min_db ? a : b);
@@ -449,25 +461,25 @@ export function parameterMatrix(run?: Run): MatrixRow[] {
 // ============================================================================
 
 export function availableV2Candidates(run?: Run): string[] {
-  const fromSpec = isSpecV2(run?.spec) ? run.spec.candidates.map(c => c.id) : [];
-  const fromResult = run?.result?.candidate_results?.map(r => r.candidate_id) ?? [];
+  const fromSpec = isSpecV2(run?.spec) && Array.isArray(run.spec.candidates) ? run.spec.candidates.map(c => c.id) : [];
+  const fromResult = Array.isArray(run?.result?.candidate_results) ? run.result.candidate_results.map(r => r.candidate_id) : [];
   return [...new Set([...fromSpec, ...fromResult])];
 }
 
 export function availableV2Corners(run?: Run): string[] {
-  const fromSpec = isSpecV2(run?.spec) ? run.spec.corners.map(c => c.id) : [];
-  const fromResult = run?.result?.candidate_results?.map(r => r.corner_id) ?? [];
+  const fromSpec = isSpecV2(run?.spec) && Array.isArray(run.spec.corners) ? run.spec.corners.map(c => c.id) : [];
+  const fromResult = Array.isArray(run?.result?.candidate_results) ? run.result.candidate_results.map(r => r.corner_id) : [];
   const all = [...new Set([...fromSpec, ...fromResult])];
   return all.sort((a, b) => (a === 'nominal' ? -1 : b === 'nominal' ? 1 : a.localeCompare(b)));
 }
 
 export interface PortPair { port_in: string; port_out: string; label: string }
 export function availablePortPairs(result?: Result): PortPair[] {
-  if (!result?.s_matrix?.length) return [];
+  if (!Array.isArray(result?.s_matrix) || !result.s_matrix.length) return [];
   const seen = new Set<string>();
   const pairs: PortPair[] = [];
   for (const sample of result.s_matrix) {
-    for (const portOut of Object.keys(sample.outputs)) {
+    for (const portOut of Object.keys(sample?.outputs ?? {})) {
       const key = `${sample.port_in}->${portOut}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -500,9 +512,9 @@ export function sMatrixSeries(
   portIn: string,
   portOut: string,
 ): SMatrixPoint[] {
-  if (!result?.s_matrix?.length) return [];
+  if (!Array.isArray(result?.s_matrix) || !result.s_matrix.length) return [];
   const raw = result.s_matrix
-    .filter(s => s.candidate_id === candidateId && s.corner_id === cornerId && s.port_in === portIn && Array.isArray(s.outputs[portOut]) && s.outputs[portOut].length === 2)
+    .filter(s => s?.outputs != null && s.candidate_id === candidateId && s.corner_id === cornerId && s.port_in === portIn && Array.isArray(s.outputs[portOut]) && s.outputs[portOut].length === 2)
     .map(s => {
       const [re, im] = s.outputs[portOut];
       return { wavelength_nm: s.wavelength_nm, real: re, imag: im };
@@ -561,12 +573,12 @@ export function nearestSMatrixPoint(points: readonly SMatrixPoint[], wavelengthN
 }
 
 export function sMatrixPeakColumnPower(result?: Result): number | null {
-  if (!result?.s_matrix?.length) return null;
+  if (!Array.isArray(result?.s_matrix) || !result.s_matrix.length) return null;
   let peak = 0;
   for (const sample of result.s_matrix) {
     let sum = 0;
-    for (const [re, im] of Object.values(sample.outputs)) {
-      if (finite(re) && finite(im)) sum += re * re + im * im;
+    for (const pair of Object.values(sample?.outputs ?? {})) {
+      if (Array.isArray(pair) && pair.length >= 2 && finite(pair[0]) && finite(pair[1])) sum += pair[0] * pair[0] + pair[1] * pair[1];
     }
     if (sum > peak) peak = sum;
   }
@@ -669,12 +681,13 @@ function metricLowerBetter(metric: string, spec?: Spec): boolean {
 
 /** Extract Pareto scatter from persisted v2 candidate_results; invalid rows stay visible but never Pareto-optimal. */
 export function paretoScatter(run?: Run, cornerId = 'nominal', xMetric?: string, yMetric?: string): ParetoData | null {
-  if (!run?.result || !isResultV2(run.result) || !run.result.candidate_results.length) return null;
-  const rows = run.result.candidate_results.filter(r => r.corner_id === cornerId);
-  const pool = rows.length ? rows : run.result.candidate_results;
+  const allRows = Array.isArray(run?.result?.candidate_results) ? run.result.candidate_results : [];
+  if (!run?.result || !isResultV2(run.result) || !allRows.length) return null;
+  const rows = allRows.filter(r => r.corner_id === cornerId);
+  const pool = rows.length ? rows : allRows;
   const metricSet = new Set<string>();
   for (const row of pool) {
-    for (const [k, v] of Object.entries(row.metrics_map)) {
+    for (const [k, v] of Object.entries(row.metrics_map ?? {})) {
       if (finite(v)) metricSet.add(k);
     }
   }
@@ -708,9 +721,10 @@ export function paretoScatter(run?: Run, cornerId = 'nominal', xMetric?: string,
   const runInvalid = run.result.physics_status === 'physically_invalid';
 
   const points: ParetoPoint[] = pool
-    .filter(r => finite(r.metrics_map[xKey]) && finite(r.metrics_map[yKey]))
+    .filter(r => finite(r.metrics_map?.[xKey]) && finite(r.metrics_map?.[yKey]))
     .map(r => {
-      const physically_invalid = runInvalid || r.failed_gates.length > 0;
+      const failedGates = Array.isArray(r.failed_gates) ? r.failed_gates : [];
+      const physically_invalid = runInvalid || failedGates.length > 0;
       return {
         candidate_id: r.candidate_id,
         corner_id: r.corner_id,
@@ -718,7 +732,7 @@ export function paretoScatter(run?: Run, cornerId = 'nominal', xMetric?: string,
         y: r.metrics_map[yKey],
         numeric_passes: r.numeric_passes,
         physically_invalid,
-        failed_gates: r.failed_gates,
+        failed_gates: failedGates,
         pareto: false,
       };
     });
@@ -792,7 +806,7 @@ export function buildTwoTierDiagnosis(run?: Run, events: readonly RunEvent[] = [
   const planEvent = [...events].reverse().find(e => e.type === 'plan_ready');
   const parsed = tryParseAgentDiagnosis(planEvent?.message);
 
-  const allGates = evidence?.gates ?? [];
+  const allGates = Array.isArray(evidence?.gates) ? evidence.gates : [];
   const failedGates = allGates.filter(g => g.status === 'fail');
   const reviewGates = allGates.filter(g => g.status === 'needs_review');
   const setupIssues = [...(parsed?.setup_issues ?? [])];
@@ -808,11 +822,11 @@ export function buildTwoTierDiagnosis(run?: Run, events: readonly RunEvent[] = [
       ? 'Tier-1 基础门禁通过'
       : 'Tier-1 待人工复核（尚未独立验证物理收敛）';
 
-  const workerNotes = result?.diagnosis ?? [];
+  const workerNotes = Array.isArray(result?.diagnosis) ? result.diagnosis : [];
   const bottlenecks = parsed?.bottlenecks ?? [];
   const suggestedEngine = parsed?.engine ?? (isSpecV2(run.spec) ? run.spec.engine : undefined);
 
-  const engineName = isSpecV2(run.spec) ? ENGINE_META[run.spec.engine].shortLabel : 'MZI';
+  const engineName = isSpecV2(run.spec) ? engineShortLabel(run.spec.engine) : 'MZI';
   const packName = isSpecV2(run.spec) ? run.spec.device_pack : 'mzi-width-sweep';
   const artifactsNote = result?.produced_artifacts?.length
     ? ` 可引用已产生产物：${result.produced_artifacts.map(a => `${a.role}(${a.asset_id}${a.sha256 ? ', sha256=' + a.sha256.slice(0, 12) : ''})`).join('；')}。`
@@ -838,7 +852,7 @@ export function buildTwoTierDiagnosis(run?: Run, events: readonly RunEvent[] = [
       allGates,
       setupIssues,
       telemetry: result?.solver_telemetry,
-      artifactSha: evidence?.artifact_sha256,
+      artifactSha: typeof evidence?.artifact_sha256 === 'string' && evidence.artifact_sha256 ? evidence.artifact_sha256 : undefined,
       peakColumnPower: sMatrixPeakColumnPower(result),
     },
     tier2: {

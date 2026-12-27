@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, Bot, Check, ChevronDown, CircleDashed, Cpu, GitBranch, Info, Layers, LoaderCircle, Paperclip, PanelRightClose, Send, SlidersHorizontal, Sparkles, Square, UserRound, X } from 'lucide-react';
 import type { ArtifactRef, Asset, CreateRun, DevicePackID, EngineID, Run, RunEvent, RuntimeStatus, Spec, StackID, WorkerStatus, Workflow } from '../types';
-import { ALL_DEVICE_PACKS, ALL_ENGINES, assetMatchesEngine, DEVICE_PACK_FAMILIES, ENGINE_META, isPending, isSpecV2, runtimeNames, STACK_LABELS, workerSupportsEngine, workflowNames } from '../types';
+import { ALL_DEVICE_PACKS, ALL_ENGINES, assetMatchesEngine, DEVICE_PACK_FAMILIES, ENGINE_META, engineShortLabel, isPending, isSpecV2, normalizedProvenance, runtimeNames, STACK_LABELS, workerSupportsEngine, workflowNames } from '../types';
 import { exampleRequest } from './Dialogs';
 import { formatTime, StatusBadge } from './RunStatus';
 import SpecReview, { PlanSummary } from './SpecReview';
@@ -54,11 +54,14 @@ const eventTitles: Record<string, string> = {
   cancelled: '任务已取消',
 };
 
-function provenanceLabel(provenance: string): string {
-  if (provenance === 'analytic-demo') return '解析演示结果 (analytic-demo)';
-  if (provenance === 'compact-physics-l0') return '紧凑模型 L0 演示';
-  if (provenance === 'l1-fdms-tmm' || provenance === 'open-numerical') return '开源 L1 数值结果';
-  return 'Lumerical 原生结果';
+function provenanceLabel(provenance?: unknown): string {
+  const prov = normalizedProvenance(provenance);
+  if (!prov) return '来源未记录';
+  if (prov === 'analytic-demo') return '解析演示结果 (analytic-demo)';
+  if (prov === 'compact-physics-l0') return '紧凑模型 L0 演示';
+  if (prov === 'l1-fdms-tmm' || prov === 'open-numerical') return '开源 L1 数值结果';
+  if (prov === 'lumerical') return 'Lumerical 原生结果';
+  return `结果来源 (${prov})`;
 }
 
 export interface ComposerSeedPatch {
@@ -363,7 +366,7 @@ export default function PiPanel(props: Props) {
   };
 
   const runBadgeText = run?.spec && isSpecV2(run.spec)
-    ? `${ENGINE_META[run.spec.engine].shortLabel} · ${run.execution_mode === 'demo' ? 'DEMO' : 'NATIVE'}`
+    ? `${engineShortLabel(run.spec.engine)} · ${run.execution_mode === 'demo' ? 'DEMO' : 'NATIVE'}`
     : run?.execution_mode === 'demo' ? 'DEMO' : 'FDTD';
 
   return <aside className="pi-panel" hidden={props.hidden} aria-label="Pi 实验规划与结果解析">
@@ -451,13 +454,13 @@ export default function PiPanel(props: Props) {
                 {run.result.physics_status === 'physically_invalid' ? 'PHYSICALLY INVALID' : run.result.validation_status === 'demo_only' ? 'DEMO ONLY' : 'NEEDS REVIEW'}
               </span>
             </header>
-            <p>{run.result.summary}</p>
+            {run.result.summary && <p>{run.result.summary}</p>}
             <button
               className="button button-small"
               onClick={() => {
                 if (isSpecV2(run.spec)) {
                   props.onIterate(
-                    `基于运行 ${run.id}（${ENGINE_META[run.spec.engine].shortLabel} / ${run.spec.device_pack}）的已归档结果与门禁状态，继续优化候选参数或修正仿真设置，请给出待审计划。`,
+                    `基于运行 ${run.id}（${engineShortLabel(run.spec.engine)} / ${run.spec.device_pack}）的已归档结果与门禁状态，继续优化候选参数或修正仿真设置，请给出待审计划。`,
                     { parent: run, specVersion: '2.0', engine: run.spec.engine, devicePack: run.spec.device_pack, upstreamArtifacts: run.result?.produced_artifacts },
                   );
                 } else {

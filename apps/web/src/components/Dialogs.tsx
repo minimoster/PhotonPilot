@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { BookOpen, Check, Cpu, Download, FileText, FlaskConical, GitCompareArrows, KeyRound, LoaderCircle, Plus, Upload, X } from 'lucide-react';
 import type { Asset, Run, RuntimeStatus, WorkerStatus } from '../types';
-import { ENGINE_META, isSpecV2, isWorkerOnline } from '../types';
+import { ENGINE_META, engineShortLabel, isSpecV2, isWorkerOnline, normalizedProvenance } from '../types';
 import { getToken, setToken } from '../api';
 import { formatBytes, formatTime, StatusBadge } from './RunStatus';
 
@@ -70,10 +70,11 @@ export function CompareDialog({ run, runs, compareID, onSelect, onClose }: { run
     <label className="field">查找实验<input autoFocus value={query} onChange={event => setQuery(event.target.value)} placeholder="实验名称或 ID" /></label>
     <div className="compare-options">
       {candidates.length ? candidates.map(item => {
-        const tag = item.spec && isSpecV2(item.spec) ? `${ENGINE_META[item.spec.engine].shortLabel} · ${item.spec.device_pack}` : 'MZI v1.0';
+        const tag = item.spec && isSpecV2(item.spec) ? `${engineShortLabel(item.spec.engine)} · ${item.spec.device_pack}` : 'MZI v1.0';
+        const resultSummary = item.result ? (normalizedProvenance(item.result.provenance) ?? '来源未记录') : item.spec ? '计划已生成，暂无结果' : '等待计划';
         return <button className={'compare-option' + (compareID === item.id ? ' selected' : '')} key={item.id} onClick={() => { onSelect(item.id); onClose(); }}>
           <GitCompareArrows size={17} />
-          <span><strong>{item.title}</strong><small>{tag} · {formatTime(item.created_at, true)} · {item.result ? item.result.provenance : item.spec ? '计划已生成，暂无结果' : '等待计划'}</small></span>
+          <span><strong>{item.title}</strong><small>{tag} · {formatTime(item.created_at, true)} · {resultSummary}</small></span>
           <StatusBadge status={item.status} />
         </button>;
       }) : <p className="empty-copy">{runs.length > 1 ? '没有匹配的实验。' : '至少需要两次实验。先从当前实验派生一个新版本。'}</p>}

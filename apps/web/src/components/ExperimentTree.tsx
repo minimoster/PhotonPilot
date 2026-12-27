@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Circle, CircleCheck, CircleDashed, FileText, FileChartColumn, FolderOpen, GitBranch, GitCompareArrows, LoaderCircle, Plus, Search, Upload, X } from 'lucide-react';
 import type { Asset, Project, Run } from '../types';
-import { ENGINE_META, isSpecV2, statusNames } from '../types';
+import { engineShortLabel, isSpecV2, statusNames } from '../types';
 import { formatBytes, formatTime } from './RunStatus';
 
 interface Props {
@@ -84,11 +84,11 @@ export default function ExperimentTree(props: Props) {
               <span className="lineage-content">
                 <span className="lineage-title"><strong>{run.title}</strong>{props.compareID === run.id && <GitCompareArrows size={12} />}</span>
                 {run.spec ? (isSpecV2(run.spec) ? <>
-                  <span className="lineage-meta">{ENGINE_META[run.spec.engine].shortLabel} · {run.spec.device_pack}</span>
+                  <span className="lineage-meta">{engineShortLabel(run.spec.engine)} · {run.spec.device_pack}</span>
                   {run.spec.wavelength_nm && <span className="lineage-meta">λ = {run.spec.wavelength_nm.start}–{run.spec.wavelength_nm.stop} nm</span>}
-                  <span className="lineage-meta">{run.spec.candidates.length}×{run.spec.corners.length} = {run.spec.max_trials} 工况</span>
+                  <span className="lineage-meta">{(run.spec.candidates ?? []).length}×{(run.spec.corners ?? []).length} = {run.spec.max_trials} 工况</span>
                 </> : <>
-                  <span className="lineage-meta">w = {run.spec.widths_um.join(' / ')} μm</span>
+                  <span className="lineage-meta">w = {(run.spec.widths_um ?? []).join(' / ')} μm</span>
                   <span className="lineage-meta">λ = {run.spec.wavelength_nm.start}–{run.spec.wavelength_nm.stop} nm</span>
                   <span className="lineage-meta">TE₀ · {run.spec.max_trials} 个工况</span>
                 </>) : <span className="lineage-meta">{statusNames[run.status]} · {run.runtime === 'pi' ? 'Pi' : '离线规划'}</span>}
