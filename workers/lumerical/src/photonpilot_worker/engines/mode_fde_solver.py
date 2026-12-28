@@ -19,7 +19,7 @@ from .runner import run_trials
 from .telemetry import telemetry
 from .thermal_map import read_thermal_mat
 
-from ..guardrails import CATALOG, LIMITS, THERMAL
+from ..guardrails import CATALOG, LIMITS, THERMAL, max_temp_cap_k, resolve_stack
 
 _DN_DT_CORE = {k: v["dn_dt"] for k, v in STACKS.items()}
 _DN_DT_CLAD = THERMAL["dn_dt_clad"]
@@ -147,7 +147,7 @@ def _apply_thermal_map_to_fde(
     """Apply imported HEAT .mat temperature map to MODE FDE metrics (thermo-optic delta_neff, optical P_pi, metal loss)."""
     meta = tmap["metadata"]
     stack_id = spec["project_source"].get("stack_id") or meta.get("stack_id") or "soi_220nm"
-    stack = STACKS.get(stack_id, STACKS["soi_220nm"])
+    stack = resolve_stack(spec) if spec["project_source"].get("stack_id") else STACKS.get(stack_id, STACKS["soi_220nm"])
     t_k = tmap["T_K"]
     core_mask = tmap["core_mask"]
     domain_mask = tmap["domain_mask"]
@@ -180,7 +180,7 @@ def _apply_thermal_map_to_fde(
     n_core = float(stack["n_core_1550"])
     n_clad = float(stack["n_clad_1550"])
     gamma_core = max(0.25, min(0.92, (neff_cold * neff_cold - n_clad * n_clad) / max(0.1, n_core * n_core - n_clad * n_clad)))
-    dn_dt_core = _DN_DT_CORE.get(stack_id, _DN_DT_CORE["custom"])
+    dn_dt_core = float(stack["dn_dt"])
     delta_neff = gamma_core * dn_dt_core * dt_core + (1.0 - gamma_core) * _DN_DT_CLAD * dt_clad
     neff_hot = neff_cold + delta_neff
 
@@ -295,7 +295,7 @@ class ModeFDESolverAdapter:
                 res["thermal_summary"] = {
                     "min_k": round(float(tmap["min_k"]), 4),
                     "max_k": round(float(tmap["max_k"]), 4),
-                    "domain_ok": float(tmap["max_k"]) <= THERMAL["ambient_k"] + LIMITS["max_delta_k"],
+                    "domain_ok": float(tmap["max_k"]) <= max_temp_cap_k(spec),
                 }
             return res
 
@@ -342,6 +342,6 @@ class ModeFDESolverAdapter:
             res["thermal_summary"] = {
                 "min_k": round(float(tmap["min_k"]), 4),
                 "max_k": round(float(tmap["max_k"]), 4),
-                "domain_ok": float(tmap["max_k"]) <= THERMAL["ambient_k"] + LIMITS["max_delta_k"],
+                "domain_ok": float(tmap["max_k"]) <= max_temp_cap_k(spec),
             }
         return res

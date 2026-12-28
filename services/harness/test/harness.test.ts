@@ -162,8 +162,7 @@ test('Pi domain tools require the contract, validate proposals and bound correct
   await assert.rejects(propose.execute('call-2', { ...args, spec: { ...args.spec, max_trials: 30 } }), /out of range/);
   await propose.execute('call-3', args);
   assert.equal(domain.result().runtime, 'pi');
-  await propose.execute('call-4', args);
-  await assert.rejects(propose.execute('call-5', args), /budget exhausted/);
+  await assert.rejects(propose.execute('call-4', args), /budget exhausted/);
 });
 
 const parentEvidence = {

@@ -3,13 +3,30 @@ package controlplane
 import (
 	"bytes"
 	"encoding/json"
-	"maps"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/minimoster/photonpilot/packages/contracts"
 )
+
+func basePDKConfig() *PDKConfig {
+	f := func(k string) *float64 { v := pdk.Limits[k]; return &v }
+	return &PDKConfig{
+		MinWavelengthNM:    f("min_wavelength_nm"),
+		MaxWavelengthNM:    f("max_wavelength_nm"),
+		MinWidthNM:         f("min_width_nm"),
+		MinGapNM:           f("min_gap_nm"),
+		MinRadiusNM:        f("min_radius_nm"),
+		MinFeatureNM:       f("min_feature_nm"),
+		MinPPW:             f("min_ppw"),
+		MinPMLUM:           f("min_pml_um"),
+		MinBoundaryUM:      f("min_boundary_um"),
+		MaxMeshNM:          f("max_mesh_nm"),
+		MinThermalMarginUM: f("min_thermal_margin_um"),
+		MaxDeltaK:          f("max_delta_k"),
+	}
+}
 
 func TestPDKClassC(t *testing.T) {
 	raw, err := os.ReadFile("../../../../packages/contracts/pdk-guardrails.v1.json")
@@ -31,21 +48,119 @@ func TestPDKClassC(t *testing.T) {
 		}
 	}
 	s := universalSpec()
-	ext := maps.Clone(pdk.Limits)
+	ext := basePDKConfig()
 	s.ProjectSource.PDK = ext
-	ext["min_width_nm"] = 450
+	ext.MinWidthNM = ref(450.0)
 	if err := ValidateSpec(s, b); err != nil {
 		t.Fatal(err)
 	}
 	for _, width := range []float64{550, 10} {
-		ext["min_width_nm"] = width
+		ext.MinWidthNM = ref(width)
 		if err := ValidateSpec(s, b); err == nil || !strings.Contains(err.Error(), "GUARDRAIL_REJECTED") {
 			t.Fatal(err)
 		}
 	}
-	delete(ext, "min_width_nm")
+	ext.MinWidthNM = nil
 	if err := ValidateSpec(s, b); err == nil || !strings.Contains(err.Error(), "SCHEMA_ERROR") {
 		t.Fatal(err)
+	}
+}
+
+func TestPDKUnitConversionCustomStackAndDrifts(t *testing.T) {
+	b := Budget{MaxTrials: 3}
+
+	// H2: Same-dimension unit conversion prevents pack-bound bypasses.
+	strip := universalSpec()
+	strip.DevicePack = "strip_waveguide"
+	strip.ProjectSource.BuilderID = "strip"
+	strip.Parameters = []Parameter{{Name: "width", TargetObject: "core", Property: "x span", Unit: "um"}}
+	strip.Candidates = []Candidate{{ID: "a", Values: map[string]float64{"width": 50}}}
+	if err := ValidateSpec(strip, b); err == nil || !strings.Contains(err.Error(), "GUARDRAIL_REJECTED") {
+		t.Fatalf("expected GUARDRAIL_REJECTED for width=50 um, got %v", err)
+	}
+	strip.Candidates[0].Values["width"] = 0.5
+	if err := ValidateSpec(strip, b); err != nil {
+		t.Fatalf("expected valid 0.5 um width, got %v", err)
+	}
+	strip.Parameters[0].Unit = "W"
+	if err := ValidateSpec(strip, b); err == nil || !strings.Contains(err.Error(), "SCHEMA_ERROR") {
+		t.Fatalf("expected SCHEMA_ERROR for width in W, got %v", err)
+	}
+
+	mmi := universalSpec()
+	mmi.DevicePack = "mmi_splitter"
+	mmi.ProjectSource.BuilderID = "mmi_splitter"
+	mmi.Parameters = []Parameter{{Name: "mmi_length", TargetObject: "mmi", Property: "x span", Unit: "µm"}}
+	mmi.Candidates = []Candidate{{ID: "a", Values: map[string]float64{"mmi_length": 999999}}}
+	if err := ValidateSpec(mmi, b); err == nil || !strings.Contains(err.Error(), "GUARDRAIL_REJECTED") {
+		t.Fatalf("expected GUARDRAIL_REJECTED for mmi_length=999999 µm, got %v", err)
+	}
+
+	heat := universalSpec()
+	heat.Engine = "heat"
+	heat.DevicePack = "thermal_phase_shifter"
+	heat.ProjectSource.BuilderID = "tin_top_heater"
+	heat.Parameters = []Parameter{{Name: "heater_power_mw", TargetObject: "heater", Property: "power", Unit: "W"}}
+	heat.Candidates = []Candidate{{ID: "a", Values: map[string]float64{"heater_power_mw": 1000}}}
+	if err := ValidateSpec(heat, b); err == nil || !strings.Contains(err.Error(), "GUARDRAIL_REJECTED") {
+		t.Fatalf("expected GUARDRAIL_REJECTED for heater_power_mw=1000 W, got %v", err)
+	}
+	heat.Candidates[0].Values["heater_power_mw"] = 0.05
+	if err := ValidateSpec(heat, b); err != nil {
+		t.Fatalf("expected valid 0.05 W heater power, got %v", err)
+	}
+	heat.Parameters[0].Unit = "nm"
+	if err := ValidateSpec(heat, b); err == nil || !strings.Contains(err.Error(), "SCHEMA_ERROR") {
+		t.Fatalf("expected SCHEMA_ERROR for heater_power_mw in nm, got %v", err)
+	}
+
+	// M1: Constrained custom PDK stack takes effect when stack_id == "custom".
+	custom := universalSpec()
+	custom.ProjectSource.StackID = "custom"
+	ext := basePDKConfig()
+	ext.Stack = &CustomStack{
+		StackID: "lnoi_300nm", CoreMaterial: "LiNbO3", CladMaterial: "SiO2",
+		CoreThicknessNM: 300, NCore1550: 2.21, NClad1550: 1.444, DNDT: 3.3e-5, EtchNM: ref(150.0),
+	}
+	custom.ProjectSource.PDK = ext
+	custom.GoalsV2 = []GoalV2{{ID: "idx", Metric: "neff", Comparator: "gte", Threshold: 2.0}}
+	if err := ValidateSpec(custom, b); err != nil {
+		t.Fatalf("expected valid custom LNOI stack, got %v", err)
+	}
+	custom.GoalsV2[0].Threshold = 2.5
+	if err := ValidateSpec(custom, b); err == nil || !strings.Contains(err.Error(), "GUARDRAIL_REJECTED") {
+		t.Fatalf("expected custom n_core=2.21 to reject neff>=2.5, got %v", err)
+	}
+	custom.GoalsV2[0].Threshold = 2.0
+	ext.Stack.NCore1550 = 1.4
+	if err := ValidateSpec(custom, b); err == nil || !strings.Contains(err.Error(), "GUARDRAIL_REJECTED") {
+		t.Fatalf("expected GUARDRAIL_REJECTED when n_core <= n_clad, got %v", err)
+	}
+	ext.Stack.NCore1550 = 2.21
+	ext.Stack.EtchNM = ref(400.0)
+	if err := ValidateSpec(custom, b); err == nil || !strings.Contains(err.Error(), "GUARDRAIL_REJECTED") {
+		t.Fatalf("expected GUARDRAIL_REJECTED when etch_nm > core_thickness_nm, got %v", err)
+	}
+	ext.Stack.EtchNM = ref(150.0)
+	custom.ProjectSource.StackID = "soi_220nm"
+	if err := ValidateSpec(custom, b); err == nil || !strings.Contains(err.Error(), "SCHEMA_ERROR") {
+		t.Fatalf("expected SCHEMA_ERROR for custom stack with built-in stack_id, got %v", err)
+	}
+
+	// M3(a) & M3(c): Guardrail priority over bounds & native MMI loss_db metrics.
+	both := universalSpec()
+	both.Parameters[0].Bounds = []float64{400, 600}
+	both.Candidates[0].Values[both.Parameters[0].Name] = 700
+	both.GoalsV2 = []GoalV2{{ID: "idx", Metric: "neff", Comparator: "gte", Threshold: 5}}
+	if err := ValidateSpec(both, b); err == nil || !strings.Contains(err.Error(), "GUARDRAIL_REJECTED") {
+		t.Fatalf("expected GUARDRAIL_REJECTED priority over bounds, got %v", err)
+	}
+	for _, metric := range []string{"modal_IL_max_db", "native_T_EL_max_db"} {
+		loss := universalSpec()
+		loss.GoalsV2 = []GoalV2{{ID: "mmi", Metric: metric, Comparator: "lte", Threshold: -0.1}}
+		if err := ValidateSpec(loss, b); err == nil || !strings.Contains(err.Error(), "GUARDRAIL_REJECTED") {
+			t.Fatalf("expected GUARDRAIL_REJECTED for negative %s, got %v", metric, err)
+		}
 	}
 }
 

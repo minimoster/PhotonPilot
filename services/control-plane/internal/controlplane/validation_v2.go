@@ -269,6 +269,14 @@ func (p *ProjectSource) UnmarshalJSON(data []byte) error {
 	type plain ProjectSource
 	return decodeRecord(data, (*plain)(p), "mode")
 }
+func (p *PDKConfig) UnmarshalJSON(data []byte) error {
+	type plain PDKConfig
+	return decodeRecord(data, (*plain)(p))
+}
+func (c *CustomStack) UnmarshalJSON(data []byte) error {
+	type plain CustomStack
+	return decodeRecord(data, (*plain)(c), "core_material", "clad_material", "core_thickness_nm", "n_core_1550", "n_clad_1550", "dn_dt")
+}
 func (k *SolverSettings) UnmarshalJSON(data []byte) error {
 	type plain SolverSettings
 	return decodeRecord(data, (*plain)(k))

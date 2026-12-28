@@ -41,8 +41,8 @@ export interface ExperimentSpec {
 export interface SpecV2 {
   version:'2.0'; template:'universal-lumerical-v2'; engine:string; device_pack:string;
   max_trials:number; execution_mode:ExecutionMode; source_asset_id?:string;
-  project_source:{mode:string;builder_id?:string;asset_id?:string;stack_id?:string;pdk?:Record<string,number>};
-  parameters:{name:string;bounds:[number,number]}[];
+  project_source:{mode:string;builder_id?:string;asset_id?:string;stack_id?:string;pdk?:Record<string,unknown>};
+  parameters:{name:string;bounds?:[number,number]}[];
   candidates:{id:string;values:Record<string,number>}[];
   corners:{id:string;offsets:Record<string,number>}[];
   goals_v2:{id:string;metric:string;threshold:number;comparator:'lte'|'gte'}[];

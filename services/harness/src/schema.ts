@@ -168,7 +168,7 @@ import type {SpecV2} from './types.js';
 export const v2Schema=JSON.parse(readFileSync(new URL('../../../packages/contracts/experiment.v2.schema.json',import.meta.url),'utf8'));
 export function validateV2(value:unknown,r:PlanRequest,parent=false):SpecV2{
  const s=value as SpecV2 & {wavelength_nm?:{start:number;stop:number;points:number}};
- const invalid=()=>{throw new HarnessError('INVALID_PLAN','Invalid v2 schema, bounds, budget or asset scope')};
+ function invalid():never{throw new HarnessError('INVALID_PLAN','Invalid v2 schema, bounds, budget or asset scope')}
  if(!Check(v2Schema,value))throw new PlanningFailure(report('SCHEMA_ERROR','Invalid v2 schema'));
  const issue=preflight(s);
  if(issue)throw new PlanningFailure(report(issue.code,issue.message));
@@ -184,7 +184,10 @@ export function validateV2(value:unknown,r:PlanRequest,parent=false):SpecV2{
  if(Object.keys(c.values).length!==s.parameters.length)invalid();
  for(const p of s.parameters){
  const x=c.values[p.name];
- if(x===undefined||!Number.isFinite(x)||!p.bounds||s.corners.some(c=>x+(c.offsets[p.name]??0)<p.bounds[0]||x+(c.offsets[p.name]??0)>p.bounds[1]))invalid();
+ if(x===undefined||!Number.isFinite(x))invalid();
+ if(p.bounds!==undefined){
+ if(!Array.isArray(p.bounds)||p.bounds.length!==2||!Number.isFinite(p.bounds[0])||!Number.isFinite(p.bounds[1])||p.bounds[0]>p.bounds[1]||s.corners.some(corner=>x+(corner.offsets[p.name]??0)<p.bounds![0]||x+(corner.offsets[p.name]??0)>p.bounds![1]))invalid();
+ }
  }}
  return structuredClone(s);
 }

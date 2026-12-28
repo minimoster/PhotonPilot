@@ -257,8 +257,24 @@ export class PiAdapter implements PlannerAdapter {
       let violation = false;
       const abort = () => { void session.abort(); };
       signal.addEventListener('abort', abort, { once: true });
+      const proposalTools = new Set(['propose_experiment', 'diagnose_and_propose_next', 'propose_next_experiment']);
+      let pendingAttempts = new Map<string, number>();
       const unsubscribe = session.subscribe((event: any) => {
-        if (event.type === 'tool_execution_end' && domain.corrections.terminal) abort();
+        if (event.type === 'tool_execution_start' && proposalTools.has(event.toolName) && event.toolCallId) {
+          pendingAttempts.set(event.toolCallId, domain.corrections.count);
+        }
+        if (event.type === 'tool_execution_end') {
+          if (proposalTools.has(event.toolName) && event.isError) {
+            const before = event.toolCallId ? pendingAttempts.get(event.toolCallId) : undefined;
+            if (event.toolCallId) pendingAttempts.delete(event.toolCallId);
+            if (before !== undefined && domain.corrections.count === before && !domain.corrections.terminal) {
+              domain.corrections.recordExternalError('Invalid tool arguments');
+            }
+          } else if (event.toolCallId) {
+            pendingAttempts.delete(event.toolCallId);
+          }
+          if (domain.corrections.terminal) abort();
+        }
         if ((event.type === 'tool_execution_start' && (++toolCalls > stepLimit || !toolNames.includes(event.toolName))) || (event.type === 'turn_start' && ++turns > stepLimit)) { violation = true; abort(); }
         if (event.type === 'message_update' && event.assistantMessageEvent?.type === 'text_delta') {
           output += event.assistantMessageEvent.delta;

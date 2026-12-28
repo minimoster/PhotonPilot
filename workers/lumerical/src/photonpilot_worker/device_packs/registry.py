@@ -77,7 +77,7 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
         playbooks=(
             PlaybookRule("loss_db_cm", "gt", 3.0, "Elevated propagation loss", "Widen core width or check sidewall scattering / PML tail"),
             PlaybookRule("te_fraction", "lt", 0.85, "Reduced TE polarization purity (TE/TM hybridization)", "Adjust core aspect ratio (width/height) away from crossing"),
-            PlaybookRule("boundary_tail_fraction", "gt", 1e-3, "Mode field reaches FDE domain boundary", "Expand FDE solver x/z span before trusting neff"),
+            PlaybookRule("boundary_tail_fraction", "gt", CATALOG["mode_tail_limit"], "Mode field reaches FDE domain boundary", "Expand FDE solver x/z span before trusting neff"),
         ),
     ),
     "rib_waveguide": DevicePackSpec(

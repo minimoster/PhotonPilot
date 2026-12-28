@@ -26,7 +26,7 @@ from .session import ENGINES, session
 from .telemetry import telemetry
 from .thermal_map import REQUIRED_COORDINATE_SYSTEM, write_thermal_mat
 
-from ..guardrails import CATALOG, LIMITS, THERMAL
+from ..guardrails import CATALOG, LIMITS, THERMAL, max_temp_cap_k, resolve_stack
 
 AMBIENT_K = THERMAL["ambient_k"]
 HEATER_TEMP_CAP_K = AMBIENT_K + LIMITS["max_delta_k"]
@@ -75,6 +75,7 @@ def _solve_2d_fvm_demo(
     heater_power_mw: float | None,
     builder_id: str | None,
     stack_id: str,
+    dn_dt_override: float | None = None,
     ambient_k: float = AMBIENT_K,
 ) -> dict[str, Any]:
     """Deterministic 2D cell-centred FVM steady-state thermal solve (NumPy direct or pure-Python SOR fallback).
@@ -101,7 +102,7 @@ def _solve_2d_fvm_demo(
     is_doped = builder_id == "doped_si_heater"
     eff_clad = min(cladding_thickness_um, 0.25) if is_doped else cladding_thickness_um
     eff_heater_w = min(heater_width_um, waveguide_width_um + 1.2) if is_doped else heater_width_um
-    dn_dt = DN_DT_BY_STACK.get(stack_id, DN_DT_BY_STACK["custom"])
+    dn_dt = float(dn_dt_override) if dn_dt_override is not None else DN_DT_BY_STACK.get(stack_id, DN_DT_BY_STACK["custom"])
 
     margin = THERMAL["demo_margin_um"] + trench_width_um
     if eff_heater_w / 2 > min(margin, pitch_um - waveguide_width_um / 2):
@@ -313,8 +314,8 @@ def _extract_native_heat(
     if callable(getattr(app, "run", None)):
         app.run()
 
-    stack_id = spec["project_source"].get("stack_id") or "soi_220nm"
-    dn_dt = DN_DT_BY_STACK.get(stack_id, DN_DT_BY_STACK["custom"])
+    stack = resolve_stack(spec)
+    dn_dt = float(stack["dn_dt"])
     wg_w = _param(trial_values, defaults, "waveguide_width_um", "width", fallback=0.5)
     pitch = _param(trial_values, defaults, "pitch_um", "pitch", fallback=10.0)
     trench_w = _param(trial_values, defaults, "trench_width_um", fallback=0.0)
@@ -411,7 +412,7 @@ def _extract_native_heat(
     return out
 
 
-def check_heat_physics_gates(trial_data: dict[str, Any]) -> tuple[bool, list[str]]:
+def check_heat_physics_gates(trial_data: dict[str, Any], *, temp_cap_k: float | None = None) -> tuple[bool, list[str]]:
     """Evaluate HEAT-specific physical safety & domain gates for one trial."""
     issues: list[str] = []
     max_t = float(trial_data["max_t_heater_k"])
@@ -430,9 +431,10 @@ def check_heat_physics_gates(trial_data: dict[str, Any]) -> tuple[bool, list[str
     if issues:
         return False, issues
 
-    if max_t > HEATER_TEMP_CAP_K:
+    cap_k = HEATER_TEMP_CAP_K if temp_cap_k is None else float(temp_cap_k)
+    if max_t > cap_k:
         issues.append(
-            f"HEAT gate failed (heater_temp_cap): peak heater temperature {max_t:.1f} K exceeds {HEATER_TEMP_CAP_K:.0f} K reliability/melting cap."
+            f"HEAT gate failed (heater_temp_cap): peak heater temperature {max_t:.1f} K exceeds {cap_k:.0f} K reliability/melting cap."
         )
     if min_t <= 0.0 or max_t < min_t:
         issues.append(f"HEAT gate failed (kelvin_extrema): invalid temperature range [{min_t:.2f}, {max_t:.2f}] K.")
@@ -490,6 +492,8 @@ class HeatSolverAdapter:
         src = spec["project_source"]
         builder_id = src.get("builder_id")
         stack_id = src.get("stack_id") or "soi_220nm"
+        stack = resolve_stack(spec)
+        temp_cap_k = max_temp_cap_k(spec)
         defaults = {p.name: p.default for p in pack.parameters}
         if builder_id == "tin_top_heater":
             defaults["trench_width_um"] = 0.0
@@ -534,7 +538,7 @@ class HeatSolverAdapter:
                             heater_width=heater_w,
                             cladding_thickness=eff_clad,
                             heater_power_mw=power_mw,
-                            dn_dt=DN_DT_BY_STACK.get(stack_id, DN_DT_BY_STACK["custom"]),
+                            dn_dt=float(stack["dn_dt"]),
                             return_field=True,
                         )
                     )
@@ -555,6 +559,7 @@ class HeatSolverAdapter:
                         heater_power_mw=power_mw,
                         builder_id=builder_id,
                         stack_id=stack_id,
+                        dn_dt_override=float(stack["dn_dt"]),
                     )
                 trial_outputs.append((cid, kid, data))
         else:
@@ -602,7 +607,7 @@ class HeatSolverAdapter:
         mat_source: tuple[str, str, dict[str, Any]] | None = None
 
         for cid, kid, data in trial_outputs:
-            ok_trial, gate_issues = check_heat_physics_gates(data)
+            ok_trial, gate_issues = check_heat_physics_gates(data, temp_cap_k=temp_cap_k)
             all_domain_ok = all_domain_ok and ok_trial
             for note in gate_issues:
                 if note not in seen_diag:

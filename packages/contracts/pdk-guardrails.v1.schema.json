@@ -1,5 +1,102 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "stack": {
+      "type": "object",
+      "required": [
+        "stack_id",
+        "core_material",
+        "clad_material",
+        "upper_material",
+        "core_thickness_nm",
+        "slab_thickness_nm",
+        "sin_thickness_nm",
+        "box_thickness_nm",
+        "clad_thickness_nm",
+        "n_core_1550",
+        "n_clad_1550",
+        "dn_dlambda_um",
+        "base_loss_db_cm",
+        "nominal_width_nm",
+        "dn_dt",
+        "ng_core_1550",
+        "etch_nm"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "stack_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "core_material": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "clad_material": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "upper_material": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "core_thickness_nm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "slab_thickness_nm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "sin_thickness_nm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "box_thickness_nm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "clad_thickness_nm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "n_core_1550": {
+          "type": "number",
+          "exclusiveMinimum": 1
+        },
+        "n_clad_1550": {
+          "type": "number",
+          "exclusiveMinimum": 1
+        },
+        "dn_dlambda_um": {
+          "type": "number"
+        },
+        "base_loss_db_cm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "nominal_width_nm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "dn_dt": {
+          "type": "number"
+        },
+        "ng_core_1550": {
+          "type": "number",
+          "exclusiveMinimum": 1
+        },
+        "etch_nm": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    }
+  },
   "oneOf": [
     {
       "type": "object",
@@ -29,191 +126,15 @@
             "soi_220nm",
             "sin_400nm"
           ],
-          "additionalProperties": false,
+          "additionalProperties": {
+            "$ref": "#/$defs/stack"
+          },
           "properties": {
             "soi_220nm": {
-              "type": "object",
-              "required": [
-                "stack_id",
-                "core_material",
-                "clad_material",
-                "upper_material",
-                "core_thickness_nm",
-                "slab_thickness_nm",
-                "sin_thickness_nm",
-                "box_thickness_nm",
-                "clad_thickness_nm",
-                "n_core_1550",
-                "n_clad_1550",
-                "dn_dlambda_um",
-                "base_loss_db_cm",
-                "nominal_width_nm",
-                "dn_dt",
-                "ng_core_1550",
-                "etch_nm"
-              ],
-              "additionalProperties": false,
-              "properties": {
-                "stack_id": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "core_material": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "clad_material": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "upper_material": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "core_thickness_nm": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "slab_thickness_nm": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "sin_thickness_nm": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "box_thickness_nm": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "clad_thickness_nm": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "n_core_1550": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "n_clad_1550": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "dn_dlambda_um": {
-                  "type": "number"
-                },
-                "base_loss_db_cm": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "nominal_width_nm": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "dn_dt": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "ng_core_1550": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "etch_nm": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                }
-              }
+              "$ref": "#/$defs/stack"
             },
             "sin_400nm": {
-              "type": "object",
-              "required": [
-                "stack_id",
-                "core_material",
-                "clad_material",
-                "upper_material",
-                "core_thickness_nm",
-                "slab_thickness_nm",
-                "sin_thickness_nm",
-                "box_thickness_nm",
-                "clad_thickness_nm",
-                "n_core_1550",
-                "n_clad_1550",
-                "dn_dlambda_um",
-                "base_loss_db_cm",
-                "nominal_width_nm",
-                "dn_dt",
-                "ng_core_1550",
-                "etch_nm"
-              ],
-              "additionalProperties": false,
-              "properties": {
-                "stack_id": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "core_material": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "clad_material": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "upper_material": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "core_thickness_nm": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "slab_thickness_nm": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "sin_thickness_nm": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "box_thickness_nm": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "clad_thickness_nm": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "n_core_1550": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "n_clad_1550": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "dn_dlambda_um": {
-                  "type": "number"
-                },
-                "base_loss_db_cm": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "nominal_width_nm": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "dn_dt": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "ng_core_1550": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "etch_nm": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                }
-              }
+              "$ref": "#/$defs/stack"
             }
           }
         },
@@ -515,8 +436,8 @@
           "properties": {
             "min_width_nm": {
               "type": "array",
-              "minItems": 12,
-              "maxItems": 12,
+              "minItems": 1,
+              "uniqueItems": true,
               "items": {
                 "type": "string",
                 "minLength": 1
@@ -524,8 +445,8 @@
             },
             "min_gap_nm": {
               "type": "array",
-              "minItems": 9,
-              "maxItems": 9,
+              "minItems": 1,
+              "uniqueItems": true,
               "items": {
                 "type": "string",
                 "minLength": 1
@@ -533,8 +454,8 @@
             },
             "min_radius_nm": {
               "type": "array",
-              "minItems": 7,
-              "maxItems": 7,
+              "minItems": 1,
+              "uniqueItems": true,
               "items": {
                 "type": "string",
                 "minLength": 1
@@ -542,8 +463,8 @@
             },
             "min_feature_nm": {
               "type": "array",
-              "minItems": 13,
-              "maxItems": 13,
+              "minItems": 1,
+              "uniqueItems": true,
               "items": {
                 "type": "string",
                 "minLength": 1
@@ -553,8 +474,8 @@
         },
         "passive_ratios": {
           "type": "array",
-          "minItems": 7,
-          "maxItems": 7,
+          "minItems": 1,
+          "uniqueItems": true,
           "items": {
             "type": "string",
             "minLength": 1
@@ -562,8 +483,8 @@
         },
         "loss_db": {
           "type": "array",
-          "minItems": 3,
-          "maxItems": 3,
+          "minItems": 1,
+          "uniqueItems": true,
           "items": {
             "type": "string",
             "minLength": 1
@@ -640,6 +561,86 @@
         "max_delta_k": {
           "type": "number",
           "exclusiveMinimum": 0
+        },
+        "stack": {
+          "type": "object",
+          "required": [
+            "core_material",
+            "clad_material",
+            "core_thickness_nm",
+            "n_core_1550",
+            "n_clad_1550",
+            "dn_dt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "stack_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "core_material": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "clad_material": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "upper_material": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "core_thickness_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "slab_thickness_nm": {
+              "type": "number",
+              "minimum": 0
+            },
+            "box_thickness_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "clad_thickness_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "n_core_1550": {
+              "type": "number",
+              "exclusiveMinimum": 1
+            },
+            "n_clad_1550": {
+              "type": "number",
+              "exclusiveMinimum": 1
+            },
+            "dn_dlambda_um": {
+              "type": "number"
+            },
+            "base_loss_db_cm": {
+              "type": "number",
+              "minimum": 0
+            },
+            "nominal_width_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "dn_dt": {
+              "type": "number"
+            },
+            "ng_core_1550": {
+              "type": "number",
+              "exclusiveMinimum": 1
+            },
+            "etch_nm": {
+              "type": "number",
+              "minimum": 0
+            }
+          }
         }
       }
     }

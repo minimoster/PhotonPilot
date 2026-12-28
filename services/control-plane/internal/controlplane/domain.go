@@ -33,12 +33,45 @@ type Goals struct {
 	MaxDeltaERDB float64 `json:"max_delta_er_db"`
 	MaxILDB      float64 `json:"max_il_db"`
 }
+type CustomStack struct {
+	StackID         string   `json:"stack_id,omitempty"`
+	CoreMaterial    string   `json:"core_material"`
+	CladMaterial    string   `json:"clad_material"`
+	UpperMaterial   string   `json:"upper_material,omitempty"`
+	CoreThicknessNM float64  `json:"core_thickness_nm"`
+	SlabThicknessNM *float64 `json:"slab_thickness_nm,omitempty"`
+	BoxThicknessNM  *float64 `json:"box_thickness_nm,omitempty"`
+	CladThicknessNM *float64 `json:"clad_thickness_nm,omitempty"`
+	NCore1550       float64  `json:"n_core_1550"`
+	NClad1550       float64  `json:"n_clad_1550"`
+	DNDLambdaUM     *float64 `json:"dn_dlambda_um,omitempty"`
+	BaseLossDBCM    *float64 `json:"base_loss_db_cm,omitempty"`
+	NominalWidthNM  *float64 `json:"nominal_width_nm,omitempty"`
+	DNDT            float64  `json:"dn_dt"`
+	NGCore1550      *float64 `json:"ng_core_1550,omitempty"`
+	EtchNM          *float64 `json:"etch_nm,omitempty"`
+}
+type PDKConfig struct {
+	MinWavelengthNM    *float64     `json:"min_wavelength_nm"`
+	MaxWavelengthNM    *float64     `json:"max_wavelength_nm"`
+	MinWidthNM         *float64     `json:"min_width_nm"`
+	MinGapNM           *float64     `json:"min_gap_nm"`
+	MinRadiusNM        *float64     `json:"min_radius_nm"`
+	MinFeatureNM       *float64     `json:"min_feature_nm"`
+	MinPPW             *float64     `json:"min_ppw"`
+	MinPMLUM           *float64     `json:"min_pml_um"`
+	MinBoundaryUM      *float64     `json:"min_boundary_um"`
+	MaxMeshNM          *float64     `json:"max_mesh_nm"`
+	MinThermalMarginUM *float64     `json:"min_thermal_margin_um"`
+	MaxDeltaK          *float64     `json:"max_delta_k"`
+	Stack              *CustomStack `json:"stack,omitempty"`
+}
 type ProjectSource struct {
-	PDK       map[string]float64 `json:"pdk,omitempty"`
-	Mode      string             `json:"mode"`
-	AssetID   string             `json:"asset_id,omitempty"`
-	BuilderID string             `json:"builder_id,omitempty"`
-	StackID   string             `json:"stack_id,omitempty"`
+	PDK       *PDKConfig `json:"pdk,omitempty"`
+	Mode      string     `json:"mode"`
+	AssetID   string     `json:"asset_id,omitempty"`
+	BuilderID string     `json:"builder_id,omitempty"`
+	StackID   string     `json:"stack_id,omitempty"`
 }
 type Parameter struct {
 	Name         string    `json:"name"`

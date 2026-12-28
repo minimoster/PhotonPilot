@@ -10,7 +10,7 @@ from ..guardrails import CATALOG
 from .session import ENGINES, session
 
 ADAPTERS = {}  # Fixed (engine, device_pack, builder_id, stack_id) keys populated by native adapters.
-SCALE = {"nm": 1e-9, "um": 1e-6, "µm": 1e-6, "m": 1, "K": 1, "V": 1, "W": 1,
+SCALE = {"nm": 1e-9, "um": 1e-6, "µm": 1e-6, "μm": 1e-6, "m": 1, "K": 1, "V": 1, "W": 1,
          "mW": 1e-3, "deg": 1, "1": 1, "unitless": 1}
 SETTINGS = {"mesh_accuracy": ("mesh accuracy", 1, CATALOG["mesh_accuracy"][1]),
             "simulation_time_fs": ("simulation time", 1e-15, math.inf),

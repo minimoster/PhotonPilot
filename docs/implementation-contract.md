@@ -207,25 +207,37 @@ Rebuild consumers together on changes. Never query retrieved documents for limit
 Universal v2 accepts an optional `project_source.pdk` object. Copy the catalog's
 entire `limits` object into this field and tighten the required numeric fields.
 For example, to evaluate a site-specific process with a larger minimum line
-width, raise only `min_width_nm`. Save the entire spec with the run. The second
-branch of `pdk-guardrails.v1.schema.json` is the closed extension schema, mirrored
-in the experiment schema and checked by regression. The first branch validates
-the built-in catalog. Missing, extra, nonnumeric or nonpositive fields are
-schema errors. Minima cannot decrease, maxima cannot increase, and the
-wavelength interval must be nonempty. Rejection never clips inputs. This
-extends the selected platform's design rules without registering new native
-adapters, changing material identities, or granting filesystem access.
-Omitted stack and the legacy custom stack keep the SOI reference values.
+width, raise only `min_width_nm`. When `stack_id` is `"custom"`, `project_source.pdk`
+may also include a constrained `stack` object declaring custom material and
+geometry parameters (`core_material`, `clad_material`, `core_thickness_nm > 0`,
+`n_core_1550 > n_clad_1550 > 1`, finite `dn_dt`, plus optional `etch_nm >= 0`,
+`slab_thickness_nm >= 0`, `ng_core_1550 > 1`, etc.); omitting `stack` keeps the
+legacy SOI reference fallback for backward compatibility. Supplying `pdk.stack`
+with a built-in `stack_id` returns `SCHEMA_ERROR`. Save the entire spec with the
+run. The second branch of `pdk-guardrails.v1.schema.json` is the closed extension
+schema, mirrored in the experiment schema and checked by regression. The first
+branch validates the built-in catalog with `$defs.stack` extensible via
+`stacks.additionalProperties` and non-empty unique alias arrays. Missing, extra,
+nonnumeric or nonpositive fields are schema errors. Minima cannot decrease,
+maxima cannot increase, and the wavelength interval must be nonempty. Rejection
+never clips inputs. This extends the selected platform's design rules without
+registering new native adapters or granting filesystem access.
 
 The pack bounds are in the registry units. Each trial includes corner offsets.
-Geometry aliases are converted to nm. Width, radius and gap rules also respect
-the feature minimum. L1 geometry qualification and EIM retain their separate
-ranges. The dispersion interval is the shared L1 overlap used as a conservative
-policy for both stacks. Frey temperature polynomial columns and Malitson pairs
-are used only by the existing Si/silica EIM. SiN uses the existing reference
-index and slope. Group index is the local linear estimate n - lambda dn/dlambda.
-Corner arrays describe reference offsets, never additional automatic trials.
-These are engineering defaults, not calibrated foundry rules.
+Geometry aliases are converted to nm, and known device-pack parameters convert
+compatible same-dimension units (length `nm`/`um`/`µm`/`μm`/`m`, power `mW`/`W`,
+angle `deg`/`rad`, dimensionless `1`/`unitless`, temperature `K`) into the rule
+unit before checking `[min, max]`; incompatible units on known pack parameters
+return `SCHEMA_ERROR`. Width, radius and gap rules also respect the feature
+minimum. Passive loss goal checks cover `il_db`, `il_max_db`,
+`insertion_loss_db`, `modal_il_max_db`, and `native_t_el_max_db`. L1 geometry
+qualification and EIM retain their separate ranges. The dispersion interval is
+the shared L1 overlap used as a conservative policy for both stacks. Frey
+temperature polynomial columns and Malitson pairs are used only by the existing
+Si/silica EIM. SiN uses the existing reference index and slope. Group index is
+the local linear estimate n - lambda dn/dlambda. Corner arrays describe reference
+offsets, never additional automatic trials. These are engineering defaults, not
+calibrated foundry rules.
 
 New optional `solver_settings` fields are declarations for preflight only:
 `mesh_nm`, `ppw`, `pml_um`, `boundary_um`, `thermal_margin_um`, `delta_k`.

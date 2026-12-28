@@ -6,7 +6,7 @@ import json
 import math
 import re
 from typing import Any
-from .guardrails import LIMITS, THERMAL
+from .guardrails import THERMAL, max_temp_cap_k
 
 RUBRIC_V2 = "universal-gates-v2"
 GATE_IDS_V2 = (
@@ -375,7 +375,7 @@ def evaluate_v2(spec: dict[str, Any], result: dict[str, Any]) -> list[dict[str, 
             or not is_finite(max_k)
             or min_k <= 0
             or max_k < min_k
-            or max_k > THERMAL["ambient_k"] + spec.get("project_source", {}).get("pdk", LIMITS)["max_delta_k"]
+            or max_k > max_temp_cap_k(spec)
         ):
             thermal_status = "fail"
     gates.append(

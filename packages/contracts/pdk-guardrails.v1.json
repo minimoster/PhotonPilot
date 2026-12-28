@@ -610,7 +610,9 @@
   "loss_db": [
     "il_db",
     "il_max_db",
-    "insertion_loss_db"
+    "insertion_loss_db",
+    "modal_il_max_db",
+    "native_t_el_max_db"
   ],
   "mode_tail_limit": 0.001
 }

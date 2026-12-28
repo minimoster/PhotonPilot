@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ..device_packs import evaluate_surrogate, ports_for_pack
+from ..guardrails import THERMAL
 from ..physics_gates_v2 import effective_tier, tier_cost
 from .passive_common import (
     build_v2_result,
@@ -209,7 +210,7 @@ def _extract_native_fdtd(app: Any, spec: dict[str, Any], region: str, wavelength
     if higher_order > 0.02:
         extra_diag.append(f"Elevated higher-order mode leakage ({higher_order:.3f}): inspect taper adiabaticity or width.")
 
-    status = "diverged" if diverged else ("not_converged" if truncated or actual_shutoff > 1e-3 else "converged")
+    status = "diverged" if diverged else ("not_converged" if truncated or actual_shutoff > THERMAL["residual_limit"] else "converged")
     return {
         **evidence,
         "ports": ports,

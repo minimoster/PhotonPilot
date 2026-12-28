@@ -7,24 +7,98 @@ export function knowledge() {
 
 const schema = { code: 'SCHEMA_ERROR', message: 'Invalid PDK or experiment fields' };
 const reject = message => ({ code: 'GUARDRAIL_REJECTED', message });
-const scales = new Map([['nm', 1], ['um', 1000], ['µm', 1000], ['m', 1e9]]);
+const dimensions = new Map([
+  ['nm', ['length', 1]],
+  ['um', ['length', 1000]],
+  ['µm', ['length', 1000]],
+  ['μm', ['length', 1000]],
+  ['m', ['length', 1e9]],
+  ['mW', ['power', 1]],
+  ['W', ['power', 1000]],
+  ['deg', ['angle', 1]],
+  ['rad', ['angle', 180 / Math.PI]],
+  ['1', ['dimless', 1]],
+  ['unitless', ['dimless', 1]],
+  ['K', ['temp', 1]],
+]);
+
+function convertUnit(value, fromUnit, toUnit) {
+  if (fromUnit === toUnit) return value;
+  const src = dimensions.get(fromUnit);
+  const dst = dimensions.get(toUnit);
+  if (!src || !dst || src[0] !== dst[0]) return null;
+  return value * (src[1] / dst[1]);
+}
+
+const stackSchema = experiment.properties.project_source.properties.pdk.properties.stack;
+const limitKeys = Object.keys(catalog.limits);
+const stackRequired = new Set(stackSchema.required);
+const stackAllowed = new Set(Object.keys(stackSchema.properties));
+const stackStrings = new Set(['stack_id', 'core_material', 'clad_material', 'upper_material']);
+const stackPositive = new Set(['core_thickness_nm', 'box_thickness_nm', 'clad_thickness_nm', 'nominal_width_nm']);
+const stackNonNeg = new Set(['slab_thickness_nm', 'base_loss_db_cm', 'etch_nm']);
+const stackGtOne = new Set(['n_core_1550', 'n_clad_1550', 'ng_core_1550']);
+
+function validateCustomStack(cs) {
+  if (!cs || typeof cs !== 'object' || Array.isArray(cs)) return schema;
+  for (const key of Object.keys(cs)) {
+    if (!stackAllowed.has(key)) return schema;
+  }
+  for (const key of stackRequired) {
+    if (!Object.hasOwn(cs, key)) return schema;
+  }
+  for (const [key, val] of Object.entries(cs)) {
+    if (stackStrings.has(key)) {
+      if (typeof val !== 'string' || !val.trim() || [...val].length > 160) return schema;
+    } else {
+      if (!Number.isFinite(val)) return schema;
+      if (stackPositive.has(key) && val <= 0) return schema;
+      if (stackNonNeg.has(key) && val < 0) return schema;
+      if (stackGtOne.has(key) && val <= 1) return schema;
+    }
+  }
+  if (cs.n_core_1550 <= cs.n_clad_1550) return reject('stack index contrast');
+  if (cs.etch_nm !== undefined && cs.etch_nm > cs.core_thickness_nm) return reject('stack etch depth');
+  if (cs.slab_thickness_nm !== undefined && cs.slab_thickness_nm >= cs.core_thickness_nm) return reject('stack slab thickness');
+  if (cs.etch_nm !== undefined && cs.slab_thickness_nm !== undefined &&
+      cs.etch_nm + cs.slab_thickness_nm > cs.core_thickness_nm + 1e-9) return reject('stack thickness');
+  if (cs.ng_core_1550 !== undefined && cs.ng_core_1550 < cs.n_clad_1550) return reject('stack group index');
+  return null;
+}
 
 // Shared browser and harness rules. Structural errors are handled by each caller too.
 export function preflight(s) {
   const source = s?.project_source;
   if (!source || !Array.isArray(s.parameters) || !Array.isArray(s.candidates) ||
       !Array.isArray(s.corners) || !Array.isArray(s.goals_v2)) return schema;
-  const stack = source.stack_id === 'custom' || source.stack_id === undefined ? 'soi_220nm' : source.stack_id;
-  if (!Object.hasOwn(catalog.stacks, stack)) return schema;
-  const material = catalog.stacks[stack];
-  const l = source.pdk === undefined ? catalog.limits : source.pdk;
-  if (!l || Object.keys(l).length !== Object.keys(catalog.limits).length) return schema;
-  for (const key of Object.keys(catalog.limits)) {
-    if (!Object.hasOwn(l, key) || !Number.isFinite(l[key]) || l[key] <= 0) return schema;
+  const stackId = source.stack_id === undefined ? 'soi_220nm' : source.stack_id;
+  const isCustom = stackId === 'custom';
+  const baseStack = isCustom ? 'soi_220nm' : stackId;
+  if (!Object.hasOwn(catalog.stacks, baseStack)) return schema;
+  let material = catalog.stacks[baseStack];
+
+  let l = catalog.limits;
+  if (source.pdk !== undefined) {
+    const pdk = source.pdk;
+    if (!pdk || typeof pdk !== 'object' || Array.isArray(pdk)) return schema;
+    const keys = Object.keys(pdk);
+    const hasStack = Object.hasOwn(pdk, 'stack');
+    if (keys.length !== limitKeys.length + (hasStack ? 1 : 0)) return schema;
+    for (const key of limitKeys) {
+      if (!Object.hasOwn(pdk, key) || !Number.isFinite(pdk[key]) || pdk[key] <= 0) return schema;
+    }
+    if (hasStack) {
+      if (!isCustom) return schema;
+      const stackIssue = validateCustomStack(pdk.stack);
+      if (stackIssue) return stackIssue;
+      material = { ...material, ...pdk.stack };
+    }
+    for (const [key, base] of Object.entries(catalog.limits)) {
+      if (key.startsWith('min_') ? pdk[key] < base : pdk[key] > base) return reject('PDK relaxation');
+    }
+    l = pdk;
   }
-  for (const [key, base] of Object.entries(catalog.limits)) {
-    if (key.startsWith('min_') ? l[key] < base : l[key] > base) return reject('PDK relaxation');
-  }
+
   const w = s.wavelength_nm;
   if (l.min_wavelength_nm > l.max_wavelength_nm ||
       w && (w.start < l.min_wavelength_nm || w.stop > l.max_wavelength_nm)) return reject('dispersion');
@@ -49,10 +123,15 @@ export function preflight(s) {
       if (!Number.isFinite(x)) return schema;
       for (const [key, names] of Object.entries(catalog.geometry)) {
         if (!names.includes(p.name)) continue;
-        if (!scales.has(p.unit)) return schema;
-        if (x * scales.get(p.unit) < Math.max(l[key], l.min_feature_nm)) return reject(key);
+        const nm = convertUnit(x, p.unit, 'nm');
+        if (nm === null) return schema;
+        if (nm < Math.max(l[key], l.min_feature_nm)) return reject(key);
       }
-      if (rule && rule.unit === p.unit && (x < rule.min || x > rule.max)) return reject('device bounds');
+      if (rule) {
+        const converted = convertUnit(x, p.unit, rule.unit);
+        if (converted === null) return schema;
+        if (converted < rule.min || converted > rule.max) return reject('device bounds');
+      }
     }
   }
   for (const g of s.goals_v2) {

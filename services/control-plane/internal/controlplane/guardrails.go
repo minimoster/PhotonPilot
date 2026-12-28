@@ -3,6 +3,7 @@ package controlplane
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -34,33 +35,136 @@ var pdk = func() catalog {
 	return data
 }()
 
+type unitDim struct {
+	kind   string
+	factor float64
+}
+
+var unitDims = map[string]unitDim{
+	"nm":       {"length", 1},
+	"um":       {"length", 1000},
+	"µm":       {"length", 1000},
+	"μm":       {"length", 1000},
+	"m":        {"length", 1e9},
+	"mW":       {"power", 1},
+	"W":        {"power", 1000},
+	"deg":      {"angle", 1},
+	"rad":      {"angle", 180 / math.Pi},
+	"1":        {"dimless", 1},
+	"unitless": {"dimless", 1},
+	"K":        {"temp", 1},
+}
+
+func convertUnit(value float64, fromUnit, toUnit string) (float64, bool) {
+	if fromUnit == toUnit {
+		return value, true
+	}
+	src, ok1 := unitDims[fromUnit]
+	dst, ok2 := unitDims[toUnit]
+	if !ok1 || !ok2 || src.kind != dst.kind {
+		return 0, false
+	}
+	return value * (src.factor / dst.factor), true
+}
+
+func (c *PDKConfig) limitsMap() (map[string]float64, error) {
+	fields := map[string]*float64{
+		"min_wavelength_nm":     c.MinWavelengthNM,
+		"max_wavelength_nm":     c.MaxWavelengthNM,
+		"min_width_nm":          c.MinWidthNM,
+		"min_gap_nm":            c.MinGapNM,
+		"min_radius_nm":         c.MinRadiusNM,
+		"min_feature_nm":        c.MinFeatureNM,
+		"min_ppw":               c.MinPPW,
+		"min_pml_um":            c.MinPMLUM,
+		"min_boundary_um":       c.MinBoundaryUM,
+		"max_mesh_nm":           c.MaxMeshNM,
+		"min_thermal_margin_um": c.MinThermalMarginUM,
+		"max_delta_k":           c.MaxDeltaK,
+	}
+	out := make(map[string]float64, len(fields))
+	for k, ptr := range fields {
+		if ptr == nil {
+			return nil, fmt.Errorf("SCHEMA_ERROR: incomplete PDK")
+		}
+		if !finite(*ptr) || *ptr <= 0 {
+			return nil, fmt.Errorf("SCHEMA_ERROR: invalid PDK field")
+		}
+		out[k] = *ptr
+	}
+	return out, nil
+}
+
+func validateCustomStack(cs *CustomStack) error {
+	if !validText(cs.CoreMaterial) || !validText(cs.CladMaterial) ||
+		(cs.StackID != "" && !validText(cs.StackID)) || (cs.UpperMaterial != "" && !validText(cs.UpperMaterial)) {
+		return fmt.Errorf("SCHEMA_ERROR: invalid custom stack text")
+	}
+	if !finite(cs.CoreThicknessNM) || cs.CoreThicknessNM <= 0 ||
+		!finite(cs.NCore1550) || cs.NCore1550 <= 1 ||
+		!finite(cs.NClad1550) || cs.NClad1550 <= 1 ||
+		!finite(cs.DNDT) {
+		return fmt.Errorf("SCHEMA_ERROR: invalid custom stack numbers")
+	}
+	if cs.SlabThicknessNM != nil && (!finite(*cs.SlabThicknessNM) || *cs.SlabThicknessNM < 0) ||
+		cs.BoxThicknessNM != nil && (!finite(*cs.BoxThicknessNM) || *cs.BoxThicknessNM <= 0) ||
+		cs.CladThicknessNM != nil && (!finite(*cs.CladThicknessNM) || *cs.CladThicknessNM <= 0) ||
+		cs.DNDLambdaUM != nil && !finite(*cs.DNDLambdaUM) ||
+		cs.BaseLossDBCM != nil && (!finite(*cs.BaseLossDBCM) || *cs.BaseLossDBCM < 0) ||
+		cs.NominalWidthNM != nil && (!finite(*cs.NominalWidthNM) || *cs.NominalWidthNM <= 0) ||
+		cs.NGCore1550 != nil && (!finite(*cs.NGCore1550) || *cs.NGCore1550 <= 1) ||
+		cs.EtchNM != nil && (!finite(*cs.EtchNM) || *cs.EtchNM < 0) {
+		return fmt.Errorf("SCHEMA_ERROR: invalid custom stack optional field")
+	}
+	if cs.NCore1550 <= cs.NClad1550 {
+		return rejectPDK("stack index contrast")
+	}
+	if cs.EtchNM != nil && *cs.EtchNM > cs.CoreThicknessNM {
+		return rejectPDK("stack etch depth")
+	}
+	if cs.SlabThicknessNM != nil && *cs.SlabThicknessNM >= cs.CoreThicknessNM {
+		return rejectPDK("stack slab thickness")
+	}
+	if cs.EtchNM != nil && cs.SlabThicknessNM != nil && *cs.EtchNM+*cs.SlabThicknessNM > cs.CoreThicknessNM+1e-9 {
+		return rejectPDK("stack thickness")
+	}
+	if cs.NGCore1550 != nil && *cs.NGCore1550 < cs.NClad1550 {
+		return rejectPDK("stack group index")
+	}
+	return nil
+}
+
 func rejectPDK(rule string) error { return fmt.Errorf("GUARDRAIL_REJECTED: %s", rule) }
 
 func validateGuardrails(s Spec) error {
 	l := pdk.Limits
-	if ext := s.ProjectSource.PDK; ext != nil {
-		if len(ext) != len(l) {
-			return fmt.Errorf("SCHEMA_ERROR: incomplete PDK")
-		}
-		for k := range l {
-			x := ext[k]
-			if !finite(x) || x <= 0 {
-				return fmt.Errorf("SCHEMA_ERROR: invalid PDK field")
-			}
-		}
-		for k, b := range l {
-			x := ext[k]
-			if strings.HasPrefix(k, "max_") && x > b || strings.HasPrefix(k, "min_") && x < b {
-				return rejectPDK("PDK relaxation")
-			}
-		}
-		l = ext
-	}
 	stack := pdk.Stacks[s.ProjectSource.StackID]
 	if stack == nil {
 		stack = pdk.Stacks["soi_220nm"]
 	}
-	n := stack.Core
+	nCore, nClad := stack.Core, stack.Clad
+	if ext := s.ProjectSource.PDK; ext != nil {
+		mapped, err := ext.limitsMap()
+		if err != nil {
+			return err
+		}
+		if ext.Stack != nil {
+			if s.ProjectSource.StackID != "custom" {
+				return fmt.Errorf("SCHEMA_ERROR: custom stack requires stack_id custom")
+			}
+			if err := validateCustomStack(ext.Stack); err != nil {
+				return err
+			}
+			nCore, nClad = ext.Stack.NCore1550, ext.Stack.NClad1550
+		}
+		for k, b := range l {
+			x := mapped[k]
+			if strings.HasPrefix(k, "max_") && x > b || strings.HasPrefix(k, "min_") && x < b {
+				return rejectPDK("PDK relaxation")
+			}
+		}
+		l = mapped
+	}
 	w := s.WavelengthNM
 	if l["min_wavelength_nm"] > l["max_wavelength_nm"] || w.Points > 0 && (w.Start < l["min_wavelength_nm"] || w.Stop > l["max_wavelength_nm"]) {
 		return rejectPDK("dispersion")
@@ -73,13 +177,13 @@ func validateGuardrails(s Spec) error {
 		if k.PPW != nil {
 			ppw = *k.PPW
 		}
-		if !finite(ppw) || ppw < l["min_ppw"] || k.MeshNM != nil && (!finite(*k.MeshNM) || *k.MeshNM <= 0 || *k.MeshNM > l["max_mesh_nm"] || w.Points > 0 && *k.MeshNM*n*ppw > w.Start) {
+		if !finite(ppw) || ppw < l["min_ppw"] || k.MeshNM != nil && (!finite(*k.MeshNM) || *k.MeshNM <= 0 || *k.MeshNM > l["max_mesh_nm"] || w.Points > 0 && *k.MeshNM*nCore*ppw > w.Start) {
 			return rejectPDK("mesh resolution")
 		}
-		if k.PML != nil && *k.PML < l["min_pml_um"] || k.Boundary != nil && *k.Boundary < l["min_boundary_um"] {
+		if k.PML != nil && (!finite(*k.PML) || *k.PML < l["min_pml_um"]) || k.Boundary != nil && (!finite(*k.Boundary) || *k.Boundary < l["min_boundary_um"]) {
 			return rejectPDK("boundary")
 		}
-		if k.Thermal != nil && *k.Thermal < l["min_thermal_margin_um"] || k.DeltaK != nil && !within(*k.DeltaK, 0, l["max_delta_k"]) {
+		if k.Thermal != nil && (!finite(*k.Thermal) || *k.Thermal < l["min_thermal_margin_um"]) || k.DeltaK != nil && !within(*k.DeltaK, 0, l["max_delta_k"]) {
 			return rejectPDK("thermal safety")
 		}
 	}
@@ -91,15 +195,26 @@ func validateGuardrails(s Spec) error {
 				minimum = max(l[key], l["min_feature_nm"])
 			}
 		}
-		scale := map[string]float64{"nm": 1, "um": 1000, "µm": 1000, "m": 1e9}[p.Unit]
-		if minimum > 0 && scale == 0 {
-			return fmt.Errorf("SCHEMA_ERROR: geometry unit")
-		}
 		for _, row := range s.Candidates {
 			for _, corner := range s.Corners {
 				x := row.Values[p.Name] + corner.Offsets[p.Name]
-				if minimum > 0 && x*scale < minimum || known && p.Unit == rule.Unit && !within(x, rule.Min, rule.Max) {
-					return rejectPDK("device geometry or bounds")
+				if minimum > 0 {
+					nm, ok := convertUnit(x, p.Unit, "nm")
+					if !ok {
+						return fmt.Errorf("SCHEMA_ERROR: geometry unit")
+					}
+					if nm < minimum {
+						return rejectPDK("device geometry or bounds")
+					}
+				}
+				if known {
+					converted, ok := convertUnit(x, p.Unit, rule.Unit)
+					if !ok {
+						return fmt.Errorf("SCHEMA_ERROR: incompatible unit for %s", p.Name)
+					}
+					if !within(converted, rule.Min, rule.Max) {
+						return rejectPDK("device geometry or bounds")
+					}
 				}
 			}
 		}
@@ -109,7 +224,7 @@ func validateGuardrails(s Spec) error {
 		if slices.Contains(pdk.Ratios, m) && (lower && x > 1 || !lower && x < 0) || slices.Contains(pdk.Loss, m) && !lower && x < 0 {
 			return rejectPDK("passivity")
 		}
-		if (m == "neff" || m == "n_eff") && (lower && x > n || !lower && x < stack.Clad) {
+		if (m == "neff" || m == "n_eff") && (lower && x > nCore || !lower && x < nClad) {
 			return rejectPDK("guided index")
 		}
 	}

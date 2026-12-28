@@ -24,6 +24,57 @@ ACTIONS = {
     "DRC_VIOLATION": ("rejected", "review_layout", "Inspect layout rules"),
 }
 
+DIMENSIONS = {
+    "nm": ("length", 1.0),
+    "um": ("length", 1000.0),
+    "µm": ("length", 1000.0),
+    "μm": ("length", 1000.0),
+    "m": ("length", 1e9),
+    "mW": ("power", 1.0),
+    "W": ("power", 1000.0),
+    "deg": ("angle", 1.0),
+    "rad": ("angle", 180.0 / math.pi),
+    "1": ("dimless", 1.0),
+    "unitless": ("dimless", 1.0),
+    "K": ("temp", 1.0),
+}
+
+
+def convert_unit(value, from_unit, to_unit):
+    if from_unit == to_unit:
+        return float(value)
+    src = DIMENSIONS.get(from_unit)
+    dst = DIMENSIONS.get(to_unit)
+    if src is None or dst is None or src[0] != dst[0]:
+        raise ValueError(f"Incompatible unit {from_unit!r} for rule unit {to_unit!r}")
+    return float(value) * (src[1] / dst[1])
+
+
+def resolve_stack(spec):
+    source = (spec or {}).get("project_source") or {}
+    stack_id = source.get("stack_id") or "soi_220nm"
+    base = dict(STACKS.get(stack_id, STACKS["soi_220nm"]))
+    pdk = source.get("pdk")
+    if stack_id == "custom" and isinstance(pdk, dict) and isinstance(pdk.get("stack"), dict):
+        custom = pdk["stack"]
+        base.update(custom)
+        if "ng_core_1550" not in custom:
+            base["ng_core_1550"] = base["n_core_1550"] - 1.55 * base["dn_dlambda_um"]
+        if "etch_nm" not in custom and "slab_thickness_nm" in custom:
+            base["etch_nm"] = max(0.0, base["core_thickness_nm"] - base["slab_thickness_nm"])
+    return base
+
+
+def max_temp_cap_k(spec):
+    pdk = ((spec or {}).get("project_source") or {}).get("pdk")
+    delta_k = pdk["max_delta_k"] if isinstance(pdk, dict) and "max_delta_k" in pdk else LIMITS["max_delta_k"]
+    return float(THERMAL["ambient_k"]) + float(delta_k)
+
+
+def _clip(text, fallback="Error"):
+    s = str(text).strip() if text is not None else ""
+    return (s or fallback)[:300]
+
 
 def diagnosis(code, message, *, attempt=1, violations=None, elapsed_s=0):
     status, action, hint = ACTIONS[code]
@@ -31,18 +82,40 @@ def diagnosis(code, message, *, attempt=1, violations=None, elapsed_s=0):
         raise ValueError("Missing layout violations")
     if attempt >= 3:
         action, hint = "human_review", "Request human review"
+    clipped_violations = [
+        dict(rule=_clip(v["rule"], "rule"), count=v["count"], summary=_clip(v["summary"], "violation"))
+        for v in (violations or [])
+    ]
     return dict(status=status, suggested_action=hint, elapsed_s=elapsed_s,
-                diagnostic=dict(code=code, layer="worker", message=message, attempt=min(3, attempt),
+                diagnostic=dict(code=code, layer="worker", message=_clip(message), attempt=min(3, attempt),
                                 k_max=3, retryable=action in ("correct_schema", "review_physics"),
-                                recommended_action=action, violations=violations or []))
+                                recommended_action=action, violations=clipped_violations))
 
 
 def violation(spec):
     source = spec["project_source"]
-    stack = STACKS[source.get("stack_id", "soi_220nm")]
-    limits = source.get("pdk", LIMITS)
-    for key, value in limits.items():
-        if (value > LIMITS[key] if key.startswith("max_") else value < LIMITS[key]):
+    stack_id = source.get("stack_id", "soi_220nm")
+    pdk = source.get("pdk")
+    if isinstance(pdk, dict) and "stack" in pdk:
+        if stack_id != "custom":
+            raise ValueError("Custom stack requires stack_id 'custom'")
+        cs = pdk["stack"]
+        if cs["n_core_1550"] <= cs["n_clad_1550"]:
+            return "stack index contrast"
+        if "etch_nm" in cs and cs["etch_nm"] > cs["core_thickness_nm"]:
+            return "stack etch depth"
+        if "slab_thickness_nm" in cs and cs["slab_thickness_nm"] >= cs["core_thickness_nm"]:
+            return "stack slab thickness"
+        if ("etch_nm" in cs and "slab_thickness_nm" in cs and
+                cs["etch_nm"] + cs["slab_thickness_nm"] > cs["core_thickness_nm"] + 1e-9):
+            return "stack thickness"
+        if "ng_core_1550" in cs and cs["ng_core_1550"] < cs["n_clad_1550"]:
+            return "stack group index"
+    stack = resolve_stack(spec)
+    limits = pdk if isinstance(pdk, dict) else LIMITS
+    for key, base in LIMITS.items():
+        value = limits[key]
+        if (value > base if key.startswith("max_") else value < base):
             return "PDK relaxation"
     if limits["min_wavelength_nm"] > limits["max_wavelength_nm"]:
         return "PDK band"
@@ -74,13 +147,13 @@ def violation(spec):
                     raise ValueError("Nonfinite trial")
                 for key, names in CATALOG["geometry"].items():
                     if name in names:
-                        scale = {"nm": 1, "um": 1000, "µm": 1000, "m": 1e9}[unit]
-                        if x * scale < max(limits[key], limits["min_feature_nm"]):
+                        nm = convert_unit(x, unit, "nm")
+                        if nm < max(limits[key], limits["min_feature_nm"]):
                             return key
-                if rule and unit == rule["unit"] and not rule["min"] <= x <= rule["max"]:
-                    return "device bounds"
-                if "bounds" in p and not p["bounds"][0] <= x <= p["bounds"][1]:
-                    raise ValueError("Trial outside declared bounds")
+                if rule:
+                    converted = convert_unit(x, unit, rule["unit"])
+                    if not rule["min"] <= converted <= rule["max"]:
+                        return "device bounds"
     for goal in spec["goals_v2"]:
         metric, target = goal["metric"].lower(), goal["threshold"]
         lower = goal["comparator"] == "gte"
@@ -115,8 +188,20 @@ def preflight_guardrails(spec):
                     for c in spec["corners"])):
             raise ValueError("Invalid trial matrix")
         issue = violation(spec)
+        if issue:
+            return diagnosis("GUARDRAIL_REJECTED", issue, elapsed_s=monotonic() - start)
+        for p in spec["parameters"]:
+            if "bounds" not in p:
+                continue
+            lo, hi = p["bounds"]
+            if lo > hi:
+                raise ValueError("Invalid parameter bounds")
+            name = p["name"]
+            for row in spec["candidates"]:
+                for corner in spec["corners"]:
+                    x = row["values"][name] + corner["offsets"].get(name, 0)
+                    if not lo <= x <= hi:
+                        raise ValueError("Trial outside declared bounds")
     except (ValueError, KeyError, TypeError, OverflowError):
         return diagnosis("SCHEMA_ERROR", "Invalid experiment or PDK", elapsed_s=monotonic() - start)
-    if issue:
-        return diagnosis("GUARDRAIL_REJECTED", issue, elapsed_s=monotonic() - start)
     return dict(status="ok", elapsed_s=monotonic() - start)

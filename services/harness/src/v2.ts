@@ -11,6 +11,7 @@ type Pack = {
     supported_stacks: string[];
 };
 const closed = { additionalProperties: false };
+const looseObject = Type.Object({}, { additionalProperties: true });
 const empty = Type.Object({}, closed);
 const text = Type.String({ minLength: 1, maxLength: 800 });
 const diagnosis = Type.Object({
@@ -45,21 +46,24 @@ export async function createV2Tools(r: PlanRequest, signal: AbortSignal) {
     function submit(spec: SpecV2, summary: string) {
         const s = validateV2(spec, r);
         const p = packs[s.device_pack];
-        if (!p?.supported_engines.includes(s.engine) || (s.project_source.builder_id && !p.builder_ids.includes(s.project_source.builder_id)) || (s.project_source.stack_id && !p.supported_stacks.includes(s.project_source.stack_id)))
+        const customStackOk = s.project_source.stack_id === 'custom' && Boolean(s.project_source.pdk?.stack);
+        if (!p?.supported_engines.includes(s.engine) || (s.project_source.builder_id && !p.builder_ids.includes(s.project_source.builder_id)) || (s.project_source.stack_id && !p.supported_stacks.includes(s.project_source.stack_id) && !customStackOk))
             reject('Unsupported engine, stack or builder');
         accepted = { runtime: r.runtime, spec: s, summary };
         return { accepted: true, require_review: true, planned_trials: s.max_trials };
     }
-    function tool(name: string, description: string, parameters: TSchema, fn: (a: any) => unknown) {
+    function tool(name: string, description: string, strictSchema: TSchema, fn: (a: any) => unknown) {
+        const isProposal = name === 'propose_experiment' || name === 'diagnose_and_propose_next';
+        // Expose a loose object shell on proposal tools so Pi SDK passes malformed arguments into Corrections.run().
+        const parameters = isProposal ? looseObject : strictSchema;
         return { name, label: name, description, parameters, executionMode: 'sequential' as const, execute: async (_id: string, a: unknown) => {
                 signal.throwIfAborted();
                 const invoke = async () => {
-                    if (!Check(parameters, a) || accepted || (!read && name !== 'read_simulation_contract'))
+                    if (!Check(strictSchema, a) || accepted || (!read && name !== 'read_simulation_contract'))
                         reject('Read contract first and supply typed arguments');
                     return { content: [{ type: 'text' as const, text: JSON.stringify(await fn(a)) }], details: {} };
                 };
-                return name === 'propose_experiment' || name === 'diagnose_and_propose_next'
-                    ? corrections.run(invoke) : invoke();
+                return isProposal ? corrections.run(invoke) : invoke();
             } };
     }
     const tools = [
@@ -80,7 +84,7 @@ export async function createV2Tools(r: PlanRequest, signal: AbortSignal) {
             checked = true;
             return { gates, faults, ...(faults.length || gates.length ?
                 report('PHYSICS_ANOMALY','Inspect failed parent gates') : {}) };
-        }), tool('diagnose_and_propose_next', 'Submit setup repair or a testable physical hypothesis citing parent ID and metric=value', Type.Object({ diagnosis }, closed), async ({ diagnosis: d }) => {
+        }), tool('diagnose_and_propose_next', 'Submit {diagnosis} setup repair or testable physical hypothesis citing parent ID and metric=value; validated strictly against contract', Type.Object({ diagnosis }, closed), async ({ diagnosis: d }) => {
             if (!checked || d.parent_run_id !== parent.run_id)
                 reject('Read direct parent and gates first');
             const spec = structuredClone(frozen);
@@ -104,6 +108,7 @@ export async function createV2Tools(r: PlanRequest, signal: AbortSignal) {
                         return { values: c.values, metrics, failed_gates: rows.flatMap(x => x.failed_gates), engine: frozen.engine };
                     });
                     const parameters = spec.parameters.map(p => {
+                        if (!p.bounds) reject('Declared parameter bounds are required for parameter tuning');
                         const offsets = spec.corners.map(c => c.offsets[p.name] ?? 0);
                         return { ...p, bounds: [p.bounds[0] - Math.min(...offsets), p.bounds[1] - Math.max(...offsets)] };
                     });
@@ -124,7 +129,7 @@ export async function createV2Tools(r: PlanRequest, signal: AbortSignal) {
         }));
     }
     else
-        tools.push(tool('propose_experiment', 'Submit complete v2 proposal', Type.Object({ summary: text, spec: Type.Unsafe(v2Schema) }, closed), a => submit(a.spec, a.summary)));
+        tools.push(tool('propose_experiment', 'Submit complete v2 proposal as {summary: string, spec: SpecV2}; validated strictly against contract and PDK guardrails', Type.Object({ summary: text, spec: Type.Unsafe(v2Schema) }, closed), a => submit(a.spec, a.summary)));
     return { tools, corrections, result: () => {
         if (corrections.terminal) throw corrections.terminal;
         return accepted ?? reject('No accepted v2 proposal');

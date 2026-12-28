@@ -549,8 +549,8 @@ func reviewPhysicsV2(r *Result, s Spec, sourceSHA string) error {
 	}
 	add("mode_or_boundary_integrity", mode, nil, nil, "Positive effective index and normalized overlap")
 	maxRise := pdk.Limits["max_delta_k"]
-	if s.ProjectSource != nil && s.ProjectSource.PDK != nil {
-		maxRise = s.ProjectSource.PDK["max_delta_k"]
+	if s.ProjectSource != nil && s.ProjectSource.PDK != nil && s.ProjectSource.PDK.MaxDeltaK != nil {
+		maxRise = *s.ProjectSource.PDK.MaxDeltaK
 	}
 	thermal := "skipped"
 	if s.Engine == "heat" {

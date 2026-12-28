@@ -10,6 +10,7 @@ import cmath
 import math
 from typing import Any
 
+from ..guardrails import resolve_stack
 from .registry import STACKS, get_pack, ports_for_pack
 
 _EPS = 1e-12
@@ -96,7 +97,7 @@ def evaluate_surrogate(
     src = spec["project_source"]
     builder_id = src.get("builder_id")
     stack_id = src.get("stack_id") or "soi_220nm"
-    stack = STACKS.get(stack_id, STACKS["soi_220nm"])
+    stack = resolve_stack(spec)
     defaults = {p.name: p.default for p in pack.parameters}
     if "width" in defaults and stack_id == "sin_400nm" and pack_id in ("strip_waveguide", "rib_waveguide", "waveguide_bend", "y_branch", "directional_coupler", "bragg_grating"):
         defaults["width"] = stack["nominal_width_nm"]

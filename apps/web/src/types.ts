@@ -21,7 +21,7 @@ export interface ProjectSource {
   asset_id?: string;
   builder_id?: string;
   stack_id?: StackID;
-  pdk?: Record<string, number>;
+  pdk?: Record<string, number | Record<string, unknown>>;
 }
 export interface ParameterDef {
   name: string;
