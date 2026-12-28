@@ -1,11 +1,15 @@
 import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { existsSync, readFileSync } from 'node:fs';
-import { chmod, mkdir, open, rename, unlink } from 'node:fs/promises';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
+import { chmod, lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
+import * as http from 'node:http';
+import * as https from 'node:https';
 import { isIP } from 'node:net';
-import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, posix as pathPosix, resolve, win32 as pathWin32 } from 'node:path';
+import { Readable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 import { HarnessError } from './types.js';
 import type { Env } from './types.js';
 import { enabled } from './adapters/common.js';
@@ -24,6 +28,7 @@ export const MAX_BASE_URL_CHARS = 2048;
 export const MAX_BASE_URL_BYTES = 2048;
 export const MAX_MODEL_CHARS = 256;
 export const MAX_MODEL_BYTES = 1024;
+export const MIN_API_KEY_CHARS = 4;
 export const MAX_API_KEY_CHARS = 4096;
 export const MAX_API_KEY_BYTES = 4096;
 
@@ -81,7 +86,7 @@ export interface WindowsAclExecResult {
 
 export interface WindowsAclRunner {
   platform?: NodeJS.Platform;
-  exec: (command: string, args: string[]) => WindowsAclExecResult;
+  exec: (command: string, args: string[], env?: NodeJS.ProcessEnv) => WindowsAclExecResult;
 }
 
 export interface LLMConfigStoreOptions {
@@ -94,7 +99,11 @@ export interface SafeFetchDeps {
   lookup?: (hostname: string) => Promise<Array<{ address: string; family?: number }>>;
 }
 
-interface PersistedLLMConfig {
+export type SafeLLMFetch = typeof fetch & {
+  close: () => Promise<void>;
+};
+
+export interface PersistedLLMConfig {
   version: 1;
   base_url: string;
   protocol: LLMProtocol;
@@ -122,6 +131,17 @@ const WELL_KNOWN_REMOVE_SIDS = [
   'S-1-5-18',      // NT AUTHORITY\SYSTEM
   'S-1-5-32-544',  // BUILTIN\Administrators
 ] as const;
+const WINDOWS_FULL_CONTROL_MASK = 0x1f01ff;
+const WINDOWS_GET_ACL_SCRIPT = [
+  '$acl = [System.IO.File]::GetAccessControl($env:PP_ACL_TARGET)',
+  '$rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object {',
+  '  @{ sid = $_.IdentityReference.Value; type = $_.AccessControlType.ToString(); inherited = [bool]$_.IsInherited; rights = [int]$_.FileSystemRights }',
+  '})',
+  '@{ protected = [bool]$acl.AreAccessRulesProtected; rules = $rules } | ConvertTo-Json -Compress -Depth 4',
+].join('; ');
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+const WEB_ROOT = join(REPO_ROOT, 'apps', 'web');
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -131,13 +151,71 @@ function withinUnicodeAndByteLimit(value: string, maxChars: number, maxBytes: nu
   return Array.from(value).length <= maxChars && Buffer.byteLength(value, 'utf8') <= maxBytes;
 }
 
-export function defaultLLMConfigPath(env: Env = process.env, platform: NodeJS.Platform = process.platform): string {
-  if (platform === 'win32') {
-    const base = env.LOCALAPPDATA?.trim() || join(homedir(), 'AppData', 'Local');
-    return resolve(join(base, 'PhotonPilot', 'llm-config.json'));
+function tryRealpath(targetPath: string, platform: NodeJS.Platform): string {
+  const pathImpl = platform === 'win32' ? pathWin32 : pathPosix;
+  if (platform === process.platform) {
+    try {
+      return realpathSync(targetPath);
+    } catch {
+      const parent = pathImpl.dirname(targetPath);
+      if (parent !== targetPath) {
+        try {
+          return pathImpl.join(realpathSync(parent), targetPath.slice(parent.length).replace(/^[/\\]+/, ''));
+        } catch {
+          // Fallback to resolved path when neither target nor parent exists yet.
+        }
+      }
+    }
   }
-  const base = env.XDG_CONFIG_HOME?.trim() || join(homedir(), '.config');
-  return resolve(join(base, 'photonpilot', 'llm-config.json'));
+  return pathImpl.resolve(targetPath);
+}
+
+export function isPathInsideRoot(candidatePath: string, rootPath: string, platform: NodeJS.Platform = process.platform): boolean {
+  const pathImpl = platform === 'win32' ? pathWin32 : pathPosix;
+  const normCandidate = tryRealpath(candidatePath, platform);
+  const normRoot = tryRealpath(rootPath, platform);
+  const compareCandidate = platform === 'win32' ? normCandidate.toLowerCase() : normCandidate;
+  const compareRoot = platform === 'win32' ? normRoot.toLowerCase() : normRoot;
+  const rel = pathImpl.relative(compareRoot, compareCandidate);
+  return rel === '' || (!rel.startsWith('..') && !pathImpl.isAbsolute(rel));
+}
+
+function isAbsoluteForPlatform(rawPath: string, platform: NodeJS.Platform): boolean {
+  if (platform === 'win32') return pathWin32.isAbsolute(rawPath);
+  return rawPath.startsWith('/');
+}
+
+export function defaultLLMConfigPath(
+  env: Env = process.env,
+  platform: NodeJS.Platform = process.platform,
+  forbiddenRoots: readonly string[] = [REPO_ROOT, WEB_ROOT, process.cwd()],
+): string {
+  const isForbidden = (candidate: string): boolean => forbiddenRoots.some(root => isPathInsideRoot(candidate, root, platform));
+
+  const candidates: string[] = [];
+  if (platform === 'win32') {
+    const envBase = env.LOCALAPPDATA?.trim();
+    if (envBase && isAbsoluteForPlatform(envBase, platform)) {
+      candidates.push(pathWin32.resolve(pathWin32.join(envBase, 'PhotonPilot', 'llm-config.json')));
+    }
+    candidates.push(pathWin32.resolve(pathWin32.join(homedir(), 'AppData', 'Local', 'PhotonPilot', 'llm-config.json')));
+    candidates.push(pathWin32.resolve(pathWin32.join(tmpdir(), 'PhotonPilot', 'llm-config.json')));
+  } else {
+    // Per XDG Base Directory Specification, relative XDG_CONFIG_HOME values MUST be ignored.
+    const envXdg = env.XDG_CONFIG_HOME?.trim();
+    if (envXdg && isAbsoluteForPlatform(envXdg, platform)) {
+      candidates.push(pathPosix.resolve(pathPosix.join(envXdg, 'photonpilot', 'llm-config.json')));
+    }
+    const posixHome = homedir().replace(/\\/g, '/');
+    const posixTmp = tmpdir().replace(/\\/g, '/');
+    candidates.push(pathPosix.resolve(pathPosix.join(posixHome, '.config', 'photonpilot', 'llm-config.json')));
+    candidates.push(pathPosix.resolve(pathPosix.join(posixTmp, 'photonpilot-config', 'llm-config.json')));
+  }
+
+  for (const candidate of candidates) {
+    if (!isForbidden(candidate)) return candidate;
+  }
+  throw new HarnessError('INVALID_LLM_CONFIG', 'Could not resolve a default LLM config path outside workspace roots', 500);
 }
 
 export function isPrivateLLMHostsAllowed(env: Env = process.env): boolean {
@@ -161,7 +239,6 @@ function expandIPv6Groups(raw: string): number[] | null {
   let addr = raw.toLowerCase();
   const zoneIdx = addr.indexOf('%');
   if (zoneIdx >= 0) addr = addr.slice(0, zoneIdx);
-  // Handle trailing embedded IPv4 (e.g. ::ffff:127.0.0.1)
   const lastColon = addr.lastIndexOf(':');
   if (lastColon >= 0 && addr.slice(lastColon + 1).includes('.')) {
     const v4 = parseIPv4Octets(addr.slice(lastColon + 1));
@@ -191,17 +268,11 @@ type IPClassification = 'loopback' | 'blocked' | 'private' | 'public';
 
 function classifyIPv4(octets: [number, number, number, number]): IPClassification {
   const [a, b, c, d] = octets;
-  // Unspecified 0.0.0.0/8
   if (a === 0) return 'blocked';
-  // Loopback 127.0.0.0/8
   if (a === 127) return 'loopback';
-  // Link-local / Cloud IMDS 169.254.0.0/16 (includes 169.254.169.254)
   if (a === 169 && b === 254) return 'blocked';
-  // Alibaba Cloud metadata 100.100.100.200
   if (a === 100 && b === 100 && c === 100 && d === 200) return 'blocked';
-  // Multicast / Reserved / Broadcast 224.0.0.0/4..255.255.255.255
   if (a >= 224) return 'blocked';
-  // RFC1918 + CGNAT 100.64.0.0/10
   if (a === 10) return 'private';
   if (a === 172 && b >= 16 && b <= 31) return 'private';
   if (a === 192 && b === 168) return 'private';
@@ -220,26 +291,19 @@ export function classifyIPAddress(rawIp: string): IPClassification {
     const groups = expandIPv6Groups(stripped);
     if (!groups) return 'blocked';
     const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [number, number, number, number, number, number, number, number];
-    // Unspecified ::
     if (groups.every(g => g === 0)) return 'blocked';
-    // Loopback ::1
     if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1) return 'loopback';
-    // IPv4-mapped ::ffff:0:0/96 or IPv4-compatible ::/96 or NAT64 64:ff9b::/96
     const isMapped = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff;
     const isCompat = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
     const isNat64 = g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
     if (isMapped || isCompat || isNat64) {
       return classifyIPv4([(g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff]);
     }
-    // AWS IPv6 IMDS fd00:ec2::254 (always blocked even when private hosts are allowed)
     if (g0 === 0xfd00 && g1 === 0x0ec2 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 0x0254) {
       return 'blocked';
     }
-    // Link-local fe80::/10
     if ((g0 & 0xffc0) === 0xfe80) return 'blocked';
-    // Multicast ff00::/8
     if ((g0 & 0xff00) === 0xff00) return 'blocked';
-    // Unique local fc00::/7
     if ((g0 & 0xfe00) === 0xfc00) return 'private';
     return 'public';
   }
@@ -248,13 +312,6 @@ export function classifyIPAddress(rawIp: string): IPClassification {
 
 function normalizeHostForCheck(rawHostname: string): string {
   return rawHostname.trim().replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
-}
-
-export function isLoopbackHostname(rawHostname: string): boolean {
-  const host = normalizeHostForCheck(rawHostname);
-  if (host === 'localhost') return true;
-  if (isIP(host)) return classifyIPAddress(host) === 'loopback';
-  return false;
 }
 
 export function assertAllowedLLMTargetSync(parsed: URL, allowPrivate: boolean): void {
@@ -284,12 +341,168 @@ export function assertAllowedLLMTargetSync(parsed: URL, allowPrivate: boolean): 
   }
 }
 
-export function createSafeLLMFetch(env: Env = process.env, deps: SafeFetchDeps = {}): typeof fetch {
-  const allowPrivate = isPrivateLLMHostsAllowed(env);
-  const baseFetch = deps.baseFetch ?? globalThis.fetch;
-  const resolveAddresses = deps.lookup ?? (async (hostname: string) => dnsLookup(hostname, { all: true }));
+async function resolveAndValidateHostAddresses(
+  hostname: string,
+  allowPrivate: boolean,
+  resolveAddresses: (hostname: string) => Promise<Array<{ address: string; family?: number }>>,
+): Promise<Array<{ address: string; family: 4 | 6 }>> {
+  const host = normalizeHostForCheck(hostname);
+  if (isIP(host)) {
+    const cls = classifyIPAddress(host);
+    if (cls === 'blocked') {
+      throw new HarnessError('BLOCKED_LLM_TARGET', 'Link-local, metadata, unspecified, or reserved IP targets are blocked', 400);
+    }
+    if (cls === 'private' && !allowPrivate) {
+      throw new HarnessError('BLOCKED_LLM_TARGET', 'Private network LLM hosts are blocked unless PI_ALLOW_PRIVATE_LLM_HOSTS=1 is set', 400);
+    }
+    return [{ address: host, family: isIP(host) === 6 ? 6 : 4 }];
+  }
 
-  return async function safeLLMFetch(input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]): Promise<Response> {
+  const rawEntries = await resolveAddresses(host);
+  if (!rawEntries.length) {
+    throw new HarnessError('BLOCKED_LLM_TARGET', 'Could not resolve LLM endpoint host', 502);
+  }
+  const validated: Array<{ address: string; family: 4 | 6 }> = [];
+  for (const entry of rawEntries) {
+    const cls = classifyIPAddress(entry.address);
+    if (host === 'localhost') {
+      if (cls !== 'loopback') {
+        throw new HarnessError('BLOCKED_LLM_TARGET', 'localhost resolved to a non-loopback address', 400);
+      }
+    } else {
+      // Non-localhost domains resolving to loopback or blocked ranges are DNS rebinding targets.
+      if (cls === 'blocked' || cls === 'loopback') {
+        throw new HarnessError('BLOCKED_LLM_TARGET', 'LLM endpoint resolved to a blocked, loopback, or metadata IP address', 400);
+      }
+      if (cls === 'private' && !allowPrivate) {
+        throw new HarnessError('BLOCKED_LLM_TARGET', 'LLM endpoint resolved to a private network IP (set PI_ALLOW_PRIVATE_LLM_HOSTS=1 to allow)', 400);
+      }
+    }
+    const family: 4 | 6 = entry.family === 6 || isIP(entry.address) === 6 ? 6 : 4;
+    validated.push({ address: entry.address, family });
+  }
+  return validated;
+}
+
+type NodeLookupCallback = (
+  err: NodeJS.ErrnoException | null,
+  address?: string | Array<{ address: string; family: number }>,
+  family?: number,
+) => void;
+
+function createPinnedLookup(
+  allowPrivate: boolean,
+  resolveAddresses: (hostname: string) => Promise<Array<{ address: string; family?: number }>>,
+) {
+  return function pinnedLookup(hostname: string, options: any, callback: NodeLookupCallback): void {
+    const cb = typeof options === 'function' ? options : callback;
+    const wantAll = typeof options === 'object' && options !== null && Boolean(options.all);
+    void resolveAndValidateHostAddresses(hostname, allowPrivate, resolveAddresses).then(
+      validated => {
+        if (wantAll) cb(null, validated);
+        else cb(null, validated[0]!.address, validated[0]!.family);
+      },
+      err => cb(err as NodeJS.ErrnoException),
+    );
+  };
+}
+
+async function nodeHttpFetchWithPinnedLookup(
+  parsed: URL,
+  input: Parameters<typeof fetch>[0],
+  init: RequestInit | undefined,
+  pinnedLookup: ReturnType<typeof createPinnedLookup>,
+): Promise<Response> {
+  const reqObj = input instanceof Request ? input : undefined;
+  const method = (init?.method ?? reqObj?.method ?? 'GET').toUpperCase();
+  const headers = new Headers(reqObj?.headers);
+  if (init?.headers) {
+    new Headers(init.headers).forEach((value, key) => headers.set(key, value));
+  }
+  const rawHeaders: Record<string, string> = {};
+  headers.forEach((value, key) => { rawHeaders[key] = value; });
+  if (!headers.has('host')) rawHeaders.host = parsed.host;
+
+  let bodyBuf: Buffer | undefined;
+  if (init?.body !== undefined && init?.body !== null) {
+    bodyBuf = Buffer.from(await new Response(init.body).arrayBuffer());
+  } else if (reqObj && method !== 'GET' && method !== 'HEAD') {
+    bodyBuf = Buffer.from(await reqObj.arrayBuffer());
+  }
+
+  const transport = parsed.protocol === 'https:' ? https : http;
+  const signal = init?.signal ?? reqObj?.signal;
+
+  return new Promise<Response>((resolveResponse, rejectResponse) => {
+    const req = transport.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || undefined,
+        path: `${parsed.pathname}${parsed.search}`,
+        method,
+        headers: rawHeaders,
+        lookup: pinnedLookup as any,
+        ...(parsed.protocol === 'https:' ? { servername: parsed.hostname } : {}),
+        ...(signal ? { signal } : {}),
+      },
+      res => {
+        const status = res.statusCode ?? 500;
+        if (status >= 300 && status < 400) {
+          res.resume();
+          rejectResponse(new HarnessError('REDIRECT_BLOCKED', `HTTP redirect (${status}) is blocked for LLM endpoints`, 502));
+          return;
+        }
+        const respHeaders = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (Array.isArray(v)) {
+            for (const item of v) respHeaders.append(k, item);
+          } else if (v !== undefined) {
+            respHeaders.set(k, v);
+          }
+        }
+        const webBody = status === 204 || status === 304 ? null : (Readable.toWeb(res) as ReadableStream);
+        resolveResponse(new Response(webBody, { status, statusText: res.statusMessage ?? '', headers: respHeaders }));
+      },
+    );
+    req.once('error', err => {
+      if (err instanceof HarnessError) rejectResponse(err);
+      else rejectResponse(err);
+    });
+    if (bodyBuf && bodyBuf.length > 0) req.end(bodyBuf);
+    else req.end();
+  });
+}
+
+export function createSafeLLMFetch(env: Env = process.env, deps: SafeFetchDeps = {}): SafeLLMFetch {
+  const allowPrivate = isPrivateLLMHostsAllowed(env);
+  const resolveAddresses = deps.lookup ?? (async (hostname: string) => dnsLookup(hostname, { all: true }));
+  const pinnedLookup = createPinnedLookup(allowPrivate, resolveAddresses);
+
+  let undiciModulePromise: Promise<any | null> | undefined;
+  let undiciAgent: { close: () => Promise<void> } | undefined;
+
+  async function getUndiciTransport(): Promise<{ fetch: typeof fetch; agent: any } | null> {
+    if (!undiciModulePromise) {
+      undiciModulePromise = import('undici').catch(() => null);
+    }
+    const mod = await undiciModulePromise;
+    if (!mod || typeof mod.Agent !== 'function' || typeof mod.fetch !== 'function') return null;
+    if (!undiciAgent) {
+      undiciAgent = new mod.Agent({
+        connect: {
+          lookup: pinnedLookup,
+        },
+        keepAliveTimeout: 1000,
+      });
+    }
+    return { fetch: mod.fetch as typeof fetch, agent: undiciAgent };
+  }
+
+  const safeLLMFetch = (async function safeLLMFetch(
+    input: Parameters<typeof fetch>[0],
+    init?: Parameters<typeof fetch>[1],
+  ): Promise<Response> {
     const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     let parsed: URL;
     try {
@@ -305,41 +518,59 @@ export function createSafeLLMFetch(env: Env = process.env, deps: SafeFetchDeps =
     }
     assertAllowedLLMTargetSync(parsed, allowPrivate);
 
-    const host = normalizeHostForCheck(parsed.hostname);
-    if (!isIP(host) && host !== 'localhost') {
-      const addresses = await resolveAddresses(host);
-      if (!addresses.length) {
-        throw new HarnessError('BLOCKED_LLM_TARGET', 'Could not resolve LLM endpoint host', 502);
+    if (deps.baseFetch) {
+      const host = normalizeHostForCheck(parsed.hostname);
+      if (!isIP(host)) {
+        await resolveAndValidateHostAddresses(host, allowPrivate, resolveAddresses);
       }
-      for (const entry of addresses) {
-        const cls = classifyIPAddress(entry.address);
-        // Non-localhost domains resolving to loopback are DNS rebinding targets.
-        if (cls === 'blocked' || cls === 'loopback') {
-          throw new HarnessError('BLOCKED_LLM_TARGET', 'LLM endpoint resolved to a blocked, loopback, or metadata IP address', 400);
+      const response = await deps.baseFetch(input, { ...init, redirect: 'manual' });
+      if (response.status >= 300 && response.status < 400) {
+        void response.body?.cancel().catch(() => undefined);
+        throw new HarnessError('REDIRECT_BLOCKED', `HTTP redirect (${response.status}) is blocked for LLM endpoints`, 502);
+      }
+      return response;
+    }
+
+    const undiciTransport = await getUndiciTransport();
+    if (undiciTransport) {
+      try {
+        const nextInit = { ...init, redirect: 'manual' as const, dispatcher: undiciTransport.agent };
+        const response = await undiciTransport.fetch(input, nextInit as any);
+        if (response.status >= 300 && response.status < 400) {
+          void response.body?.cancel().catch(() => undefined);
+          throw new HarnessError('REDIRECT_BLOCKED', `HTTP redirect (${response.status}) is blocked for LLM endpoints`, 502);
         }
-        if (cls === 'private' && !allowPrivate) {
-          throw new HarnessError('BLOCKED_LLM_TARGET', 'LLM endpoint resolved to a private network IP (set PI_ALLOW_PRIVATE_LLM_HOSTS=1 to allow)', 400);
-        }
+        return response;
+      } catch (err) {
+        if (err instanceof HarnessError) throw err;
+        if (err instanceof Error && err.cause instanceof HarnessError) throw err.cause;
+        throw err;
       }
     }
 
-    const nextInit: RequestInit = { ...init, redirect: 'manual' };
-    const response = await baseFetch(input, nextInit);
-    if (response.status >= 300 && response.status < 400) {
-      void response.body?.cancel().catch(() => undefined);
-      throw new HarnessError('REDIRECT_BLOCKED', `HTTP redirect (${response.status}) is blocked for LLM endpoints`, 502);
+    return nodeHttpFetchWithPinnedLookup(parsed, input, init, pinnedLookup);
+  }) as SafeLLMFetch;
+
+  safeLLMFetch.close = async () => {
+    if (undiciAgent) {
+      const target = undiciAgent;
+      undiciAgent = undefined;
+      await target.close().catch(() => undefined);
     }
-    return response;
   };
+
+  return safeLLMFetch;
 }
 
 export function validateBaseUrl(raw: unknown, options: { allowPrivate?: boolean } = {}): string {
   if (typeof raw !== 'string') throw new HarnessError('INVALID_LLM_CONFIG', 'base_url must be a string', 400);
+  if (CONTROL_CHARS_RE.test(raw)) {
+    throw new HarnessError('INVALID_LLM_CONFIG', 'base_url must not contain control characters', 400);
+  }
   const trimmed = raw.trim();
   if (
     !trimmed ||
     !withinUnicodeAndByteLimit(trimmed, MAX_BASE_URL_CHARS, MAX_BASE_URL_BYTES) ||
-    CONTROL_CHARS_RE.test(trimmed) ||
     WHITESPACE_RE.test(trimmed)
   ) {
     throw new HarnessError('INVALID_LLM_CONFIG', 'base_url must be a valid HTTP(S) URL without control characters or whitespace', 400);
@@ -359,7 +590,6 @@ export function validateBaseUrl(raw: unknown, options: { allowPrivate?: boolean 
   if (parsed.search !== '' || parsed.hash !== '' || trimmed.includes('?') || trimmed.includes('#')) {
     throw new HarnessError('INVALID_LLM_CONFIG', 'base_url must not contain query parameters or fragments', 400);
   }
-  // Reject both username:password@ and bare @ in authority.
   const schemeSep = trimmed.indexOf('://');
   const authorityEnd = trimmed.slice(schemeSep + 3).search(/[/?#]/);
   const authority = authorityEnd === -1 ? trimmed.slice(schemeSep + 3) : trimmed.slice(schemeSep + 3, schemeSep + 3 + authorityEnd);
@@ -386,8 +616,11 @@ export function validateProtocol(raw: unknown): LLMProtocol {
 
 export function validateModel(raw: unknown): string {
   if (typeof raw !== 'string') throw new HarnessError('INVALID_LLM_CONFIG', 'model must be a non-empty string', 400);
+  if (CONTROL_CHARS_RE.test(raw)) {
+    throw new HarnessError('INVALID_LLM_CONFIG', 'model must be 1–256 characters (max 1024 UTF-8 bytes) without control characters', 400);
+  }
   const trimmed = raw.trim();
-  if (!trimmed || !withinUnicodeAndByteLimit(trimmed, MAX_MODEL_CHARS, MAX_MODEL_BYTES) || CONTROL_CHARS_RE.test(trimmed)) {
+  if (!trimmed || !withinUnicodeAndByteLimit(trimmed, MAX_MODEL_CHARS, MAX_MODEL_BYTES)) {
     throw new HarnessError('INVALID_LLM_CONFIG', 'model must be 1–256 characters (max 1024 UTF-8 bytes) without control characters', 400);
   }
   return trimmed;
@@ -396,9 +629,17 @@ export function validateModel(raw: unknown): string {
 export function validateApiKey(raw: unknown): string {
   if (raw === undefined || raw === '') return '';
   if (typeof raw !== 'string') throw new HarnessError('INVALID_LLM_CONFIG', 'api_key must be a string', 400);
-  const trimmed = raw.trim();
-  if (!withinUnicodeAndByteLimit(trimmed, MAX_API_KEY_CHARS, MAX_API_KEY_BYTES) || CONTROL_CHARS_RE.test(trimmed)) {
+  if (CONTROL_CHARS_RE.test(raw)) {
     throw new HarnessError('INVALID_LLM_CONFIG', 'api_key contains invalid characters or exceeds length limit', 400);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (Array.from(trimmed).length < MIN_API_KEY_CHARS || !withinUnicodeAndByteLimit(trimmed, MAX_API_KEY_CHARS, MAX_API_KEY_BYTES)) {
+    throw new HarnessError(
+      'INVALID_LLM_CONFIG',
+      `api_key must be ${MIN_API_KEY_CHARS}–${MAX_API_KEY_CHARS} characters (max ${MAX_API_KEY_BYTES} UTF-8 bytes) without control characters`,
+      400,
+    );
   }
   return trimmed;
 }
@@ -413,11 +654,14 @@ export function parseLLMConfigUpdate(raw: unknown, options: { allowPrivate?: boo
   if (raw.clear_api_key !== undefined && typeof raw.clear_api_key !== 'boolean') {
     throw new HarnessError('INVALID_LLM_CONFIG', 'clear_api_key must be a boolean', 400);
   }
+  const clear_api_key = raw.clear_api_key === true;
+  if (clear_api_key && typeof raw.api_key === 'string' && raw.api_key.trim() !== '') {
+    throw new HarnessError('INVALID_LLM_CONFIG', 'Cannot provide api_key and clear_api_key simultaneously', 400);
+  }
   const base_url = validateBaseUrl(raw.base_url, options);
   const protocol = validateProtocol(raw.protocol);
   const model = validateModel(raw.model);
   const api_key = validateApiKey(raw.api_key);
-  const clear_api_key = raw.clear_api_key === true;
   if (clear_api_key && api_key) {
     throw new HarnessError('INVALID_LLM_CONFIG', 'Cannot provide api_key and clear_api_key simultaneously', 400);
   }
@@ -453,6 +697,8 @@ export function sanitizeLLMError(error: unknown, secrets: readonly (string | und
     text = text.split(secret).join('[REDACTED]');
     const encoded = encodeURIComponent(secret);
     if (encoded !== secret) text = text.split(encoded).join('[REDACTED]');
+    const b64 = Buffer.from(secret, 'utf8').toString('base64');
+    if (b64) text = text.split(b64).join('[REDACTED]');
   }
   text = text
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
@@ -466,17 +712,93 @@ export function sanitizeLLMError(error: unknown, secrets: readonly (string | und
   return text.length > 240 ? `${text.slice(0, 237)}...` : text;
 }
 
-export function containsSecret(payload: unknown, secrets: readonly (string | undefined)[]): boolean {
-  const needles: string[] = [];
-  for (const secret of secrets) {
-    if (!secret || secret.length < 4) continue;
-    needles.push(secret);
-    const encoded = encodeURIComponent(secret);
-    if (encoded !== secret) needles.push(encoded);
+export function classifyProbeError(error: unknown): string {
+  const errObj = error instanceof Error ? error : undefined;
+  const harnessErr = error instanceof HarnessError
+    ? error
+    : (errObj && errObj.cause instanceof HarnessError ? errObj.cause : undefined);
+  if (harnessErr) {
+    if (harnessErr.code === 'REDIRECT_BLOCKED') {
+      return '上游端点触发了 HTTP 重定向，出于安全策略已拦截（REDIRECT_BLOCKED）。';
+    }
+    if (harnessErr.code === 'BLOCKED_LLM_TARGET') {
+      return '目标请求地址违反出站安全策略已被拦截（BLOCKED_LLM_TARGET）。';
+    }
   }
-  if (!needles.length) return false;
+  if (errObj && (errObj.name === 'AbortError' || errObj.name === 'TimeoutError')) {
+    return '探测请求超时或已取消（PROBE_TIMEOUT），请检查网络连通性与端点地址。';
+  }
+  const statusVal = typeof (error as any)?.status === 'number'
+    ? (error as any).status
+    : typeof (error as any)?.statusCode === 'number'
+      ? (error as any).statusCode
+      : undefined;
+  const rawMessage = errObj ? errObj.message : typeof error === 'string' ? error : '';
+  const statusMatch = statusVal ?? (() => {
+    const m = rawMessage.match(/\b(400|401|403|404|408|422|429|5\d\d)\b/);
+    return m ? Number(m[1]) : undefined;
+  })();
 
-  const hasNeedle = (text: string): boolean => needles.some(n => text.includes(n));
+  if (statusMatch === 401) return '上游鉴权失败（HTTP 401），请检查 API Key 是否有效。';
+  if (statusMatch === 403) return '上游权限不足（HTTP 403），请检查密钥权限或账号状态。';
+  if (statusMatch === 404) return '上游接口或模型不存在（HTTP 404），请检查请求地址、协议类型与模型名称。';
+  if (statusMatch === 408) return '上游请求超时（HTTP 408），请检查网络连通性后重试。';
+  if (statusMatch === 429) return '上游触发限流或配额不足（HTTP 429），请稍后重试。';
+  if (statusMatch === 400 || statusMatch === 422) return '上游拒绝了探测请求（HTTP 400），请检查协议类型与模型名称。';
+  if (statusMatch !== undefined && statusMatch >= 500 && statusMatch < 600) {
+    return '上游服务端异常（HTTP 5xx），请稍后重试或检查中转服务状态。';
+  }
+  if (/abort|timeout|timed out/i.test(rawMessage)) {
+    return '探测请求超时或已取消（PROBE_TIMEOUT），请检查网络连通性与端点地址。';
+  }
+  if (/redirect/i.test(rawMessage)) {
+    return '上游端点触发了 HTTP 重定向，出于安全策略已拦截（REDIRECT_BLOCKED）。';
+  }
+  if (/ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|certificate|TLS|SSL|fetch failed|socket/i.test(rawMessage)) {
+    return '无法连接到上游模型服务（NETWORK_ERROR），请检查请求地址、端口与 TLS 配置。';
+  }
+  return '模型连通性探测失败（PROBE_FAILED），请检查请求地址、协议类型、模型名称与凭据。';
+}
+
+export function containsSecret(payload: unknown, secrets: readonly (string | undefined)[]): boolean {
+  const exactNeedles = new Set<string>();
+  const lowerNeedles = new Set<string>();
+  for (const rawSecret of secrets) {
+    const secret = rawSecret?.trim();
+    if (!secret) continue;
+    exactNeedles.add(secret);
+    lowerNeedles.add(secret.toLowerCase());
+
+    const encoded = encodeURIComponent(secret);
+    if (encoded) {
+      exactNeedles.add(encoded);
+      lowerNeedles.add(encoded.toLowerCase());
+    }
+
+    const b64 = Buffer.from(secret, 'utf8').toString('base64');
+    if (b64) {
+      exactNeedles.add(b64);
+      const unpadded = b64.replace(/=+$/, '');
+      if (unpadded.length >= 4) exactNeedles.add(unpadded);
+      const b64url = unpadded.replace(/\+/g, '-').replace(/\//g, '_');
+      if (b64url.length >= 4) exactNeedles.add(b64url);
+    }
+  }
+  if (exactNeedles.size === 0 && lowerNeedles.size === 0) return false;
+
+  const exactList = [...exactNeedles];
+  const lowerList = [...lowerNeedles];
+  const hasNeedle = (text: string): boolean => {
+    for (const needle of exactList) {
+      if (text.includes(needle)) return true;
+    }
+    const lowered = text.toLowerCase();
+    for (const needle of lowerList) {
+      if (lowered.includes(needle)) return true;
+    }
+    return false;
+  };
+
   const visited = new Set<unknown>();
   const walk = (node: unknown): boolean => {
     if (typeof node === 'string') return hasNeedle(node);
@@ -510,12 +832,70 @@ export function assertNoSecretInPayload(payload: unknown, secrets: readonly (str
   }
 }
 
-function tryReadPersisted(filePath: string, allowPrivate: boolean): PersistedLLMConfig | undefined {
-  if (!existsSync(filePath)) return undefined;
+export function readPersistedLLMConfig(
+  filePath: string,
+  options: { allowPrivate?: boolean; platform?: NodeJS.Platform } = {},
+): PersistedLLMConfig | undefined {
+  const platform = options.platform ?? process.platform;
+  let fileStat: ReturnType<typeof lstatSync>;
   try {
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+    fileStat = lstatSync(filePath);
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return undefined;
+    throw new HarnessError('INSECURE_CONFIG_FILE', 'Could not inspect LLM config file safely', 500);
+  }
+
+  if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+    throw new HarnessError('INSECURE_CONFIG_FILE', 'LLM config file must be a regular file and must not be a symlink', 500);
+  }
+
+  if (platform !== 'win32') {
+    const dirStat = lstatSync(dirname(filePath));
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new HarnessError('INSECURE_CONFIG_FILE', 'LLM config parent directory must not be a symlink', 500);
+    }
+    const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+    if (uid !== undefined && (dirStat.uid !== uid || fileStat.uid !== uid)) {
+      throw new HarnessError('INSECURE_CONFIG_FILE', 'LLM config file or directory is not owned by the current user', 500);
+    }
+    if ((dirStat.mode & 0o077) !== 0) {
+      throw new HarnessError('INSECURE_CONFIG_FILE', 'LLM config parent directory permissions must not be group/world accessible', 500);
+    }
+    if ((fileStat.mode & 0o077) !== 0) {
+      throw new HarnessError('INSECURE_CONFIG_FILE', 'LLM config file permissions must be 0600 or stricter', 500);
+    }
+  }
+
+  const openFlags = fsConstants.O_RDONLY | (platform !== 'win32' ? (fsConstants.O_NOFOLLOW ?? 0) : 0);
+  let fd: number | undefined;
+  let rawText: string;
+  try {
+    fd = openSync(filePath, openFlags);
+    const openedStat = fstatSync(fd);
+    if (!openedStat.isFile()) {
+      throw new HarnessError('INSECURE_CONFIG_FILE', 'LLM config target is not a regular file', 500);
+    }
+    if (platform !== 'win32') {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+      if (uid !== undefined && openedStat.uid !== uid) {
+        throw new HarnessError('INSECURE_CONFIG_FILE', 'LLM config file owner mismatch', 500);
+      }
+      if ((openedStat.mode & 0o077) !== 0) {
+        throw new HarnessError('INSECURE_CONFIG_FILE', 'LLM config file permissions are too broad', 500);
+      }
+    }
+    rawText = readFileSync(fd, 'utf8');
+  } catch (err) {
+    if (err instanceof HarnessError) throw err;
+    throw new HarnessError('INSECURE_CONFIG_FILE', 'Could not read LLM config file safely', 500);
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+
+  try {
+    const parsed = JSON.parse(rawText) as Record<string, unknown>;
     if (!isPlainRecord(parsed)) return undefined;
-    const base_url = validateBaseUrl(parsed.base_url, { allowPrivate });
+    const base_url = validateBaseUrl(parsed.base_url, { allowPrivate: options.allowPrivate ?? false });
     const protocol = validateProtocol(parsed.protocol);
     const model = validateModel(parsed.model);
     const api_key = validateApiKey(parsed.api_key);
@@ -533,11 +913,12 @@ function tryReadPersisted(filePath: string, allowPrivate: boolean): PersistedLLM
 }
 
 const defaultWindowsAclRunner: WindowsAclRunner = {
-  exec(command: string, args: string[]): WindowsAclExecResult {
+  exec(command: string, args: string[], envOverrides?: NodeJS.ProcessEnv): WindowsAclExecResult {
     const res = spawnSync(command, args, {
       encoding: 'utf8',
       shell: false,
-      timeout: 5000,
+      timeout: 10_000,
+      ...(envOverrides ? { env: { ...process.env, ...envOverrides } } : {}),
     });
     return {
       status: res.status,
@@ -559,39 +940,45 @@ function parseWhoamiCsv(stdout: string): { account: string; sid: string } {
   return { account: match[1]!.trim(), sid: match[2]!.trim() };
 }
 
-function verifyWindowsOwnerOnlyAcl(filePath: string, account: string, sid: string, output: string): void {
-  const lines = output.split(/\r?\n/);
-  const aceLines: string[] = [];
-  const prefix = filePath;
-  for (let i = 0; i < lines.length; i++) {
-    const rawLine = lines[i]!;
-    if (!rawLine.trim()) break;
-    let entry = rawLine;
-    if (i === 0 && entry.toLowerCase().startsWith(prefix.toLowerCase())) {
-      entry = entry.slice(prefix.length);
-    }
-    const trimmed = entry.trim();
-    if (trimmed) aceLines.push(trimmed);
+interface StructuredWindowsAclRule {
+  sid: string;
+  type: string;
+  inherited: boolean;
+  rights: number;
+}
+
+interface StructuredWindowsAcl {
+  protected: boolean;
+  rules: StructuredWindowsAclRule[];
+}
+
+function verifyStructuredWindowsAclJson(sid: string, stdout: string): void {
+  let parsed: any;
+  try {
+    parsed = JSON.parse(stdout.trim());
+  } catch {
+    throw new Error('Failed to parse structured Windows ACL JSON output');
   }
-  if (aceLines.length !== 1) {
-    throw new Error(`Expected exactly 1 owner ACE on secret file, found ${aceLines.length}`);
+  if (!isPlainRecord(parsed) || parsed.protected !== true) {
+    throw new Error('Windows ACL inheritance protection is not enabled on secret file');
   }
-  const ace = aceLines[0]!;
-  if (ace.includes('(I)')) {
+  const rawRules = Array.isArray(parsed.rules) ? parsed.rules : parsed.rules ? [parsed.rules] : [];
+  const rules = rawRules as StructuredWindowsAcl['rules'];
+  if (rules.length !== 1) {
+    throw new Error(`Expected exactly 1 owner ACE on secret file, found ${rules.length}`);
+  }
+  const ace = rules[0]!;
+  if (typeof ace.sid !== 'string' || ace.sid.toLowerCase() !== sid.toLowerCase()) {
+    throw new Error('Secret file ACL SID does not match current user');
+  }
+  if (ace.type !== 'Allow') {
+    throw new Error('Secret file ACL rule is not Allow');
+  }
+  if (ace.inherited !== false) {
     throw new Error('Secret file still contains inherited Windows ACL entries');
   }
-  const colonIdx = ace.lastIndexOf(':');
-  if (colonIdx <= 0) throw new Error('Malformed icacls ACL entry');
-  const principal = ace.slice(0, colonIdx).trim().toLowerCase();
-  const perms = ace.slice(colonIdx + 1).trim();
-  const expectedPrincipals = new Set([account.toLowerCase(), sid.toLowerCase(), `*${sid.toLowerCase()}`]);
-  const shortAccount = account.includes('\\') ? account.slice(account.lastIndexOf('\\') + 1).toLowerCase() : account.toLowerCase();
-  expectedPrincipals.add(shortAccount);
-  if (!expectedPrincipals.has(principal)) {
-    throw new Error('Secret file ACL principal does not match current user');
-  }
-  if (!perms.includes('(F)')) {
-    throw new Error('Secret file ACL does not grant expected owner permission');
+  if (typeof ace.rights !== 'number' || (ace.rights & WINDOWS_FULL_CONTROL_MASK) !== WINDOWS_FULL_CONTROL_MASK) {
+    throw new Error('Secret file ACL does not grant expected owner FullControl permission');
   }
 }
 
@@ -600,7 +987,7 @@ function tightenWindowsPermissionsOrThrow(filePath: string, runner: WindowsAclRu
   if (whoami.error || whoami.status !== 0) {
     throw new Error('Failed to resolve current Windows user SID via whoami');
   }
-  const { account, sid } = parseWhoamiCsv(whoami.stdout);
+  const { sid } = parseWhoamiCsv(whoami.stdout);
 
   const removeArgs: string[] = [];
   for (const wellKnown of WELL_KNOWN_REMOVE_SIDS) {
@@ -613,11 +1000,81 @@ function tightenWindowsPermissionsOrThrow(filePath: string, runner: WindowsAclRu
     throw new Error('Failed to apply owner-only Windows ACL via icacls');
   }
 
-  const verify = runner.exec('icacls', [filePath]);
+  // Pass filePath via Unicode environment variable to avoid shell quoting and console codepage corruption on CJK/space paths.
+  const verify = runner.exec(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_GET_ACL_SCRIPT],
+    { PP_ACL_TARGET: filePath },
+  );
   if (verify.error || verify.status !== 0) {
-    throw new Error('Failed to verify Windows ACL via icacls');
+    throw new Error('Failed to verify Windows ACL via structured SID query');
   }
-  verifyWindowsOwnerOnlyAcl(filePath, account, sid, verify.stdout);
+  verifyStructuredWindowsAclJson(sid, verify.stdout);
+}
+
+async function ensureSafeParentDirectory(dirPath: string, effectivePlatform: NodeJS.Platform): Promise<void> {
+  if (effectivePlatform === 'win32') {
+    try {
+      const existing = await lstat(dirPath);
+      if (existing.isSymbolicLink() || !existing.isDirectory()) {
+        throw new Error('Secret config parent directory must not be a symlink');
+      }
+    } catch (err: any) {
+      if (err?.code !== 'ENOENT') throw err;
+      await mkdir(dirPath, { recursive: true, mode: 0o700 });
+    }
+    return;
+  }
+
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  let existing: Awaited<ReturnType<typeof lstat>> | undefined;
+  try {
+    existing = await lstat(dirPath);
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+
+  if (existing) {
+    if (existing.isSymbolicLink() || !existing.isDirectory()) {
+      throw new Error('Secret config parent directory must not be a symlink');
+    }
+    if (uid !== undefined && Number(existing.uid) !== uid) {
+      throw new Error('Secret config parent directory is not owned by current user');
+    }
+    if ((Number(existing.mode) & 0o077) !== 0) {
+      await chmod(dirPath, 0o700);
+      const after = await lstat(dirPath);
+      if (after.isSymbolicLink() || !after.isDirectory() || (uid !== undefined && Number(after.uid) !== uid) || (Number(after.mode) & 0o077) !== 0) {
+        throw new Error('Secret config parent directory permissions could not be tightened to 0700');
+      }
+    }
+    return;
+  }
+
+  await mkdir(dirPath, { recursive: true, mode: 0o700 });
+  await chmod(dirPath, 0o700);
+  const created = await lstat(dirPath);
+  if (created.isSymbolicLink() || !created.isDirectory() || (uid !== undefined && Number(created.uid) !== uid) || (Number(created.mode) & 0o077) !== 0) {
+    throw new Error('Created secret config directory failed security verification');
+  }
+}
+
+async function assertSafeTargetForOverwrite(filePath: string, effectivePlatform: NodeJS.Platform): Promise<void> {
+  try {
+    const existing = await lstat(filePath);
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new Error('Secret config target must not be a symlink');
+    }
+    if (effectivePlatform !== 'win32') {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+      if (uid !== undefined && existing.uid !== uid) {
+        throw new Error('Secret config target is not owned by current user');
+      }
+    }
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return;
+    throw err;
+  }
 }
 
 export async function atomicWriteSecretFile(
@@ -625,35 +1082,50 @@ export async function atomicWriteSecretFile(
   data: PersistedLLMConfig,
   aclRunner?: WindowsAclRunner,
 ): Promise<void> {
-  const dir = dirname(filePath);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const tmpPath = `${filePath}.${randomBytes(8).toString('hex')}.tmp`;
-  const payload = JSON.stringify(data, null, 2) + '\n';
   const runner = aclRunner ?? defaultWindowsAclRunner;
   const effectivePlatform = runner.platform ?? process.platform;
+  const dir = dirname(filePath);
+
+  await ensureSafeParentDirectory(dir, effectivePlatform);
+  await assertSafeTargetForOverwrite(filePath, effectivePlatform);
+
+  const tmpPath = `${filePath}.${randomBytes(8).toString('hex')}.tmp`;
+  const payload = JSON.stringify(data, null, 2) + '\n';
 
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    // 1. Create an EMPTY temp file first so zero plaintext exists on disk before permissions are locked down.
-    handle = await open(tmpPath, 'wx', 0o600);
-    await handle.close();
-    handle = undefined;
-
-    // 2. Lock down permissions BEFORE writing any plaintext secret.
     if (effectivePlatform === 'win32') {
+      // 1. Create an EMPTY temp file first so zero plaintext exists on disk before ACL is locked down.
+      handle = await open(tmpPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
+      await handle.close();
+      handle = undefined;
+
+      // 2. Lock down and structurally verify owner-only SID ACL BEFORE writing plaintext.
       tightenWindowsPermissionsOrThrow(tmpPath, runner);
+
+      // 3. Re-open the already-restricted temp file in-place, write plaintext, fsync, and close.
+      handle = await open(tmpPath, fsConstants.O_RDWR);
+      await handle.writeFile(payload, 'utf8');
+      await handle.sync();
+      await handle.close();
+      handle = undefined;
     } else {
-      await chmod(tmpPath, 0o600);
+      // POSIX: create exclusively with O_NOFOLLOW, keep the exact fd for fchmod(0o600), write, fsync, and close.
+      const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
+      handle = await open(tmpPath, flags, 0o600);
+      await handle.chmod(0o600);
+      const st = await handle.stat();
+      if (!st.isFile() || (Number(st.mode) & 0o077) !== 0) {
+        throw new Error('Temporary secret file permissions could not be locked to 0600');
+      }
+      await handle.writeFile(payload, 'utf8');
+      await handle.sync();
+      await handle.close();
+      handle = undefined;
     }
 
-    // 3. Open the already-restricted temp file in-place, write plaintext, fsync, and close.
-    handle = await open(tmpPath, 'r+');
-    await handle.writeFile(payload, 'utf8');
-    await handle.sync();
-    await handle.close();
-    handle = undefined;
-
-    // 4. Atomically replace target file (preserves explicit DACL/mode on same volume).
+    // Re-check target immediately before atomic replace to narrow symlink swap races.
+    await assertSafeTargetForOverwrite(filePath, effectivePlatform);
     await rename(tmpPath, filePath);
   } catch (error) {
     if (handle) await handle.close().catch(() => undefined);
@@ -666,6 +1138,7 @@ export class LLMConfigStore {
   readonly configPath: string | undefined;
   private readonly aclRunner: WindowsAclRunner | undefined;
   private saved: PersistedLLMConfig | undefined;
+  private insecureConfigError: HarnessError | undefined;
 
   constructor(private env: Env = process.env, configPathOrOptions?: string | LLMConfigStoreOptions) {
     const opts: LLMConfigStoreOptions = typeof configPathOrOptions === 'string'
@@ -680,8 +1153,25 @@ export class LLMConfigStore {
           ? defaultLLMConfigPath(env)
           : undefined;
     if (this.configPath) {
-      this.saved = tryReadPersisted(this.configPath, isPrivateLLMHostsAllowed(this.env));
+      this.loadFromDisk();
     }
+  }
+
+  private loadFromDisk(): void {
+    if (!this.configPath) return;
+    try {
+      this.saved = readPersistedLLMConfig(this.configPath, { allowPrivate: this.allowPrivate() });
+      this.insecureConfigError = undefined;
+    } catch (err) {
+      this.saved = undefined;
+      this.insecureConfigError = err instanceof HarnessError
+        ? err
+        : new HarnessError('INSECURE_CONFIG_FILE', 'LLM config file failed security checks', 500);
+    }
+  }
+
+  getSecurityError(): HarnessError | undefined {
+    return this.insecureConfigError;
   }
 
   private allowPrivate(): boolean {
@@ -716,6 +1206,7 @@ export class LLMConfigStore {
   }
 
   resolve(): ResolvedPiConfig {
+    if (this.insecureConfigError) return { mode: 'none' };
     if (this.saved) {
       if (!this.saved.api_key) return { mode: 'none' };
       return {
@@ -754,6 +1245,7 @@ export class LLMConfigStore {
   }
 
   summary(): LLMConfigSummary {
+    if (this.insecureConfigError) throw this.insecureConfigError;
     if (this.saved) {
       const hasKey = Boolean(this.saved.api_key);
       return {
@@ -867,6 +1359,7 @@ export class LLMConfigStore {
       }
     }
     this.saved = record;
+    this.insecureConfigError = undefined;
     return this.summary();
   }
 

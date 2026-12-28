@@ -9,6 +9,7 @@ import { isFileServingAllowed, resolveConfig } from 'vite';
 import {
   buildLLMTestPayload,
   buildLLMUpdatePayload,
+  didLLMEndpointChange,
   EnvironmentDialog,
   normalizeLLMEndpoint,
   runGuardedLLMProbe,
@@ -60,27 +61,53 @@ test('validateLLMForm enforces http(s) URL, query/fragment ban, credentials, con
   assert.equal(validateLLMForm({ baseUrl: 'https://api.openai.com/v1', protocol: 'openai-completions', model: 'gpt-4o-mini' }), null);
   assert.equal(validateLLMForm({ baseUrl: 'http://127.0.0.1:11434/v1', protocol: 'anthropic-messages', model: 'claude-sonnet' }), null);
   assert.equal(validateLLMForm({ baseUrl: 'https://api.openai.com/v1', protocol: 'openai-completions', model: '模型-v2', apiKey: 'sk-ok-1234' }), null);
+  assert.equal(validateLLMForm({ baseUrl: 'https://api.openai.com/v1', protocol: 'openai-completions', model: '🚀'.repeat(200), apiKey: 'sk-1' }), null);
   assert.match(validateLLMForm({ baseUrl: '', protocol: 'openai-completions', model: 'm' }) ?? '', /Base URL/);
   assert.match(validateLLMForm({ baseUrl: 'ftp://example.com/v1', protocol: 'openai-completions', model: 'm' }) ?? '', /http/);
   assert.match(validateLLMForm({ baseUrl: 'https://user:pass@api.example.com/v1', protocol: 'openai-completions', model: 'm' }) ?? '', /凭据/);
   assert.match(validateLLMForm({ baseUrl: 'https://@api.example.com/v1', protocol: 'openai-completions', model: 'm' }) ?? '', /凭据/);
   assert.match(validateLLMForm({ baseUrl: 'https://api.example.com/v1?api_key=sk-secret', protocol: 'openai-completions', model: 'm' }) ?? '', /查询参数/);
   assert.match(validateLLMForm({ baseUrl: 'https://api.example.com/v1#token=sk-secret', protocol: 'openai-completions', model: 'm' }) ?? '', /片段/);
+  assert.match(validateLLMForm({ baseUrl: '\u0085https://api.example.com/v1', protocol: 'openai-completions', model: 'm' }) ?? '', /控制字符/);
   assert.match(validateLLMForm({ baseUrl: 'https://api.example.com/v1\u0085', protocol: 'openai-completions', model: 'm' }) ?? '', /控制字符/);
   assert.match(validateLLMForm({ baseUrl: 'https://api.example.com/' + 'a'.repeat(2040), protocol: 'openai-completions', model: 'm' }) ?? '', /2048/);
   assert.match(validateLLMForm({ baseUrl: 'https://api.example.com/v1', protocol: 'bad-proto', model: 'm' }) ?? '', /协议/);
   assert.match(validateLLMForm({ baseUrl: 'https://api.example.com/v1', protocol: 'openai-completions', model: '   ' }) ?? '', /模型/);
   assert.match(validateLLMForm({ baseUrl: 'https://api.example.com/v1', protocol: 'openai-completions', model: 'a'.repeat(257) }) ?? '', /模型/);
   assert.match(validateLLMForm({ baseUrl: 'https://api.example.com/v1', protocol: 'openai-completions', model: '光'.repeat(342) }) ?? '', /模型/);
+  assert.match(validateLLMForm({ baseUrl: 'https://api.example.com/v1', protocol: 'openai-completions', model: '\u0085model' }) ?? '', /模型/);
   assert.match(validateLLMForm({ baseUrl: 'https://api.example.com/v1', protocol: 'openai-completions', model: 'bad\u009fmodel' }) ?? '', /模型/);
+  assert.match(validateLLMForm({ baseUrl: 'https://api.example.com/v1', protocol: 'openai-completions', model: 'm', apiKey: 'abc' }) ?? '', /API Key/);
+  assert.match(validateLLMForm({ baseUrl: 'https://api.example.com/v1', protocol: 'openai-completions', model: 'm', apiKey: '\u0085sk-valid' }) ?? '', /API Key/);
   assert.match(validateLLMForm({ baseUrl: 'https://api.example.com/v1', protocol: 'openai-completions', model: 'm', apiKey: 'sk-\u007f-bad' }) ?? '', /API Key/);
   assert.match(validateLLMForm({ baseUrl: 'https://api.example.com/v1', protocol: 'openai-completions', model: 'm', apiKey: 'k'.repeat(4097) }) ?? '', /API Key/);
 });
 
-test('normalizeLLMEndpoint canonicalizes trailing slashes, host case, and default ports', () => {
+test('normalizeLLMEndpoint and didLLMEndpointChange detect substantive endpoint/protocol switches for draft key clearing', () => {
   assert.equal(
     normalizeLLMEndpoint('https://API.Example.com:443/v1/', 'openai-completions'),
     normalizeLLMEndpoint('https://api.example.com/v1', 'openai-completions'),
+  );
+  assert.equal(
+    didLLMEndpointChange(
+      { baseUrl: 'https://api.example.com/v1', protocol: 'openai-completions' },
+      { baseUrl: 'https://API.example.com:443/v1/', protocol: 'openai-completions' },
+    ),
+    false,
+  );
+  assert.equal(
+    didLLMEndpointChange(
+      { baseUrl: 'https://api.example.com/v1', protocol: 'openai-completions' },
+      { baseUrl: 'https://other.example.com/v1', protocol: 'openai-completions' },
+    ),
+    true,
+  );
+  assert.equal(
+    didLLMEndpointChange(
+      { baseUrl: 'https://api.example.com/v1', protocol: 'openai-completions' },
+      { baseUrl: 'https://api.example.com/v1', protocol: 'anthropic-messages' },
+    ),
+    true,
   );
   assert.notEqual(
     normalizeLLMEndpoint('https://api.example.com/v1', 'openai-completions'),
@@ -213,6 +240,8 @@ test('TokenDialog locks inputs and buttons during initial config load and Enviro
     assert.match(llmHtml, /<select[^>]+disabled=""/);
     assert.match(llmHtml, /<button[^>]+disabled=""[^>]*>.*测试连接/);
     assert.match(llmHtml, /<button[^>]+type="submit"[^>]+disabled=""/);
+    // Native UTF-16 maxLength=256 is removed so Unicode code-point & UTF-8 byte validation governs
+    assert.doesNotMatch(llmHtml, /maxLength="256"/i);
 
     const longModel = 'organization/super-long-custom-photonics-model-name-2026-v3-instruct-preview';
     const envHtml = renderToStaticMarkup(createElement(EnvironmentDialog, {

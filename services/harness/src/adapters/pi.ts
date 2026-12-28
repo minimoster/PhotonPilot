@@ -5,12 +5,12 @@ import { isolatedWorkspace, optionalImport, packageInstalled } from './common.js
 import { createDomainTools, createV2Tools } from '../domain-tools.js';
 import {
   assertNoSecretInPayload,
+  classifyProbeError,
   createSafeLLMFetch,
   CUSTOM_LLM_PROVIDER_ID,
   LLMConfigStore,
-  sanitizeLLMError,
 } from '../llm-config.js';
-import type { LLMConfigTestResult, LLMProtocol, SafeFetchDeps } from '../llm-config.js';
+import type { LLMConfigTestResult, LLMProtocol, SafeFetchDeps, SafeLLMFetch } from '../llm-config.js';
 
 function attachSafeFetch(modelRuntime: any, safeFetch: typeof fetch): void {
   const proto = Object.getPrototypeOf(modelRuntime);
@@ -64,6 +64,15 @@ export class PiAdapter implements PlannerAdapter {
   }
 
   status(): RuntimeStatus {
+    const securityErr = this.configStore.getSecurityError();
+    if (securityErr) {
+      return {
+        id: this.id,
+        name: 'Pi Agent Harness',
+        available: false,
+        detail: '本地 LLM 配置文件权限或链接校验未通过，已拒绝加载；请修复权限后重试。',
+      };
+    }
     const resolved = this.configStore.resolve();
     const installed = packageInstalled('@earendil-works/pi-coding-agent');
     if (!installed) {
@@ -106,13 +115,13 @@ export class PiAdapter implements PlannerAdapter {
     if (!packageInstalled('@earendil-works/pi-coding-agent')) {
       throw new HarnessError('RUNTIME_UNAVAILABLE', '未安装 Pi SDK；运行 npm install 安装 optionalDependencies。', 503);
     }
-    const secrets = [target.apiKey, this.env.PI_API_KEY, this.env.HARNESS_TOKEN];
     const started = performance.now();
     const timeoutController = new AbortController();
     const timer = setTimeout(() => timeoutController.abort(), 20_000);
     const onExternalAbort = () => timeoutController.abort();
     signal?.addEventListener('abort', onExternalAbort, { once: true });
     if (signal?.aborted) timeoutController.abort();
+    const safeFetch = createSafeLLMFetch(this.env, this.safeFetchDeps);
     try {
       return await isolatedWorkspace(async cwd => {
         const sdk = await optionalImport('@earendil-works/pi-coding-agent');
@@ -125,7 +134,6 @@ export class PiAdapter implements PlannerAdapter {
           signal: timeoutController.signal,
         });
         registerCustomProvider(modelRuntime, CUSTOM_LLM_PROVIDER_ID, target.baseUrl, target.protocol, target.model);
-        const safeFetch = createSafeLLMFetch(this.env, this.safeFetchDeps);
         attachSafeFetch(modelRuntime, safeFetch);
         await modelRuntime.setRuntimeApiKey(CUSTOM_LLM_PROVIDER_ID, target.apiKey, { signal: timeoutController.signal });
         const model = modelRuntime.getModel(CUSTOM_LLM_PROVIDER_ID, target.model);
@@ -134,7 +142,7 @@ export class PiAdapter implements PlannerAdapter {
             ok: false,
             latency_ms: Math.max(0, Math.round(performance.now() - started)),
             model: target.model,
-            message: '无法注册自定义模型协议，请检查协议类型与模型名称。',
+            message: '无法注册自定义模型协议（MODEL_REGISTER_FAILED），请检查协议类型与模型名称。',
           };
         }
         const reply = await modelRuntime.completeSimple(
@@ -157,7 +165,8 @@ export class PiAdapter implements PlannerAdapter {
             ok: false,
             latency_ms,
             model: target.model,
-            message: sanitizeLLMError(reply.errorMessage || '模型探测请求失败', secrets),
+            // Never relay raw upstream error text to browsers; map to fixed local classification.
+            message: classifyProbeError(reply.errorMessage || reply.stopReason),
           };
         }
         return {
@@ -172,11 +181,12 @@ export class PiAdapter implements PlannerAdapter {
         ok: false,
         latency_ms: Math.max(0, Math.round(performance.now() - started)),
         model: target.model,
-        message: sanitizeLLMError(error, secrets),
+        message: classifyProbeError(error),
       };
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onExternalAbort);
+      await safeFetch.close();
     }
   }
 
@@ -190,6 +200,7 @@ export class PiAdapter implements PlannerAdapter {
       signal.throwIfAborted();
       let modelRuntime: any;
       let model: any;
+      let safeFetch: SafeLLMFetch | undefined;
       if (resolved.mode === 'custom') {
         // Custom LLM skips remote builtin catalog refresh; only the configured custom endpoint is contacted.
         modelRuntime = await sdk.ModelRuntime.create({
@@ -200,7 +211,8 @@ export class PiAdapter implements PlannerAdapter {
           signal,
         });
         registerCustomProvider(modelRuntime, resolved.provider, resolved.baseUrl, resolved.protocol, resolved.model);
-        attachSafeFetch(modelRuntime, createSafeLLMFetch(this.env, this.safeFetchDeps));
+        safeFetch = createSafeLLMFetch(this.env, this.safeFetchDeps);
+        attachSafeFetch(modelRuntime, safeFetch);
         await modelRuntime.setRuntimeApiKey(resolved.provider, resolved.apiKey, { signal });
         model = modelRuntime.getModel(resolved.provider, resolved.model);
       } else {
@@ -264,6 +276,7 @@ export class PiAdapter implements PlannerAdapter {
       } finally {
         signal.removeEventListener('abort', abort); unsubscribe();
         await session.dispose();
+        await safeFetch?.close();
       }
     });
   }

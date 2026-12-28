@@ -48,6 +48,7 @@ const LLM_MAX_BASE_URL_CHARS = 2048;
 const LLM_MAX_BASE_URL_BYTES = 2048;
 const LLM_MAX_MODEL_CHARS = 256;
 const LLM_MAX_MODEL_BYTES = 1024;
+const LLM_MIN_API_KEY_CHARS = 4;
 const LLM_MAX_API_KEY_CHARS = 4096;
 const LLM_MAX_API_KEY_BYTES = 4096;
 
@@ -68,13 +69,26 @@ export function normalizeLLMEndpoint(baseUrl: string, protocol: string): string 
   }
 }
 
+export function didLLMEndpointChange(
+  prev: { baseUrl: string; protocol: string },
+  next: { baseUrl: string; protocol: string },
+): boolean {
+  if (prev.protocol !== next.protocol) return true;
+  if (prev.baseUrl.trim() === next.baseUrl.trim()) return false;
+  const prevNorm = normalizeLLMEndpoint(prev.baseUrl, prev.protocol);
+  const nextNorm = normalizeLLMEndpoint(next.baseUrl, next.protocol);
+  if (prevNorm && nextNorm && prevNorm === nextNorm) return false;
+  return true;
+}
+
 export function validateLLMForm(input: { baseUrl: string; protocol: string; model: string; apiKey?: string }): string | null {
+  if (LLM_CONTROL_CHARS_RE.test(input.baseUrl)) return '请求地址不能包含空格或控制字符。';
   const baseUrl = input.baseUrl.trim();
   if (!baseUrl) return '请填写请求地址（Base URL）。';
   if (!withinUnicodeAndByteLimit(baseUrl, LLM_MAX_BASE_URL_CHARS, LLM_MAX_BASE_URL_BYTES)) {
     return '请求地址长度不能超过 2048 字符 / 字节。';
   }
-  if (LLM_CONTROL_CHARS_RE.test(baseUrl) || /\s/.test(baseUrl)) return '请求地址不能包含空格或控制字符。';
+  if (/\s/.test(baseUrl)) return '请求地址不能包含空格或控制字符。';
   let parsed: URL;
   try {
     parsed = new URL(baseUrl);
@@ -93,14 +107,20 @@ export function validateLLMForm(input: { baseUrl: string; protocol: string; mode
     return '请求地址不能包含内嵌凭据（username:password@）。';
   }
   if (!(LLM_PROTOCOLS as readonly string[]).includes(input.protocol)) return '不支持的协议类型。';
+  if (LLM_CONTROL_CHARS_RE.test(input.model)) {
+    return '请填写有效的模型名称（1–256 字符，不超过 1024 UTF-8 字节，无控制字符）。';
+  }
   const model = input.model.trim();
-  if (!model || !withinUnicodeAndByteLimit(model, LLM_MAX_MODEL_CHARS, LLM_MAX_MODEL_BYTES) || LLM_CONTROL_CHARS_RE.test(model)) {
+  if (!model || !withinUnicodeAndByteLimit(model, LLM_MAX_MODEL_CHARS, LLM_MAX_MODEL_BYTES)) {
     return '请填写有效的模型名称（1–256 字符，不超过 1024 UTF-8 字节，无控制字符）。';
   }
   if (input.apiKey !== undefined && input.apiKey !== '') {
-    const key = input.apiKey.trim();
-    if (!withinUnicodeAndByteLimit(key, LLM_MAX_API_KEY_CHARS, LLM_MAX_API_KEY_BYTES) || LLM_CONTROL_CHARS_RE.test(key)) {
+    if (LLM_CONTROL_CHARS_RE.test(input.apiKey)) {
       return 'API Key 包含非法控制字符或超过 4096 字符 / 字节上限。';
+    }
+    const key = input.apiKey.trim();
+    if (key && (Array.from(key).length < LLM_MIN_API_KEY_CHARS || !withinUnicodeAndByteLimit(key, LLM_MAX_API_KEY_CHARS, LLM_MAX_API_KEY_BYTES))) {
+      return 'API Key 长度须为 4–4096 字符（不超过 4096 字节）且不含控制字符。';
     }
   }
   return null;
@@ -355,7 +375,14 @@ export function TokenDialog({
             disabled={inputsDisabled}
             autoComplete="off"
             value={baseUrl}
-            onChange={e => { setBaseUrl(e.target.value); markFormChanged(); }}
+            onChange={e => {
+              const nextUrl = e.target.value;
+              if (apiKey && didLLMEndpointChange({ baseUrl, protocol }, { baseUrl: nextUrl, protocol })) {
+                setApiKey('');
+              }
+              setBaseUrl(nextUrl);
+              markFormChanged();
+            }}
             placeholder="https://api.openai.com/v1"
           />
           <small>支持 OpenAI 官方、中转站或自建兼容地址（仅允许 http:// 或 https://，禁止内嵌凭据、查询参数与片段）。</small>
@@ -363,7 +390,18 @@ export function TokenDialog({
 
         <label className="field">
           协议类型
-          <select disabled={inputsDisabled} value={protocol} onChange={e => { setProtocol(e.target.value as LLMProtocol); markFormChanged(); }}>
+          <select
+            disabled={inputsDisabled}
+            value={protocol}
+            onChange={e => {
+              const nextProtocol = e.target.value as LLMProtocol;
+              if (apiKey && didLLMEndpointChange({ baseUrl, protocol }, { baseUrl, protocol: nextProtocol })) {
+                setApiKey('');
+              }
+              setProtocol(nextProtocol);
+              markFormChanged();
+            }}
+          >
             {LLM_PROTOCOLS.map(item => <option key={item} value={item}>{LLM_PROTOCOL_LABELS[item]}</option>)}
           </select>
         </label>
@@ -374,7 +412,6 @@ export function TokenDialog({
             type="text"
             required
             disabled={inputsDisabled}
-            maxLength={256}
             autoComplete="off"
             value={model}
             onChange={e => { setModel(e.target.value); markFormChanged(); }}

@@ -23,6 +23,7 @@ const (
 	maxLLMBaseURLBytes = 2048
 	maxLLMModelChars   = 256
 	maxLLMModelBytes   = 1024
+	minLLMAPIKeyChars  = 4
 	maxLLMAPIKeyChars  = 4096
 	maxLLMAPIKeyBytes  = 4096
 )
@@ -166,6 +167,9 @@ func validateLLMTargetHost(u *url.URL) error {
 }
 
 func validateLLMBaseURL(raw string) (string, error) {
+	if hasControlOrSpace(raw, false) {
+		return "", errors.New("base_url must not contain control characters")
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || utf8.RuneCountInString(trimmed) > maxLLMBaseURLChars || len(trimmed) > maxLLMBaseURLBytes || hasControlOrSpace(trimmed, true) {
 		return "", errors.New("base_url must be a valid HTTP(S) URL without control characters or whitespace")
@@ -203,8 +207,11 @@ func validateLLMProtocol(raw string) (string, error) {
 }
 
 func validateLLMModel(raw string) (string, error) {
+	if hasControlOrSpace(raw, false) {
+		return "", errors.New("model must be 1–256 characters (max 1024 UTF-8 bytes) without control characters")
+	}
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || utf8.RuneCountInString(trimmed) > maxLLMModelChars || len(trimmed) > maxLLMModelBytes || hasControlOrSpace(trimmed, false) {
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > maxLLMModelChars || len(trimmed) > maxLLMModelBytes {
 		return "", errors.New("model must be 1–256 characters (max 1024 UTF-8 bytes) without control characters")
 	}
 	return trimmed, nil
@@ -214,9 +221,16 @@ func validateLLMAPIKey(raw string) (string, error) {
 	if raw == "" {
 		return "", nil
 	}
-	trimmed := strings.TrimSpace(raw)
-	if utf8.RuneCountInString(trimmed) > maxLLMAPIKeyChars || len(trimmed) > maxLLMAPIKeyBytes || hasControlOrSpace(trimmed, false) {
+	if hasControlOrSpace(raw, false) {
 		return "", errors.New("api_key contains invalid characters or exceeds length limit")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	runes := utf8.RuneCountInString(trimmed)
+	if runes < minLLMAPIKeyChars || runes > maxLLMAPIKeyChars || len(trimmed) > maxLLMAPIKeyBytes {
+		return "", errors.New("api_key must be 4–4096 characters without control characters")
 	}
 	return trimmed, nil
 }
@@ -336,13 +350,13 @@ func (a *API) putLLMSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid_llm_config", err.Error())
 		return
 	}
+	if in.ClearAPIKey && strings.TrimSpace(in.APIKey) != "" {
+		writeError(w, 400, "invalid_llm_config", "Cannot set api_key and clear_api_key simultaneously")
+		return
+	}
 	apiKey, err := validateLLMAPIKey(in.APIKey)
 	if err != nil {
 		writeError(w, 400, "invalid_llm_config", err.Error())
-		return
-	}
-	if in.ClearAPIKey && apiKey != "" {
-		writeError(w, 400, "invalid_llm_config", "Cannot set api_key and clear_api_key simultaneously")
 		return
 	}
 	payload := llmConfigUpdateRequest{

@@ -93,13 +93,16 @@ export class PlannerService {
         });
         const response = await Promise.race([provider, cancelled]);
         const parsed = parseResponse(response, request);
-        const resolved = this.llmConfig.resolve();
-        const activeSecrets = [
-          resolved.mode === 'none' ? undefined : resolved.apiKey,
-          this.env.PI_API_KEY,
-          this.env.HARNESS_TOKEN,
-        ];
-        assertNoSecretInPayload(parsed, activeSecrets);
+        // Only scan credentialed LLM runtimes; offline deterministic demo never receives or accesses LLM secrets.
+        if (request.runtime !== 'demo') {
+          const resolved = this.llmConfig.resolve();
+          const activeSecrets = [
+            resolved.mode === 'none' ? undefined : resolved.apiKey,
+            this.env.PI_API_KEY,
+            this.env.HARNESS_TOKEN,
+          ];
+          assertNoSecretInPayload(parsed, activeSecrets);
+        }
         return parsed;
       } catch (error) {
         if (error instanceof HarnessError) throw error;

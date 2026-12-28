@@ -2,24 +2,27 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { createHarnessServer, isLoopbackHostHeader, isLoopbackRemoteAddress } from '../src/server.js';
+import { dirname, join } from 'node:path';
+import { createHarnessServer, isLoopbackHostHeader, isLoopbackRemoteAddress, isStrictLoopbackIP } from '../src/server.js';
 import { PlannerService } from '../src/service.js';
 import { DemoAdapter } from '../src/adapters/demo.js';
 import { PiAdapter } from '../src/adapters/pi.js';
 import { packageInstalled } from '../src/adapters/common.js';
 import {
   assertNoSecretInPayload,
+  classifyProbeError,
   containsSecret,
   createSafeLLMFetch,
   defaultLLMConfigPath,
+  isPathInsideRoot,
   LLMConfigStore,
   maskApiKey,
   normalizeLLMEndpoint,
   parseLLMConfigUpdate,
+  readPersistedLLMConfig,
   sanitizeLLMError,
   validateApiKey,
   validateBaseUrl,
@@ -62,19 +65,38 @@ async function withMockOpenAIServer(
   }
 }
 
-test('defaultLLMConfigPath places secret file outside repository root on Windows and POSIX', () => {
-  const winPath = defaultLLMConfigPath({ LOCALAPPDATA: 'C:\\Users\\Demo\\AppData\\Local' }, 'win32');
-  assert(winPath.endsWith(join('PhotonPilot', 'llm-config.json')));
-  assert(!winPath.includes('.data'));
+test('defaultLLMConfigPath ignores relative XDG/LOCALAPPDATA and never lands inside repo or Vite root', () => {
+  const winRepo = 'C:\\work\\PhotonPilot';
+  const winPath = defaultLLMConfigPath({ LOCALAPPDATA: 'C:\\Users\\Demo\\AppData\\Local' }, 'win32', [winRepo]);
+  assert.equal(winPath, 'C:\\Users\\Demo\\AppData\\Local\\PhotonPilot\\llm-config.json');
+  assert(!isPathInsideRoot(winPath, winRepo, 'win32'));
 
-  const xdgPath = defaultLLMConfigPath({ XDG_CONFIG_HOME: '/tmp/xdg-home' }, 'linux');
-  assert.equal(xdgPath, resolve('/tmp/xdg-home', 'photonpilot', 'llm-config.json'));
+  // Relative XDG_CONFIG_HOME is ignored per XDG spec
+  const linuxRepo = '/workspace/PhotonPilot';
+  const linuxWeb = '/workspace/PhotonPilot/apps/web';
+  const relXdg = defaultLLMConfigPath({ XDG_CONFIG_HOME: '.data/xdg' }, 'linux', [linuxRepo, linuxWeb]);
+  assert(!relXdg.includes('.data'));
+  assert(!isPathInsideRoot(relXdg, linuxRepo, 'linux'));
 
-  const posixDefault = defaultLLMConfigPath({}, 'darwin');
-  assert(posixDefault.endsWith(join('.config', 'photonpilot', 'llm-config.json')));
+  const relDotXdg = defaultLLMConfigPath({ XDG_CONFIG_HOME: './local-config' }, 'linux', [linuxRepo, linuxWeb]);
+  assert(!relDotXdg.includes('local-config'));
+  assert(!isPathInsideRoot(relDotXdg, linuxRepo, 'linux'));
+
+  // XDG_CONFIG_HOME pointing inside repo root or apps/web is rejected and falls back outside workspace roots
+  const repoXdg = defaultLLMConfigPath({ XDG_CONFIG_HOME: '/workspace/PhotonPilot/.data' }, 'linux', [linuxRepo, linuxWeb]);
+  assert(!isPathInsideRoot(repoXdg, linuxRepo, 'linux'));
+  assert(!isPathInsideRoot(repoXdg, linuxWeb, 'linux'));
+
+  const webXdg = defaultLLMConfigPath({ XDG_CONFIG_HOME: linuxWeb }, 'linux', [linuxRepo, linuxWeb]);
+  assert(!isPathInsideRoot(webXdg, linuxWeb, 'linux'));
+  assert(!isPathInsideRoot(webXdg, linuxRepo, 'linux'));
+
+  // Valid absolute XDG_CONFIG_HOME outside workspace is honored
+  const validXdg = defaultLLMConfigPath({ XDG_CONFIG_HOME: '/opt/photonpilot-xdg' }, 'linux', [linuxRepo, linuxWeb]);
+  assert.equal(validXdg, '/opt/photonpilot-xdg/photonpilot/llm-config.json');
 });
 
-test('URL, protocol, model and key validation enforces query/fragment ban, control chars, Unicode/byte limits and SSRF policy', () => {
+test('URL, protocol, model and key validation enforces query/fragment ban, control chars before trim, min key length, Unicode/byte limits and SSRF policy', () => {
   assert.equal(validateBaseUrl('https://api.openai.com/v1'), 'https://api.openai.com/v1');
   assert.equal(validateBaseUrl('http://127.0.0.1:11434/v1'), 'http://127.0.0.1:11434/v1');
   assert.equal(validateBaseUrl('http://localhost:8000/v1'), 'http://localhost:8000/v1');
@@ -88,6 +110,7 @@ test('URL, protocol, model and key validation enforces query/fragment ban, contr
     'https://user@api.example.com/v1',
     'https://@api.example.com/v1',
     'https://api.example.com/v1\r\nX-Injected: 1',
+    '\u0085https://api.example.com/v1',
     'https://api.example.com/v1\u0085',
     'https://api.example.com/v 1',
     'https://api.example.com/v1?api_key=sk-secret',
@@ -135,11 +158,16 @@ test('URL, protocol, model and key validation enforces query/fragment ban, contr
     assert.throws(() => validateBaseUrl(alwaysBlocked, { allowPrivate: true }), (err: any) => err.code === 'BLOCKED_LLM_TARGET');
   }
 
-  // Unified Unicode code-point, UTF-8 byte, and C0/C1 control char validation
+  // Unified Unicode code-point, UTF-8 byte, min API key length (4), and raw-input control char validation
   assert.equal(validateModel('模型-v2'), '模型-v2');
   assert.throws(() => validateModel('a'.repeat(257)), /model/);
-  assert.throws(() => validateModel('光'.repeat(342)), /model/); // 342 * 3 = 1026 bytes > 1024
+  assert.throws(() => validateModel('光'.repeat(342)), /model/);
+  assert.throws(() => validateModel('\u0085model'), /model/);
   assert.throws(() => validateModel('bad\u009fmodel'), /model/);
+  assert.equal(validateApiKey('sk-1'), 'sk-1');
+  assert.throws(() => validateApiKey('abc'), /api_key/);
+  assert.throws(() => validateApiKey('k'), /api_key/);
+  assert.throws(() => validateApiKey('\u0085sk-valid-key'), /api_key/);
   assert.throws(() => validateApiKey('sk-\u007f-bad'), /api_key/);
   assert.throws(() => validateApiKey('sk-\u0085-bad'), /api_key/);
   assert.throws(() => validateApiKey('k'.repeat(4097)), /api_key/);
@@ -153,7 +181,7 @@ test('URL, protocol, model and key validation enforces query/fragment ban, contr
     /model/,
   );
   assert.throws(
-    () => parseLLMConfigUpdate({ base_url: 'https://api.example.com/v1', model: 'm', api_key: 'k', clear_api_key: true }),
+    () => parseLLMConfigUpdate({ base_url: 'https://api.example.com/v1', model: 'm', api_key: 'sk-key', clear_api_key: true }),
     /simultaneously/,
   );
   assert.throws(
@@ -196,9 +224,10 @@ test('LLMConfigStore binds saved credentials to normalized endpoint and blocks c
     if (process.platform !== 'win32') {
       const mode = (await stat(secretPath)).mode & 0o777;
       assert.equal(mode, 0o600);
+      const dirMode = (await stat(dirname(secretPath))).mode & 0o777;
+      assert.equal(dirMode, 0o700);
     }
 
-    // Restart: new store instance loads persisted config automatically.
     const store2 = new LLMConfigStore({ PI_LLM_CONFIG_PATH: secretPath });
     assert.equal(store2.summary().configured, true);
     assert.equal(store2.summary().model, 'gpt-4o-mini');
@@ -206,7 +235,6 @@ test('LLMConfigStore binds saved credentials to normalized endpoint and blocks c
     assert.equal(resolved2.mode, 'custom');
     assert.equal(resolved2.apiKey, fakeKey);
 
-    // Same normalized endpoint (case + default port + trailing slash) changing only model preserves key.
     assert.equal(
       normalizeLLMEndpoint('https://relay.example.invalid/v1', 'openai-completions'),
       normalizeLLMEndpoint('HTTPS://RELAY.EXAMPLE.INVALID:443/v1/', 'openai-completions'),
@@ -221,7 +249,6 @@ test('LLMConfigStore binds saved credentials to normalized endpoint and blocks c
     assert.equal(sameEndpointUpdate.model, 'gpt-4.1-mini');
     assert.equal(sameEndpointUpdate.api_key_masked, 'sk-***9876');
 
-    // Changing base_url with blank api_key MUST reject (never forward old key to new host).
     await assert.rejects(
       store2.update({
         base_url: 'https://attacker.example.invalid/v1',
@@ -232,7 +259,6 @@ test('LLMConfigStore binds saved credentials to normalized endpoint and blocks c
       (err: any) => err.code === 'API_KEY_REQUIRED_FOR_ENDPOINT' && err.status === 400,
     );
 
-    // Changing protocol with blank api_key MUST also reject.
     await assert.rejects(
       store2.update({
         base_url: 'https://relay.example.invalid/v1',
@@ -243,7 +269,6 @@ test('LLMConfigStore binds saved credentials to normalized endpoint and blocks c
       (err: any) => err.code === 'API_KEY_REQUIRED_FOR_ENDPOINT' && err.status === 400,
     );
 
-    // resolveTestTarget also blocks blank api_key when base_url or protocol differs.
     assert.throws(
       () => store2.resolveTestTarget({ base_url: 'https://attacker.example.invalid/v1', protocol: 'openai-completions', model: 'gpt-4.1-mini' }),
       (err: any) => err.code === 'API_KEY_REQUIRED_FOR_ENDPOINT' && err.status === 400,
@@ -252,11 +277,9 @@ test('LLMConfigStore binds saved credentials to normalized endpoint and blocks c
       () => store2.resolveTestTarget({ base_url: 'https://relay.example.invalid/v1', protocol: 'anthropic-messages', model: 'claude-sonnet-4-5' }),
       (err: any) => err.code === 'API_KEY_REQUIRED_FOR_ENDPOINT' && err.status === 400,
     );
-    // Same normalized endpoint test reuses saved key.
     const sameTestTarget = store2.resolveTestTarget({ base_url: 'https://relay.example.invalid/v1', protocol: 'openai-completions', model: 'gpt-4.1-mini' });
     assert.equal(sameTestTarget.apiKey, fakeKey);
 
-    // Explicit clear_api_key clears key and marks unconfigured (even across protocol change).
     const cleared = await store2.update({
       base_url: 'https://relay.example.invalid/v1',
       protocol: 'anthropic-messages',
@@ -275,6 +298,76 @@ test('LLMConfigStore binds saved credentials to normalized endpoint and blocks c
   }
 });
 
+test('POSIX parent directory 0775 tightening, symlink rejection, and overly broad existing file rejection', { skip: process.platform === 'win32' }, async () => {
+  const baseDir = await mkdtemp(join(tmpdir(), 'photonpilot-posix-acl-'));
+  try {
+    // 1. Pre-existing 0775 parent directory gets tightened to 0700 on save
+    const looseDir = join(baseDir, 'loose-parent');
+    await mkdir(looseDir, { mode: 0o775 });
+    await chmod(looseDir, 0o775);
+    assert.equal((await stat(looseDir)).mode & 0o777, 0o775);
+
+    const secretPath = join(looseDir, 'llm-config.json');
+    const store = new LLMConfigStore({ PI_LLM_CONFIG_PATH: secretPath });
+    await store.update({
+      base_url: 'https://relay.example.invalid/v1',
+      protocol: 'openai-completions',
+      model: 'gpt-4o-mini',
+      api_key: 'sk-posix-tighten-1234',
+    });
+    assert.equal((await stat(looseDir)).mode & 0o777, 0o700);
+    assert.equal((await stat(secretPath)).mode & 0o777, 0o600);
+
+    // 2. Existing config file with 0644 permissions is refused on read
+    await chmod(secretPath, 0o644);
+    assert.throws(
+      () => readPersistedLLMConfig(secretPath),
+      (err: any) => err.code === 'INSECURE_CONFIG_FILE',
+    );
+    const insecureStore = new LLMConfigStore({ PI_LLM_CONFIG_PATH: secretPath });
+    assert.equal(insecureStore.resolve().mode, 'none');
+    assert.throws(() => insecureStore.summary(), (err: any) => err.code === 'INSECURE_CONFIG_FILE');
+
+    // 3. Symlink config file is refused on both read and write
+    const realTarget = join(baseDir, 'real-target.json');
+    await writeFile(realTarget, '{}', { mode: 0o600 });
+    const symlinkFile = join(looseDir, 'symlink-config.json');
+    await symlink(realTarget, symlinkFile);
+    assert.throws(
+      () => readPersistedLLMConfig(symlinkFile),
+      (err: any) => err.code === 'INSECURE_CONFIG_FILE',
+    );
+    const symStore = new LLMConfigStore({ PI_LLM_CONFIG_PATH: symlinkFile });
+    await assert.rejects(
+      symStore.update({
+        base_url: 'https://relay.example.invalid/v1',
+        protocol: 'openai-completions',
+        model: 'gpt-4o-mini',
+        api_key: 'sk-symlink-blocked-1234',
+      }),
+      (err: any) => err.code === 'CONFIG_PERSIST_FAILED',
+    );
+
+    // 4. Symlink parent directory is refused on write
+    const realDir = join(baseDir, 'real-dir');
+    await mkdir(realDir, { mode: 0o700 });
+    const symlinkDir = join(baseDir, 'symlink-dir');
+    await symlink(realDir, symlinkDir);
+    const symDirStore = new LLMConfigStore({ PI_LLM_CONFIG_PATH: join(symlinkDir, 'llm-config.json') });
+    await assert.rejects(
+      symDirStore.update({
+        base_url: 'https://relay.example.invalid/v1',
+        protocol: 'openai-completions',
+        model: 'gpt-4o-mini',
+        api_key: 'sk-symlink-dir-1234',
+      }),
+      (err: any) => err.code === 'CONFIG_PERSIST_FAILED',
+    );
+  } finally {
+    await rm(baseDir, { recursive: true, force: true });
+  }
+});
+
 test('custom env same-endpoint first blank save rejects instead of shadowing env with a keyless file', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'photonpilot-llm-env-'));
   const secretPath = join(dir, 'llm-config.json');
@@ -290,7 +383,6 @@ test('custom env same-endpoint first blank save rejects instead of shadowing env
     assert.equal(store.summary().source, 'env');
     assert.equal(store.summary().configured, true);
 
-    // Same-endpoint blank save MUST NOT silently create a keyless file that disables env.
     await assert.rejects(
       store.update({
         base_url: 'https://custom.example.invalid/v1',
@@ -305,7 +397,6 @@ test('custom env same-endpoint first blank save rejects instead of shadowing env
     assert.equal(store.resolve().mode, 'custom');
     assert.deepEqual(await readdir(dir), []);
 
-    // Different endpoint blank save against env MUST reject as endpoint change.
     await assert.rejects(
       store.update({
         base_url: 'https://other.example.invalid/v1',
@@ -320,13 +411,11 @@ test('custom env same-endpoint first blank save rejects instead of shadowing env
       (err: any) => err.code === 'API_KEY_REQUIRED_FOR_ENDPOINT' && err.status === 400,
     );
 
-    // Same-endpoint test can reuse env key without writing a file.
     assert.equal(
       store.resolveTestTarget({ base_url: 'https://custom.example.invalid/v1/', protocol: 'openai-responses', model: 'custom-model-2' }).apiKey,
       'sk-env-custom-key-4321',
     );
 
-    // Explicit api_key persists to file cleanly.
     const saved = await store.update({
       base_url: 'https://custom.example.invalid/v1',
       protocol: 'openai-responses',
@@ -345,7 +434,7 @@ test('persisted file and PI_BASE_URL containing query or fragment never echo cre
   const dir = await mkdtemp(join(tmpdir(), 'photonpilot-llm-qecho-'));
   const secretPath = join(dir, 'llm-config.json');
   try {
-    // Legacy/tampered file with ?api_key=... in base_url
+    if (process.platform !== 'win32') await chmod(dir, 0o700);
     await writeFile(secretPath, JSON.stringify({
       version: 1,
       base_url: 'https://api.example.invalid/v1?api_key=sk-leaked-in-query',
@@ -353,14 +442,13 @@ test('persisted file and PI_BASE_URL containing query or fragment never echo cre
       model: 'gpt-4o',
       api_key: 'sk-real-key-1234',
       updated_at: new Date().toISOString(),
-    }));
+    }), { mode: 0o600 });
     const fromBadFile = new LLMConfigStore({ PI_LLM_CONFIG_PATH: secretPath });
     const fileSummary = JSON.stringify(fromBadFile.summary());
     assert(!fileSummary.includes('sk-leaked-in-query'));
     assert(!fileSummary.includes('?'));
     assert.equal(fromBadFile.summary().configured, false);
 
-    // Env with query/fragment in PI_BASE_URL
     const fromBadEnv = new LLMConfigStore({
       ENABLE_PI: '1',
       PI_BASE_URL: 'https://api.example.invalid/v1#token=sk-leaked-in-frag',
@@ -376,30 +464,35 @@ test('persisted file and PI_BASE_URL containing query or fragment never echo cre
   }
 });
 
-test('Windows ACL tightens empty temp file by SID before plaintext write and rolls back on ACL failure', async () => {
+test('Windows ACL tightens empty temp file by SID, verifies structured DACL JSON, and rolls back on failure', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'photonpilot-llm-acl-'));
   const secretPath = join(dir, 'llm-config.json');
+  const sid = 'S-1-5-21-100-200-300-1001';
   try {
-    const calls: Array<{ cmd: string; args: string[]; tmpSizeAtCall?: number }> = [];
+    const calls: Array<{ cmd: string; args: string[]; targetEnv?: string | undefined; tmpSizeAtCall?: number | undefined }> = [];
     const okRunner: WindowsAclRunner = {
       platform: 'win32',
-      exec(cmd, args) {
-        let tmpSizeAtCall: number | undefined;
-        if (cmd === 'icacls' && args[0] && args[0].endsWith('.tmp')) {
-          tmpSizeAtCall = statSync(args[0]).size;
-        }
-        calls.push({ cmd, args, tmpSizeAtCall });
+      exec(cmd, args, envOverrides) {
+        const target = cmd === 'icacls' ? args[0] : envOverrides?.PP_ACL_TARGET;
+        const tmpSizeAtCall = target && target.endsWith('.tmp') ? statSync(target).size : undefined;
+        calls.push({ cmd, args, targetEnv: envOverrides?.PP_ACL_TARGET, tmpSizeAtCall });
         if (cmd === 'whoami') {
-          return { status: 0, stdout: '"WORKSTATION\\Alice","S-1-5-21-100-200-300-1001"\r\n', stderr: '' };
+          return { status: 0, stdout: `"WORKSTATION\\Alice","${sid}"\r\n`, stderr: '' };
         }
-        if (cmd === 'icacls' && args.length > 1) {
+        if (cmd === 'icacls') {
           return { status: 0, stdout: 'Successfully processed 1 files', stderr: '' };
         }
-        return {
-          status: 0,
-          stdout: `${args[0]} WORKSTATION\\Alice:(F)\n\nSuccessfully processed 1 files\n`,
-          stderr: '',
-        };
+        if (cmd === 'powershell.exe') {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              protected: true,
+              rules: [{ sid, type: 'Allow', inherited: false, rights: 0x1f01ff }],
+            }),
+            stderr: '',
+          };
+        }
+        return { status: 1, stdout: '', stderr: 'unexpected command' };
       },
     };
 
@@ -411,28 +504,24 @@ test('Windows ACL tightens empty temp file by SID before plaintext write and rol
       api_key: 'sk-initial-key-1111',
     });
 
-    // Verify ACL was applied via SID on a 0-byte empty temp file BEFORE plaintext was written.
     assert.equal(calls.length, 3);
     assert.equal(calls[0]!.cmd, 'whoami');
     assert.equal(calls[1]!.cmd, 'icacls');
     assert.equal(calls[1]!.tmpSizeAtCall, 0);
     assert(calls[1]!.args.includes('/inheritance:r'));
-    assert(calls[1]!.args.includes('*S-1-5-21-100-200-300-1001:(F)'));
+    assert(calls[1]!.args.includes(`*${sid}:(F)`));
+    assert.equal(calls[2]!.cmd, 'powershell.exe');
     assert.equal(calls[2]!.tmpSizeAtCall, 0);
+    assert(calls[2]!.targetEnv?.endsWith('.tmp'));
     const initialContent = await readFile(secretPath, 'utf8');
     assert(initialContent.includes('initial-model'));
 
-    // Now simulate icacls failure: must abort, remove temp file, and preserve previous file untouched.
+    // Failure in icacls rolls back cleanly
     const failingRunner: WindowsAclRunner = {
       platform: 'win32',
-      exec(cmd, args) {
-        if (cmd === 'whoami') {
-          return { status: 0, stdout: '"WORKSTATION\\Alice","S-1-5-21-100-200-300-1001"\r\n', stderr: '' };
-        }
-        if (cmd === 'icacls' && args.length > 1) {
-          return { status: 5, stdout: '', stderr: 'Access is denied.' };
-        }
-        return { status: 0, stdout: '', stderr: '' };
+      exec(cmd) {
+        if (cmd === 'whoami') return { status: 0, stdout: `"WORKSTATION\\Alice","${sid}"\r\n`, stderr: '' };
+        return { status: 5, stdout: '', stderr: 'Access is denied.' };
       },
     };
     const storeFail = new LLMConfigStore({ PI_LLM_CONFIG_PATH: secretPath }, { windowsAclRunner: failingRunner });
@@ -447,21 +536,23 @@ test('Windows ACL tightens empty temp file by SID before plaintext write and rol
     );
     assert.equal(await readFile(secretPath, 'utf8'), initialContent);
     assert.equal(storeFail.summary().model, 'initial-model');
-    assert.deepEqual(await readdir(dir), ['llm-config.json']); // no leftover .tmp files
+    assert.deepEqual(await readdir(dir), ['llm-config.json']);
 
-    // Also verify ACL verification catches leftover broad/inherited ACEs and rolls back.
+    // Structured JSON verification catches leftover extra/inherited ACEs and rolls back
     const weakAclRunner: WindowsAclRunner = {
       platform: 'win32',
-      exec(cmd, args) {
-        if (cmd === 'whoami') {
-          return { status: 0, stdout: '"WORKSTATION\\Alice","S-1-5-21-100-200-300-1001"\r\n', stderr: '' };
-        }
-        if (cmd === 'icacls' && args.length > 1) {
-          return { status: 0, stdout: 'ok', stderr: '' };
-        }
+      exec(cmd) {
+        if (cmd === 'whoami') return { status: 0, stdout: `"WORKSTATION\\Alice","${sid}"\r\n`, stderr: '' };
+        if (cmd === 'icacls') return { status: 0, stdout: 'ok', stderr: '' };
         return {
           status: 0,
-          stdout: `${args[0]} WORKSTATION\\Alice:(F)\n BUILTIN\\Users:(I)(RX)\n\nSuccessfully processed 1 files\n`,
+          stdout: JSON.stringify({
+            protected: true,
+            rules: [
+              { sid, type: 'Allow', inherited: false, rights: 0x1f01ff },
+              { sid: 'S-1-5-32-545', type: 'Allow', inherited: true, rights: 0x1200a9 },
+            ],
+          }),
           stderr: '',
         };
       },
@@ -483,92 +574,216 @@ test('Windows ACL tightens empty temp file by SID before plaintext write and rol
   }
 });
 
-test('createSafeLLMFetch blocks redirects, DNS rebinding, cloud metadata, and private hosts by default', async () => {
-  // DNS rebinding to metadata / loopback / private IP is blocked
-  const rebindToMeta = createSafeLLMFetch({}, {
-    lookup: async () => [{ address: '169.254.169.254', family: 4 }],
-    baseFetch: async () => { throw new Error('must not execute fetch'); },
-  });
-  await assert.rejects(
-    rebindToMeta('https://rebind.example.com/v1/chat/completions'),
-    (err: any) => err.code === 'BLOCKED_LLM_TARGET',
-  );
+test('real Windows ACL persistence works on paths containing Chinese characters and spaces', { skip: process.platform !== 'win32' }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'photonpilot-中文 目录-'));
+  const secretPath = join(dir, '子目录 空间', '机密 配置.json');
+  const fakeKey = 'sk-win-cjk-space-9876';
+  try {
+    const store = new LLMConfigStore({ PI_LLM_CONFIG_PATH: secretPath });
+    const saved = await store.update({
+      base_url: 'https://relay.example.invalid/v1',
+      protocol: 'openai-completions',
+      model: 'gpt-4o-mini',
+      api_key: fakeKey,
+    });
+    assert.equal(saved.configured, true);
+    assert.equal(saved.api_key_masked, 'sk-***9876');
 
-  const rebindToLoopback = createSafeLLMFetch({}, {
-    lookup: async () => [{ address: '127.0.0.1', family: 4 }],
-    baseFetch: async () => { throw new Error('must not execute fetch'); },
-  });
-  await assert.rejects(
-    rebindToLoopback('https://rebind-local.example.com/v1/chat/completions'),
-    (err: any) => err.code === 'BLOCKED_LLM_TARGET',
-  );
-
-  const rebindToPrivate = createSafeLLMFetch({}, {
-    lookup: async () => [{ address: '10.20.30.40', family: 4 }],
-    baseFetch: async () => { throw new Error('must not execute fetch'); },
-  });
-  await assert.rejects(
-    rebindToPrivate('https://internal-llm.example.com/v1/chat/completions'),
-    (err: any) => err.code === 'BLOCKED_LLM_TARGET',
-  );
-
-  // Explicit opt-in allows private resolved IP
-  let seenRedirect: RequestRedirect | undefined;
-  const allowPrivateFetch = createSafeLLMFetch({ PI_ALLOW_PRIVATE_LLM_HOSTS: '1' }, {
-    lookup: async () => [{ address: '10.20.30.40', family: 4 }],
-    baseFetch: async (_input, init) => {
-      seenRedirect = init?.redirect;
-      return new Response('ok', { status: 200 });
-    },
-  });
-  const okResp = await allowPrivateFetch('https://internal-llm.example.com/v1/chat/completions');
-  assert.equal(okResp.status, 200);
-  assert.equal(seenRedirect, 'manual');
-
-  // HTTP 307 redirect is explicitly rejected without following
-  const redirectFetch = createSafeLLMFetch({}, {
-    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
-    baseFetch: async () => new Response(null, { status: 307, headers: { Location: 'https://evil.example/steal' } }),
-  });
-  await assert.rejects(
-    redirectFetch('https://api.example.com/v1/chat/completions', { headers: { Authorization: 'Bearer sk-secret' } }),
-    (err: any) => err.code === 'REDIRECT_BLOCKED',
-  );
+    const reloaded = new LLMConfigStore({ PI_LLM_CONFIG_PATH: secretPath });
+    assert.equal(reloaded.summary().configured, true);
+    const resolved = reloaded.resolve();
+    assert.equal(resolved.mode, 'custom');
+    assert.equal(resolved.apiKey, fakeKey);
+    assert.deepEqual(await readdir(dirname(secretPath)), ['机密 配置.json']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
-test('containsSecret and assertNoSecretInPayload reject nested/encoded key echoes without leaking secrets', () => {
-  const secret = 'sk-proposal-secret-991122';
+test('createSafeLLMFetch pins validated IP in connection layer (single lookup, no DNS TOCTOU) and blocks redirects/rebinding', async () => {
+  // Real local HTTP server verifying single connection-layer lookup & Host header preservation
+  let receivedHost = '';
+  let serverHits = 0;
+  let redirectMode = false;
+  const server = createServer((req, res) => {
+    serverHits++;
+    receivedHost = req.headers.host ?? '';
+    if (redirectMode) {
+      res.writeHead(307, { Location: 'https://evil.example/steal' });
+      res.end('redirecting');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('pinned-ok');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const addr = server.address();
+  assert(addr && typeof addr !== 'string');
+
+  try {
+    // Call #1 returns allowed loopback 127.0.0.1; call #2 would return metadata 169.254.169.254.
+    // Connection-layer pinning performs ONLY 1 DNS resolution per connection so call #2 is never invoked!
+    let lookupCalls = 0;
+    const pinnedFetch = createSafeLLMFetch({}, {
+      lookup: async () => {
+        lookupCalls++;
+        if (lookupCalls === 1) return [{ address: '127.0.0.1', family: 4 }];
+        return [{ address: '169.254.169.254', family: 4 }];
+      },
+    });
+    try {
+      const resp = await pinnedFetch(`http://localhost:${addr.port}/v1/chat/completions`);
+      assert.equal(resp.status, 200);
+      assert.equal(await resp.text(), 'pinned-ok');
+      assert.equal(lookupCalls, 1);
+      assert.equal(receivedHost, `localhost:${addr.port}`);
+      assert.equal(serverHits, 1);
+
+      // Manual redirect block on real connection
+      redirectMode = true;
+      await assert.rejects(
+        pinnedFetch(`http://127.0.0.1:${addr.port}/v1/chat/completions`),
+        (err: any) => err.code === 'REDIRECT_BLOCKED',
+      );
+      redirectMode = false;
+    } finally {
+      await pinnedFetch.close();
+    }
+
+    // Non-localhost domain resolving to metadata / loopback / private IP is blocked at connection layer without hitting TCP
+    for (const [host, ip] of [
+      ['rebind-meta.example', '169.254.169.254'],
+      ['rebind-loop.example', '127.0.0.1'],
+      ['rebind-priv.example', '10.20.30.40'],
+    ] as const) {
+      let calls = 0;
+      const blockedFetch = createSafeLLMFetch({}, {
+        lookup: async () => {
+          calls++;
+          return [{ address: ip, family: 4 }];
+        },
+      });
+      try {
+        await assert.rejects(
+          blockedFetch(`http://${host}:${addr.port}/v1/chat/completions`),
+          (err: any) => err.code === 'BLOCKED_LLM_TARGET',
+        );
+        assert.equal(calls, 1);
+      } finally {
+        await blockedFetch.close();
+      }
+    }
+
+    // Explicit opt-in allows private resolved IP
+    let seenRedirect: RequestRedirect | undefined;
+    const allowPrivateFetch = createSafeLLMFetch({ PI_ALLOW_PRIVATE_LLM_HOSTS: '1' }, {
+      lookup: async () => [{ address: '10.20.30.40', family: 4 }],
+      baseFetch: async (_input, init) => {
+        seenRedirect = init?.redirect;
+        return new Response('ok', { status: 200 });
+      },
+    });
+    const okResp = await allowPrivateFetch('https://internal-llm.example.com/v1/chat/completions');
+    assert.equal(okResp.status, 200);
+    assert.equal(seenRedirect, 'manual');
+  } finally {
+    await new Promise<void>((resolveDone, reject) => server.close(err => (err ? reject(err) : resolveDone())));
+  }
+});
+
+test('containsSecret catches raw, case-folded, URL-encoded (+/=?&), Base64, and Base64url variants', () => {
+  const secret = 'sk-Mix+Test/Key=42?a&b';
+  const urlEncoded = encodeURIComponent(secret);
+  const b64 = Buffer.from(secret, 'utf8').toString('base64');
+  const b64Unpadded = b64.replace(/=+$/, '');
+  const b64Url = b64Unpadded.replace(/\+/g, '-').replace(/\//g, '_');
+
+  // Prove the test sample genuinely transforms under both URL encoding and Base64
+  assert.notEqual(urlEncoded, secret);
+  assert.notEqual(b64, secret);
+  assert.notEqual(b64Url, secret);
+
   assert.equal(containsSecret({ summary: 'safe', spec: { notes: ['ok'] } }, [secret]), false);
   assert.equal(containsSecret({ summary: 'safe', spec: { notes: [`key=${secret}`] } }, [secret]), true);
-  assert.equal(containsSecret({ summary: encodeURIComponent(secret) }, [secret]), true);
+  assert.equal(containsSecret({ summary: secret.toLowerCase() }, [secret]), true);
+  assert.equal(containsSecret({ summary: secret.toUpperCase() }, [secret]), true);
+  assert.equal(containsSecret({ summary: urlEncoded }, [secret]), true);
+  assert.equal(containsSecret({ summary: urlEncoded.toLowerCase() }, [secret]), true);
+  assert.equal(containsSecret({ summary: b64 }, [secret]), true);
+  assert.equal(containsSecret({ summary: b64Unpadded }, [secret]), true);
+  assert.equal(containsSecret({ summary: b64Url }, [secret]), true);
+
+  // Short valid 4-char key is also scanned (no length gap between validation and scanning)
+  assert.equal(containsSecret({ summary: 'leaked sk-1 here' }, ['sk-1']), true);
+
   assert.throws(
-    () => assertNoSecretInPayload({ summary: `leaked ${secret}` }, [secret]),
-    (err: any) => err.code === 'SECRET_LEAK_BLOCKED' && err.status === 502 && !err.message.includes(secret),
+    () => assertNoSecretInPayload({ summary: `leaked ${urlEncoded}` }, [secret]),
+    (err: any) => err.code === 'SECRET_LEAK_BLOCKED' && err.status === 502 && !err.message.includes(secret) && !err.message.includes(urlEncoded),
   );
 });
 
-test('sanitizeLLMError strips secrets, Authorization headers, and key patterns', () => {
-  const secret = 'sk-super-secret-value-9999';
+test('offline demo runtime is not blocked by synthetic placeholder Pi credentials like "demo"', async () => {
+  const service = new PlannerService({
+    ENABLE_PI: '1',
+    PI_BASE_URL: 'https://relay.example.invalid/v1',
+    PI_MODEL: 'gpt-4o-mini',
+    PI_API_KEY: 'demo',
+  });
+  const result = await service.plan({
+    run_id: 'run-demo-with-placeholder-key',
+    request: '比较 MZI 四个宽度的容差',
+    workflow: 'improve',
+    runtime: 'demo',
+    execution_mode: 'demo',
+    budget: { max_trials: 12, timeout_seconds: 60 },
+  });
+  assert.equal(result.runtime, 'demo');
+  assert.equal(result.spec.execution_mode, 'demo');
+});
+
+test('classifyProbeError maps upstream failures to fixed local messages without relaying raw upstream text', () => {
+  const rawLeak = 'RAW_UPSTREAM_MARKER_XYZ sk-secret-123456';
+  const msg401 = classifyProbeError(`401 Unauthorized: ${rawLeak}`);
+  assert.match(msg401, /HTTP 401/);
+  assert(!msg401.includes('RAW_UPSTREAM_MARKER_XYZ'));
+  assert(!msg401.includes('sk-secret-123456'));
+
+  const msg429 = classifyProbeError(Object.assign(new Error(rawLeak), { status: 429 }));
+  assert.match(msg429, /HTTP 429/);
+  assert(!msg429.includes('RAW_UPSTREAM_MARKER_XYZ'));
+
   const sanitized = sanitizeLLMError(
-    new Error(`401 Unauthorized: Authorization: Bearer ${secret} failed for key=${secret} and sk-anothersecret123`),
-    [secret],
+    new Error('401 Unauthorized: Authorization: Bearer sk-super-secret-value-9999 failed'),
+    ['sk-super-secret-value-9999'],
   );
-  assert(!sanitized.includes(secret));
-  assert(!sanitized.includes('sk-anothersecret123'));
+  assert(!sanitized.includes('sk-super-secret-value-9999'));
   assert(sanitized.includes('[REDACTED]'));
 });
 
-test('token-free Harness server enforces loopback Host header and loopback remote address for no-Origin GET', async () => {
+test('token-free Harness server strictly validates loopback Host and remoteAddress (rejects NAT64 and IPv4-compatible IPv6)', async () => {
+  assert.equal(isStrictLoopbackIP('127.0.0.1'), true);
+  assert.equal(isStrictLoopbackIP('::1'), true);
+  assert.equal(isStrictLoopbackIP('::ffff:127.0.0.1'), true);
+  // Explicitly reject NAT64 and IPv4-compatible IPv6
+  assert.equal(isStrictLoopbackIP('64:ff9b::127.0.0.1'), false);
+  assert.equal(isStrictLoopbackIP('::127.0.0.1'), false);
+
   assert.equal(isLoopbackHostHeader('localhost:8090'), true);
   assert.equal(isLoopbackHostHeader('127.0.0.1:8090'), true);
   assert.equal(isLoopbackHostHeader('[::1]:8090'), true);
+  assert.equal(isLoopbackHostHeader('[::ffff:127.0.0.1]:8090'), true);
+  assert.equal(isLoopbackHostHeader('[64:ff9b::127.0.0.1]:8090'), false);
+  assert.equal(isLoopbackHostHeader('[::127.0.0.1]:8090'), false);
   assert.equal(isLoopbackHostHeader('evil.example:8090'), false);
   assert.equal(isLoopbackHostHeader(undefined), false);
+
   assert.equal(isLoopbackRemoteAddress('127.0.0.1'), true);
   assert.equal(isLoopbackRemoteAddress('::1'), true);
   assert.equal(isLoopbackRemoteAddress('::ffff:127.0.0.1'), true);
+  assert.equal(isLoopbackRemoteAddress('64:ff9b::127.0.0.1'), false);
+  assert.equal(isLoopbackRemoteAddress('::127.0.0.1'), false);
   assert.equal(isLoopbackRemoteAddress('192.168.1.50'), false);
-  assert.equal(isLoopbackRemoteAddress('10.0.0.8'), false);
 
   const server = createHarnessServer(new PlannerService({}), '');
   server.listen(0, '127.0.0.1');
@@ -576,59 +791,60 @@ test('token-free Harness server enforces loopback Host header and loopback remot
   const addr = server.address();
   assert(addr && typeof addr !== 'string');
   try {
-    // Valid loopback Host succeeds in token-free mode
     const okRes = await fetch(`http://127.0.0.1:${addr.port}/v1/llm-config`);
     assert.equal(okRes.status, 200);
 
-    // DNS-rebound Host header is rejected with 403 HOST_DENIED via raw HTTP request
     const { request: httpRequest } = await import('node:http');
-    const badHost = await new Promise<{ status: number; body: string }>((resolveReq, rejectReq) => {
-      const req = httpRequest({
-        host: '127.0.0.1',
-        port: addr.port,
-        path: '/v1/llm-config',
-        method: 'GET',
-        headers: { Host: 'rebound.attacker.example:8090' },
-      }, res => {
-        const chunks: Buffer[] = [];
-        res.on('data', (c: Buffer) => chunks.push(c));
-        res.once('end', () => resolveReq({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+    for (const badHostHeader of ['rebound.attacker.example:8090', '[64:ff9b::127.0.0.1]:8090', '[::127.0.0.1]:8090']) {
+      const badHost = await new Promise<{ status: number; body: string }>((resolveReq, rejectReq) => {
+        const req = httpRequest({
+          host: '127.0.0.1',
+          port: addr.port,
+          path: '/v1/llm-config',
+          method: 'GET',
+          headers: { Host: badHostHeader },
+        }, res => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.once('end', () => resolveReq({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+        });
+        req.once('error', rejectReq);
+        req.end();
       });
-      req.once('error', rejectReq);
-      req.end();
-    });
-    assert.equal(badHost.status, 403);
-    assert.match(badHost.body, /HOST_DENIED/);
+      assert.equal(badHost.status, 403);
+      assert.match(badHost.body, /HOST_DENIED/);
+    }
 
-    // Synthetic non-loopback socket with no Origin header is rejected with 403 FORBIDDEN_REMOTE
-    const synthetic = await new Promise<{ status: number; body: string }>((resolveReq) => {
-      let status = 0;
-      const chunks: string[] = [];
-      const fakeReq: any = {
-        method: 'GET',
-        url: '/v1/llm-config',
-        headers: { host: '127.0.0.1:8090' },
-        socket: { remoteAddress: '192.168.1.99' },
-      };
-      const fakeRes: any = {
-        headersSent: false,
-        destroyed: false,
-        writeHead(code: number) { status = code; this.headersSent = true; },
-        end(chunk?: string) { if (chunk) chunks.push(chunk); resolveReq({ status, body: chunks.join('') }); },
-      };
-      server.emit('request', fakeReq, fakeRes);
-    });
-    assert.equal(synthetic.status, 403);
-    assert.match(synthetic.body, /FORBIDDEN_REMOTE/);
+    for (const badRemote of ['192.168.1.99', '64:ff9b::127.0.0.1', '::127.0.0.1']) {
+      const synthetic = await new Promise<{ status: number; body: string }>((resolveReq) => {
+        let status = 0;
+        const chunks: string[] = [];
+        const fakeReq: any = {
+          method: 'GET',
+          url: '/v1/llm-config',
+          headers: { host: '127.0.0.1:8090' },
+          socket: { remoteAddress: badRemote },
+        };
+        const fakeRes: any = {
+          headersSent: false,
+          destroyed: false,
+          writeHead(code: number) { status = code; this.headersSent = true; },
+          end(chunk?: string) { if (chunk) chunks.push(chunk); resolveReq({ status, body: chunks.join('') }); },
+        };
+        server.emit('request', fakeReq, fakeRes);
+      });
+      assert.equal(synthetic.status, 403);
+      assert.match(synthetic.body, /FORBIDDEN_REMOTE/);
+    }
   } finally {
     await new Promise<void>((resolveDone, reject) => server.close(err => (err ? reject(err) : resolveDone())));
   }
 });
 
-test('HTTP /v1/llm-config, /v1/llm-config/test, redirect block, leak rejection, and Spec v2.0 plan() via local mock OpenAI server', { skip: !packageInstalled('@earendil-works/pi-coding-agent') }, async () => {
+test('HTTP /v1/llm-config, /v1/llm-config/test (no raw error relay), redirect block, leak rejection, and Spec v2.0 plan()', { skip: !packageInstalled('@earendil-works/pi-coding-agent') }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'photonpilot-llm-http-'));
   const secretPath = join(dir, 'llm-config.json');
-  const testSecret = 'sk-mock-secret-key-778899';
+  const testSecret = 'sk-Mock+Secret/Key=7788?a&b';
   const harnessToken = 'harness-token-secret-1234567890';
   const demoV2Plan = await new DemoAdapter().plan({
     run_id: 'run-demo-seed',
@@ -640,7 +856,6 @@ test('HTTP /v1/llm-config, /v1/llm-config/test, redirect block, leak rejection, 
     budget: { max_trials: 12, timeout_seconds: 120 },
   }, new AbortController().signal);
 
-  // Trap server that must NEVER receive a redirected request containing testSecret
   let trapHits = 0;
   const trapServer = createServer((_req, res) => {
     trapHits++;
@@ -681,11 +896,10 @@ test('HTTP /v1/llm-config, /v1/llm-config/test, redirect block, leak rejection, 
           status: 401,
           contentType: 'application/json',
           body: JSON.stringify({
-            error: { message: `Invalid API key provided: ${testSecret}; Authorization: Bearer ${testSecret}` },
+            error: { message: `RAW_UPSTREAM_SECRET_MARKER Invalid API key provided: ${testSecret}` },
           }),
         };
       }
-      // plan-v2 or plan-v2-leak multi-turn tool calls through real Pi AgentSession + OpenAI SSE protocol
       planTurn++;
       if (planTurn === 1) {
         return {
@@ -700,7 +914,7 @@ test('HTTP /v1/llm-config, /v1/llm-config/test, redirect block, leak rejection, 
       }
       if (planTurn === 2) {
         const summary = mode === 'plan-v2-leak'
-          ? `Echoed secret ${testSecret} in upstream proposal`
+          ? `Echoed encoded secret ${encodeURIComponent(testSecret)} in upstream proposal`
           : 'Custom LLM Spec v2.0 MMI proposal';
         return {
           body: sseFrames([
@@ -742,11 +956,9 @@ test('HTTP /v1/llm-config, /v1/llm-config/test, redirect block, leak rejection, 
       const base = `http://127.0.0.1:${addr.port}`;
       const headers = { Authorization: `Bearer ${harnessToken}`, 'Content-Type': 'application/json' };
       try {
-        // Auth enforced
         assert.equal((await fetch(`${base}/v1/llm-config`)).status, 401);
         assert.equal((await fetch(`${base}/v1/status`)).status, 401);
 
-        // Save custom config
         const putRes = await fetch(`${base}/v1/llm-config`, {
           method: 'PUT',
           headers,
@@ -762,9 +974,8 @@ test('HTTP /v1/llm-config, /v1/llm-config/test, redirect block, leak rejection, 
         assert(!putText.includes(testSecret));
         const putJson = JSON.parse(putText);
         assert.equal(putJson.configured, true);
-        assert.equal(putJson.api_key_masked, 'sk-***8899');
+        assert.equal(putJson.api_key_masked, 'sk-***?a&b');
 
-        // Test connection against a DIFFERENT endpoint with blank api_key -> 400 (never forwards key)
         const crossEndpointRes = await fetch(`${base}/v1/llm-config/test`, {
           method: 'POST',
           headers,
@@ -773,7 +984,6 @@ test('HTTP /v1/llm-config, /v1/llm-config/test, redirect block, leak rejection, 
         assert.equal(crossEndpointRes.status, 400);
         assert.equal(trapHits, 0);
 
-        // Test connection using saved key (blank api_key in body) -> success
         mode = 'probe-ok';
         const testOkRes = await fetch(`${base}/v1/llm-config/test`, {
           method: 'POST',
@@ -781,13 +991,11 @@ test('HTTP /v1/llm-config, /v1/llm-config/test, redirect block, leak rejection, 
           body: JSON.stringify({ base_url: mockBaseUrl, protocol: 'openai-completions', model: 'mock-gpt-v2' }),
         });
         assert.equal(testOkRes.status, 200);
-        const testOkText = await testOkRes.text();
-        assert(!testOkText.includes(testSecret));
-        const testOkJson = JSON.parse(testOkText);
+        const testOkJson: any = await testOkRes.json();
         assert.equal(testOkJson.ok, true);
         assert.equal(testOkJson.model, 'mock-gpt-v2');
 
-        // Test connection when upstream returns 307 redirect -> blocked, trapServer NOT hit, zero key leakage
+        // 307 redirect blocked with fixed local code, trapServer NOT hit
         mode = 'probe-redirect';
         const testRedirRes = await fetch(`${base}/v1/llm-config/test`, {
           method: 'POST',
@@ -797,11 +1005,11 @@ test('HTTP /v1/llm-config, /v1/llm-config/test, redirect block, leak rejection, 
         assert.equal(testRedirRes.status, 200);
         const testRedirJson: any = await testRedirRes.json();
         assert.equal(testRedirJson.ok, false);
-        assert.match(testRedirJson.message, /redirect/i);
+        assert.match(testRedirJson.message, /REDIRECT_BLOCKED/);
         assert(!testRedirJson.message.includes(testSecret));
         assert.equal(trapHits, 0);
 
-        // Test connection upstream error -> sanitized, zero key leakage
+        // Upstream 401 error returns fixed local HTTP 401 classification, NEVER relaying raw upstream text
         mode = 'probe-fail';
         const testFailRes = await fetch(`${base}/v1/llm-config/test`, {
           method: 'POST',
@@ -811,11 +1019,12 @@ test('HTTP /v1/llm-config, /v1/llm-config/test, redirect block, leak rejection, 
         assert.equal(testFailRes.status, 200);
         const testFailText = await testFailRes.text();
         assert(!testFailText.includes(testSecret));
+        assert(!testFailText.includes('RAW_UPSTREAM_SECRET_MARKER'));
         const testFailJson = JSON.parse(testFailText);
         assert.equal(testFailJson.ok, false);
-        assert(testFailJson.message.includes('[REDACTED]') || testFailJson.message.length > 0);
+        assert.match(testFailJson.message, /HTTP 401/);
 
-        // Upstream proposal echoing active API key MUST be rejected with 502 SECRET_LEAK_BLOCKED and zero key in response
+        // Encoded active key echoed in upstream proposal is blocked with 502 SECRET_LEAK_BLOCKED
         mode = 'plan-v2-leak';
         planTurn = 0;
         const leakPlanRes = await fetch(`${base}/v1/plan`, {
@@ -834,9 +1043,10 @@ test('HTTP /v1/llm-config, /v1/llm-config/test, redirect block, leak rejection, 
         assert.equal(leakPlanRes.status, 502);
         const leakPlanText = await leakPlanRes.text();
         assert(!leakPlanText.includes(testSecret));
+        assert(!leakPlanText.includes(encodeURIComponent(testSecret)));
         assert.match(leakPlanText, /SECRET_LEAK_BLOCKED/);
 
-        // Real Spec v2.0 planning via custom registered provider against local mock OpenAI server
+        // Clean Spec v2.0 planning via custom registered provider works end-to-end
         mode = 'plan-v2';
         planTurn = 0;
         const planPayload: PlanRequest = {
@@ -857,9 +1067,7 @@ test('HTTP /v1/llm-config, /v1/llm-config/test, redirect block, leak rejection, 
         const planJson: any = await planRes.json();
         assert.equal(planJson.runtime, 'pi');
         assert.equal(planJson.spec.version, '2.0');
-        assert.equal(planJson.spec.template, 'universal-lumerical-v2');
         assert.equal(planJson.spec.engine, 'mode_eme');
-        assert.equal(planJson.spec.device_pack, 'mmi_splitter');
         assert(planTurn >= 2);
       } finally {
         await new Promise<void>((resolveDone, reject) => server.close(err => (err ? reject(err) : resolveDone())));

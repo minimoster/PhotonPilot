@@ -186,11 +186,16 @@ func TestLLMSettingsAuthOriginValidationAndSecretIsolation(t *testing.T) {
 		{"base_url": "http://192.168.1.50:11434/v1", "model": "m"},
 		{"base_url": "https://api.example.com:22/v1", "model": "m"},
 		{"base_url": "https://api.example.com/v1", "protocol": "bad-proto", "model": "m"},
+		{"base_url": "\u0085https://api.example.com/v1", "model": "m"},
+		{"base_url": "https://api.example.com/v1\u0085", "model": "m"},
+		{"base_url": "https://api.example.com/v1", "model": "\u0085model"},
 		{"base_url": "https://api.example.com/v1", "model": "bad\u0085model"},
 		{"base_url": "https://api.example.com/v1", "model": strings.Repeat("a", 257)},
 		{"base_url": "https://api.example.com/v1", "model": strings.Repeat("光", 342)},
+		{"base_url": "https://api.example.com/v1", "model": "m", "api_key": "abc"},
+		{"base_url": "https://api.example.com/v1", "model": "m", "api_key": "\u0085sk-valid-key"},
 		{"base_url": "https://api.example.com/v1", "model": "m", "api_key": "sk-\u007f-bad"},
-		{"base_url": "https://api.example.com/v1", "model": "m", "api_key": "k", "clear_api_key": true},
+		{"base_url": "https://api.example.com/v1", "model": "m", "api_key": "sk-k", "clear_api_key": true},
 	} {
 		if code, _, _ := send("PUT", "/api/settings/llm", bad, testUserToken, ""); code != 400 {
 			t.Fatalf("expected 400 for %+v, got %d", bad, code)

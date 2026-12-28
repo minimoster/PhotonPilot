@@ -5,12 +5,62 @@ import { isIP } from 'node:net';
 import { HarnessError } from './types.js';
 import { parseRequest } from './schema.js';
 import { PlannerService } from './service.js';
-import { classifyIPAddress } from './llm-config.js';
 
 const MAX_BODY = 256 * 1024;
 
 export function constantTimeToken(received: string, expected: string): boolean {
   return timingSafeEqual(createHash('sha256').update(received).digest(), createHash('sha256').update(expected).digest());
+}
+
+function expandStrictIPv6(raw: string): number[] | null {
+  if (raw.includes('%')) return null;
+  let addr = raw.toLowerCase();
+  const lastColon = addr.lastIndexOf(':');
+  if (lastColon >= 0 && addr.slice(lastColon + 1).includes('.')) {
+    const parts = addr.slice(lastColon + 1).split('.');
+    if (parts.length !== 4) return null;
+    const nums = parts.map(p => (/^\d+$/.test(p) ? Number(p) : -1));
+    if (nums.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    const hi = ((nums[0]! << 8) | nums[1]!).toString(16);
+    const lo = ((nums[2]! << 8) | nums[3]!).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  if (halves.length === 1 && left.length !== 8) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 0) return null;
+  const full = halves.length === 2 ? [...left, ...Array<string>(missing).fill('0'), ...right] : left;
+  if (full.length !== 8) return null;
+  const groups: number[] = [];
+  for (const g of full) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    groups.push(Number.parseInt(g, 16));
+  }
+  return groups;
+}
+
+/** Strict loopback check: allows ONLY IPv4 127.0.0.0/8, IPv6 ::1, and IPv4-mapped ::ffff:127.0.0.0/104. Rejects NAT64 and IPv4-compatible IPv6. */
+export function isStrictLoopbackIP(rawIp: string | undefined): boolean {
+  if (!rawIp) return false;
+  const trimmed = rawIp.trim();
+  const ver = isIP(trimmed);
+  if (ver === 4) {
+    return trimmed.startsWith('127.');
+  }
+  if (ver === 6) {
+    const g = expandStrictIPv6(trimmed);
+    if (!g) return false;
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = g as [number, number, number, number, number, number, number, number];
+    // Pure IPv6 loopback ::1
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1) return true;
+    // IPv4-mapped loopback ::ffff:127.0.0.0/104 ONLY (rejects NAT64 64:ff9b:: and IPv4-compatible ::127.0.0.1)
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff && ((g6 >> 8) & 0xff) === 127) return true;
+    return false;
+  }
+  return false;
 }
 
 export function isLoopbackHostHeader(authority: string | undefined): boolean {
@@ -34,14 +84,11 @@ export function isLoopbackHostHeader(authority: string | undefined): boolean {
   }
   host = host.replace(/\.$/, '').toLowerCase();
   if (host === 'localhost') return true;
-  return isIP(host) !== 0 && classifyIPAddress(host) === 'loopback';
+  return isStrictLoopbackIP(host);
 }
 
 export function isLoopbackRemoteAddress(remoteAddress: string | undefined): boolean {
-  if (!remoteAddress) return false;
-  const trimmed = remoteAddress.trim();
-  if (!trimmed) return false;
-  return isIP(trimmed) !== 0 && classifyIPAddress(trimmed) === 'loopback';
+  return isStrictLoopbackIP(remoteAddress);
 }
 
 export function createHarnessServer(service = new PlannerService(), token = process.env.HARNESS_TOKEN ?? ''): Server {
