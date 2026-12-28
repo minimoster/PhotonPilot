@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve, win32 as pathWin32 } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 as pathWin32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -44,8 +44,9 @@ function isInsideDir(candidate, dir) {
   const realDir = resolvePathThroughExistingAncestor(dir);
   const a = process.platform === 'win32' ? realCandidate.toLowerCase() : realCandidate;
   const b = process.platform === 'win32' ? realDir.toLowerCase() : realDir;
-  const rel = process.platform === 'win32' ? pathWin32.relative(b, a) : relative(b, a);
-  return rel === '' || (!rel.startsWith('..') && !(process.platform === 'win32' ? pathWin32.isAbsolute(rel) : isAbsolute(rel)));
+  const pathImpl = process.platform === 'win32' ? pathWin32 : { relative, isAbsolute, sep };
+  const rel = pathImpl.relative(b, a);
+  return !(rel === '..' || rel.startsWith(`..${pathImpl.sep}`) || pathImpl.isAbsolute(rel));
 }
 function resolveDefaultLLMConfigPath() {
   const forbidden = [root, join(root, 'apps/web')];

@@ -18,6 +18,7 @@ import {
   containsSecret,
   createSafeLLMFetch,
   defaultLLMConfigPath,
+  ensureSafeParentDirectory,
   isPathInsideRoot,
   LLMConfigStore,
   maskApiKey,
@@ -96,6 +97,41 @@ test('defaultLLMConfigPath ignores relative XDG/LOCALAPPDATA and never lands ins
   // Valid absolute XDG_CONFIG_HOME outside workspace is honored
   const validXdg = defaultLLMConfigPath({ XDG_CONFIG_HOME: '/opt/photonpilot-xdg' }, 'linux', [linuxRepo, linuxWeb]);
   assert.equal(validXdg, '/opt/photonpilot-xdg/photonpilot/llm-config.json');
+
+  // In-repo subdir starting with ".." (e.g. "..config") MUST be treated as inside the repo, never escaped
+  assert.equal(isPathInsideRoot('/workspace/PhotonPilot/..config/photonpilot/llm-config.json', linuxRepo, 'linux'), true);
+  assert.equal(isPathInsideRoot('C:\\work\\PhotonPilot\\..config\\PhotonPilot\\llm-config.json', winRepo, 'win32'), true);
+  assert.equal(isPathInsideRoot('/workspace/other/llm-config.json', linuxRepo, 'linux'), false);
+  const dotdotXdg = defaultLLMConfigPath({ XDG_CONFIG_HOME: '/workspace/PhotonPilot/..config' }, 'linux', [linuxRepo, linuxWeb]);
+  assert(!isPathInsideRoot(dotdotXdg, linuxRepo, 'linux'));
+});
+
+test('ensureSafeParentDirectory rejects concurrent broad-mode or symlink creation after ENOENT without calling chmod', async () => {
+  for (const racedStat of [
+    { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040775 },
+    { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o041777 },
+    { isSymbolicLink: () => true, isDirectory: () => false, uid: 1000, mode: 0o120777 },
+  ]) {
+    let lstatCalls = 0;
+    let mkdirCalls = 0;
+    await assert.rejects(
+      ensureSafeParentDirectory('/tmp/raced-parent', 'linux', {
+        getuid: () => 1000,
+        lstat: (async () => {
+          lstatCalls++;
+          if (lstatCalls === 1) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+          return racedStat as any;
+        }) as any,
+        mkdir: (async () => {
+          mkdirCalls++;
+          return undefined;
+        }) as any,
+      }),
+      (err: any) => err.code === 'INSECURE_CONFIG_DIRECTORY' && err.status === 500,
+    );
+    assert.equal(lstatCalls, 2);
+    assert.equal(mkdirCalls, 1);
+  }
 });
 
 test('URL, protocol, model and key validation enforces query/fragment ban, control chars before trim, min key length, Unicode/byte limits and SSRF policy', () => {

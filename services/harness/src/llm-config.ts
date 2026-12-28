@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
-import { chmod, lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { isIP } from 'node:net';
@@ -178,7 +178,7 @@ export function isPathInsideRoot(candidatePath: string, rootPath: string, platfo
   const compareCandidate = platform === 'win32' ? normCandidate.toLowerCase() : normCandidate;
   const compareRoot = platform === 'win32' ? normRoot.toLowerCase() : normRoot;
   const rel = pathImpl.relative(compareRoot, compareCandidate);
-  return rel === '' || (!rel.startsWith('..') && !pathImpl.isAbsolute(rel));
+  return !(rel === '..' || rel.startsWith(`..${pathImpl.sep}`) || pathImpl.isAbsolute(rel));
 }
 
 function isAbsoluteForPlatform(rawPath: string, platform: NodeJS.Platform): boolean {
@@ -1013,25 +1013,37 @@ function tightenWindowsPermissionsOrThrow(filePath: string, runner: WindowsAclRu
   verifyStructuredWindowsAclJson(sid, verify.stdout);
 }
 
-async function ensureSafeParentDirectory(dirPath: string, effectivePlatform: NodeJS.Platform): Promise<void> {
+export interface ParentDirFsOps {
+  lstat?: typeof lstat;
+  mkdir?: typeof mkdir;
+  getuid?: () => number;
+}
+
+export async function ensureSafeParentDirectory(
+  dirPath: string,
+  effectivePlatform: NodeJS.Platform,
+  fsOps: ParentDirFsOps = {},
+): Promise<void> {
+  const lstatFn = fsOps.lstat ?? lstat;
+  const mkdirFn = fsOps.mkdir ?? mkdir;
   if (effectivePlatform === 'win32') {
     try {
-      const existing = await lstat(dirPath);
+      const existing = await lstatFn(dirPath);
       if (existing.isSymbolicLink() || !existing.isDirectory()) {
         throw new HarnessError('INSECURE_CONFIG_DIRECTORY', 'Secret config parent directory must not be a symlink', 500);
       }
     } catch (err: any) {
       if (err instanceof HarnessError) throw err;
       if (err?.code !== 'ENOENT') throw err;
-      await mkdir(dirPath, { recursive: true, mode: 0o700 });
+      await mkdirFn(dirPath, { recursive: true, mode: 0o700 });
     }
     return;
   }
 
-  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  const uid = fsOps.getuid ? fsOps.getuid() : (typeof process.getuid === 'function' ? process.getuid() : undefined);
   let existing: Awaited<ReturnType<typeof lstat>> | undefined;
   try {
-    existing = await lstat(dirPath);
+    existing = await lstatFn(dirPath);
   } catch (err: any) {
     if (err?.code !== 'ENOENT') throw err;
   }
@@ -1055,9 +1067,9 @@ async function ensureSafeParentDirectory(dirPath: string, effectivePlatform: Nod
     return;
   }
 
-  await mkdir(dirPath, { recursive: true, mode: 0o700 });
-  await chmod(dirPath, 0o700);
-  const created = await lstat(dirPath);
+  // Create exclusively via mode 0o700 without path-based chmod; re-verify with lstat to reject concurrent races.
+  await mkdirFn(dirPath, { recursive: true, mode: 0o700 });
+  const created = await lstatFn(dirPath);
   const createdMode = Number(created.mode);
   if (
     created.isSymbolicLink() ||
