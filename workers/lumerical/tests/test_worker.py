@@ -18,6 +18,9 @@ from photonpilot_worker.worker import APIError, Client, InvalidResponse, Worker,
 from test_science import spec
 
 
+DEEP_HEARTBEAT = b"[" * 100_000 + b'"private-marker"' + b"]" * 100_000
+
+
 class FakeClient:
     def __init__(self, cancel=False):
         self.calls = []
@@ -108,7 +111,8 @@ class WorkerProtocolTests(unittest.TestCase):
         envelope = {"worker_id": "test-worker", "lease_token": "lease", "result": {"text": "光"}}
         overhead = len(json.dumps(envelope, allow_nan=False).encode())
         for delta, state in ((-1, "ok"), (0, "ok"), (1, "ok"), (1, "cancel"),
-                             (1, "expired"), (1, "drop"), (1, "bad")):
+                             (1, "expired"), (1, "drop"), (1, "bad"),
+                             (1, "deep"), (1, "unexpected")):
             with self.subTest(delta=delta, state=state), tempfile.TemporaryDirectory() as directory:
                 client = Client("http://127.0.0.1", "test")
                 worker = Worker(client, "test-worker", "demo", Path(directory))
@@ -130,6 +134,10 @@ class WorkerProtocolTests(unittest.TestCase):
                             raise APIError(409, "private-marker")
                         if state == "drop":
                             raise TimeoutError("private-marker")
+                        if state == "deep":
+                            return io.BytesIO(DEEP_HEARTBEAT)
+                        if state == "unexpected":
+                            raise RuntimeError("private-marker")
                         if state == "bad":
                             return io.BytesIO(b"private-marker")
                     if action == "complete":
@@ -155,7 +163,8 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertEqual(sizes, [size] if delta <= 0 else [])
                 message = f"Completion request too large ({size} bytes, limit {limit} bytes)"
                 self.assertEqual(errors, [message] if "fail" in expected else [])
-                reasons = {"expired": "HTTP 409", "drop": "communication error", "bad": "invalid response"}
+                reasons = {"expired": "HTTP 409", "drop": "communication error", "bad": "invalid response",
+                           "deep": "invalid response", "unexpected": "unexpected error"}
                 if state in reasons:
                     diagnostic = f"Heartbeat during oversize recheck: {reasons[state]}; lease renewal unconfirmed"
                     self.assertEqual(err.getvalue(), f"{diagnostic}. {message}\n")
@@ -273,9 +282,10 @@ class WorkerProtocolTests(unittest.TestCase):
             (False, b"{}", "invalid response"),
             (False, b'{"cancelled":0}', "invalid response"),
             (False, APIError(403, "private-marker"), "HTTP 403"),
+            (False, DEEP_HEARTBEAT, "invalid response"),
             (True, ConnectionError("private-marker"), "communication error"),
         ):
-            with self.subTest(running=running, response=response), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(running=running, reason=reason, deep=response is DEEP_HEARTBEAT), tempfile.TemporaryDirectory() as directory:
                 client = Client("http://127.0.0.1", "test")
                 worker = Worker(client, "test-worker", "demo", Path(directory))
                 paths, errors = [], []

@@ -320,12 +320,12 @@ class Worker:
             reply = self.client.post(endpoint + "/heartbeat", body)
         except APIError as exc:
             reason = f"HTTP {exc.status}"
-        except ValueError:
+        except (ValueError, RecursionError):
             reason = "invalid response"
         except (OSError, http.client.HTTPException):
             reason = "communication error"
         except Exception:
-            raise RuntimeError(f"Heartbeat {phase}: unexpected error; lease renewal unconfirmed") from None
+            reason = "unexpected error"
         else:
             if isinstance(reply, dict) and isinstance(reply.get("cancelled"), bool):
                 return reply["cancelled"]
