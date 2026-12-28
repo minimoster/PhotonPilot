@@ -431,10 +431,12 @@ function V2SMatrixView({ run, selectedCandidates, onSelectCandidate, onClearCand
 
   const cursorFromPointer = (event: ReactPointerEvent<SVGSVGElement>) => {
     if (!primaryPoints.length) return;
-    const rect = event.currentTarget.getBoundingClientRect();
-    const px = (event.clientX - rect.left) / rect.width * plotWidth;
-    if (px < left || px > plotWidth - right) return;
-    const t = (px - left) / innerWidth;
+    const screen = event.currentTarget.getScreenCTM?.();
+    if (!screen || innerWidth <= 0) return;
+    const { x: px } = new DOMPoint(event.clientX, event.clientY).matrixTransform(screen.inverse());
+    // Allow subpixel rounding at the two SVG boundaries. Singular inverses yield NaN.
+    if (!Number.isFinite(px) || px < left - 1e-4 || px > plotWidth - right + 1e-4) return;
+    const t = Math.max(0, Math.min(1, (px - left) / innerWidth));
     const pt = nearestSMatrixPoint(primaryPoints, lowX * (1 - t) + highX * t);
     if (pt) setCursor({ runId: run.id, wavelength: pt.wavelength_nm });
   };
