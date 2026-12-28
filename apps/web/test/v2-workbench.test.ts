@@ -394,3 +394,35 @@ test('SSR rendering covers v2 S-matrix canvas, Mode FDE, HEAT thermal view, INTE
   assert.match(reviewHtml, /temperature_map/);
   assert.match(reviewHtml, /确认并执行/);
 });
+
+test('SpecReview warns only for large valid native four-port MMI drafts', () => {
+  const render = (points: number, overrides: Partial<SpecV2> = {}, count = 9) => {
+    const run = makeV2Run('review', {
+      execution_mode: 'lumerical', engine: 'fdtd',
+      project_source: { mode: 'parameterized_builder', builder_id: 'mmi_2x2', stack_id: 'soi_220nm' },
+      wavelength_nm: { start: 1500, stop: 1600, points },
+      candidates: Array.from({ length: count }, (_, i) => ({ id: 'c' + i, values: { mmi_length: 30 + i } })),
+      corners: [{ id: 'nominal', offsets: {} }],
+      solver_settings: { mesh_accuracy: 3 }, max_trials: count,
+      ...overrides,
+    });
+    return renderToStaticMarkup(createElement(SpecReview, {
+      run: { ...run, status: 'awaiting_review', spec: run.spec! },
+      workers: [], connected: true, busy: false, onApprove: async () => {},
+    }));
+  };
+  assert.match(render(10001), /9 × 10001 = 90009.*24 MiB/);
+  assert.match(render(10001, {
+    port_mappings: ['p1', 'p2', 'p3', 'p4'].map(port_id => ({
+      port_id, monitor_object: port_id, result_dataset: 'S', mode_index: 2,
+    })),
+  }), /可选 T/);
+  assert.doesNotMatch(render(5800, {}, 10), /24 MiB/);
+  assert.match(render(5900, {}, 10), /24 MiB/);
+  for (const points of [9110, 9120]) assert.match(render(points, {}, 10), /24 MiB/);
+  for (const points of [0, 101, 10002]) assert.doesNotMatch(render(points), /24 MiB/);
+  assert.doesNotMatch(render(10001, {}, 1), /24 MiB/);
+  assert.doesNotMatch(render(10001, { execution_mode: 'demo' }), /24 MiB/);
+  assert.doesNotMatch(render(10001, { engine: 'mode_eme' }), /24 MiB/);
+  assert.doesNotMatch(render(10001, { project_source: { mode: 'parameterized_builder', builder_id: 'mmi_splitter' } }), /24 MiB/);
+});
