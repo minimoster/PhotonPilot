@@ -9,11 +9,12 @@ import tempfile
 import threading
 import time
 import unittest
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from photonpilot_worker.worker import APIError, Client, Worker, terminate_tree
+from photonpilot_worker.worker import APIError, Client, InvalidResponse, Worker, terminate_tree
 from test_science import spec
 
 
@@ -28,6 +29,79 @@ class FakeClient:
 
 
 class WorkerProtocolTests(unittest.TestCase):
+    def test_completion_http_framing(self):
+        ack = b'{"id":"size","status":"completed"}'
+        fixed = b"Content-Length: %d\r\n" % len(ack)
+        chunked = b"Transfer-Encoding: chunked\r\n"
+        chunks = b"\r\n%x\r\n%s\r\n0\r\n" % (len(ack), ack)
+        run = {"id": "size", "execution_mode": "demo", "budget": {"timeout_seconds": 30}}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                action = self.path.split("/")[-1]
+                actions.append(action)
+                reply = wire if action == "complete" else b'\r\n{"cancelled":false}'
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\n" + reply)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.shutdown)
+            client = Client(f"http://127.0.0.1:{server.server_port}", "test")
+            for valid, wire in (
+                (True, fixed + b"\r\n" + ack),
+                (True, chunked + chunks + b"\r\n"),
+                (True, chunked + chunks + b"X-Test: ok\r\n\r\n"),
+                (False, fixed + b"Content-Length: %d\r\n\r\n" % (len(ack) + 10) + ack),
+                (False, chunked + chunks),
+                (False, chunked + chunks + b"X-Test: ok\r\n"),
+                (False, fixed + chunked + chunks + b"\r\n"),
+            ):
+                actions = []
+                with self.subTest(wire=wire), tempfile.TemporaryDirectory() as directory, \
+                     patch("photonpilot_worker.worker.start_job") as spawn, \
+                     patch("sys.stdout", new_callable=io.StringIO) as out, \
+                     patch("sys.stderr", new_callable=io.StringIO) as err:
+                    def start(*args, cwd, **kwargs):
+                        Path(cwd, "result.json").write_text('{"result": {}}', encoding="utf-8")
+                        process = MagicMock()
+                        process.poll.return_value = process.returncode = 0
+                        return process
+
+                    spawn.side_effect = start
+                    Worker(client, "one", "demo", Path(directory)).run_job(run, "lease")
+                    self.assertEqual(actions, ["events", "heartbeat", "complete"])
+                    self.assertEqual("Completed size" in out.getvalue(), valid)
+                    self.assertEqual("Completion unconfirmed" in err.getvalue(), not valid)
+
+    def test_completion_response_boundaries(self):
+        client = Client("http://127.0.0.1", "test")
+        ack = b'{"id":"size","status":"completed"}'
+        old = 16 << 20
+
+        def post(data, length=None):
+            stream = io.BytesIO(data)
+            stream.status = 200
+            stream.headers = Message()
+            if length is not None:
+                stream.headers["Content-Length"] = str(length)
+            with patch.object(client.opener, "open", return_value=stream):
+                return client.post("/worker/runs/size/complete", b"{}")
+
+        for size in (len(ack), old - 1, old, old + 1, (24 << 20) + 2017):
+            with self.subTest(size=size):
+                self.assertEqual(post(ack.rjust(size)), json.loads(ack))
+        for data in (b"", b"{", b"{}", ack.replace(b"size", b"other"), ack.replace(b"completed", b"running"),
+                     ack.ljust(old) + b"!"):
+            with self.subTest(size=len(data)), self.assertRaises(ValueError):
+                post(data)
+        with self.assertRaises(InvalidResponse):
+            post(ack, len(ack) + 1)
+        with patch("photonpilot_worker.worker.COMPLETION_RESPONSE_LIMIT", len(ack)):
+            self.assertEqual(post(ack), json.loads(ack))
+            with self.assertRaises(InvalidResponse):
+                post(ack + b" ")
+
     def test_completion_wire_limit(self):
         limit = 25165824
         run = {"id": "size", "execution_mode": "demo", "budget": {"timeout_seconds": 30}}
@@ -55,6 +129,10 @@ class WorkerProtocolTests(unittest.TestCase):
                             raise APIError(409, "expired")
                     if action == "complete":
                         sizes.append(len(request.data))
+                        response = io.BytesIO(b'{"id":"size","status":"completed"}')
+                        response.headers = Message()
+                        response.status = 200
+                        return response
                     if action == "fail":
                         errors.append(json.loads(request.data)["error"])
                     return io.BytesIO(b'{"cancelled": false}')
@@ -132,7 +210,8 @@ class WorkerProtocolTests(unittest.TestCase):
 
     def test_completion_response_errors_only_report_validation_rejection(self):
         run = {"id": "run_check", "execution_mode": "demo", "budget": {"timeout_seconds": 30}}
-        for error in (TimeoutError(), ConnectionResetError(), APIError(503, "busy"), APIError(400, "invalid result")):
+        for error in (TimeoutError(), ConnectionResetError(), InvalidResponse("short response"),
+                      json.JSONDecodeError("bad response", "", 0), APIError(503, "busy"), APIError(400, "invalid result")):
             with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
                 client = Client("http://127.0.0.1", "test")
                 worker = Worker(client, "test-worker", "demo", Path(directory))
@@ -146,18 +225,22 @@ class WorkerProtocolTests(unittest.TestCase):
                         job.with_name("result.json").write_text('{"result": {}}', encoding="utf-8")
                     if action == "complete":
                         response = MagicMock()
+                        response.__enter__.return_value.headers = Message()
                         response.__enter__.return_value.read.side_effect = error
                         return response
                     return io.BytesIO(b'{"cancelled": false}')
 
                 with patch.object(client.opener, "open", side_effect=respond), \
                      patch("photonpilot_worker.worker.start_job") as spawn, \
-                     patch("photonpilot_worker.worker.terminate_tree"):
+                     patch("photonpilot_worker.worker.terminate_tree"), \
+                     patch("sys.stderr", new_callable=io.StringIO) as stderr:
                     spawn.return_value.poll.return_value = spawn.return_value.returncode = 0
                     worker.run_job(run, "lease")
                 expected = ["events", "heartbeat", "complete"]
                 if isinstance(error, APIError) and error.status == 400:
                     expected.append("fail")
+                else:
+                    self.assertIn("Completion unconfirmed", stderr.getvalue())
                 self.assertEqual(paths, expected)
 
     def test_invalid_heartbeat_fences_running_and_finished_jobs(self):
