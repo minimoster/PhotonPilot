@@ -176,6 +176,23 @@ function cleanSolverSettings(ss?: SolverSettings): SolverSettings | undefined {
   return Object.keys(out).length ? out : undefined;
 }
 
+function MmiSizeNotice({ spec }: { spec: SpecV2 }) {
+  if (spec.execution_mode !== 'lumerical' || spec.engine !== 'fdtd' || spec.device_pack !== 'mmi_splitter'
+    || spec.project_source.mode !== 'parameterized_builder' || spec.project_source.builder_id !== 'mmi_2x2') return null;
+
+  const points = spec.wavelength_nm?.points;
+  const trials = spec.candidates.length * spec.corners.length;
+  // Screening only: 101 archived points cycled to 10 × 10001 rows encoded to
+  // 43,238,882 bytes with both native T values. Round up the observed mean.
+  const sampleBytesPerRow = 433;
+  if (!points || trials * points * sampleBytesPerRow < 24 * 1024 * 1024) return null;
+
+  return <p role="status" className="warning-text">
+    试次 × 采样点：{trials} × {points} = {trials * points} 行。结果可能超过 24 MiB 提交上限。
+    建议减少采样点或拆分候选。仅按单模、含双 T 的离线样本估算，实际大小随模式编号、可选 T 和数值精度变化。
+  </p>;
+}
+
 function SpecReviewV2({ run, planSummary, workers, busy, connected, onApprove }: {
   run: Run & { spec: SpecV2 };
   planSummary?: string;
@@ -483,6 +500,7 @@ function SpecReviewV2({ run, planSummary, workers, busy, connected, onApprove }:
         {validation.estimatedCostUnits !== null ? ` · 成本 ${validation.estimatedCostUnits} 单位` : ''}
         {!compatibleWorkers.length ? '。确认后任务将排队等待兼容执行器。' : '。'}
       </p>
+      {validation.valid && <MmiSizeNotice spec={normalizedDraft} />}
     </section>
 
     {planSummary && (run.runtime === 'pi' || tryParseAgentDiagnosis(planSummary)) && <PlanNoteCard summary={planSummary} />}
