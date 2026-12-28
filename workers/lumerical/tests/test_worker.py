@@ -107,7 +107,8 @@ class WorkerProtocolTests(unittest.TestCase):
         run = {"id": "size", "execution_mode": "demo", "budget": {"timeout_seconds": 30}}
         envelope = {"worker_id": "test-worker", "lease_token": "lease", "result": {"text": "光"}}
         overhead = len(json.dumps(envelope, allow_nan=False).encode())
-        for delta, state in ((-1, "ok"), (0, "ok"), (1, "ok"), (1, "cancel"), (1, "expired")):
+        for delta, state in ((-1, "ok"), (0, "ok"), (1, "ok"), (1, "cancel"),
+                             (1, "expired"), (1, "drop"), (1, "bad")):
             with self.subTest(delta=delta, state=state), tempfile.TemporaryDirectory() as directory:
                 client = Client("http://127.0.0.1", "test")
                 worker = Worker(client, "test-worker", "demo", Path(directory))
@@ -126,7 +127,11 @@ class WorkerProtocolTests(unittest.TestCase):
                         if state == "cancel":
                             return io.BytesIO(b'{"cancelled": true}')
                         if state == "expired":
-                            raise APIError(409, "expired")
+                            raise APIError(409, "private-marker")
+                        if state == "drop":
+                            raise TimeoutError("private-marker")
+                        if state == "bad":
+                            return io.BytesIO(b"private-marker")
                     if action == "complete":
                         sizes.append(len(request.data))
                         response = io.BytesIO(b'{"id":"size","status":"completed"}')
@@ -139,7 +144,8 @@ class WorkerProtocolTests(unittest.TestCase):
 
                 with patch.object(client.opener, "open", side_effect=respond), \
                      patch("photonpilot_worker.worker.start_job") as spawn, \
-                     patch("photonpilot_worker.worker.terminate_tree"):
+                     patch("photonpilot_worker.worker.terminate_tree"), \
+                     patch("sys.stderr", new_callable=io.StringIO) as err:
                     spawn.return_value.poll.return_value = spawn.return_value.returncode = 0
                     worker.run_job(run, "lease")
                 expected = ["events", "heartbeat", "complete" if delta <= 0 else "heartbeat"]
@@ -149,6 +155,12 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertEqual(sizes, [size] if delta <= 0 else [])
                 message = f"Completion request too large ({size} bytes, limit {limit} bytes)"
                 self.assertEqual(errors, [message] if "fail" in expected else [])
+                reasons = {"expired": "HTTP 409", "drop": "communication error", "bad": "invalid response"}
+                if state in reasons:
+                    diagnostic = f"Heartbeat during oversize recheck: {reasons[state]}; lease renewal unconfirmed"
+                    self.assertEqual(err.getvalue(), f"{diagnostic}. {message}\n")
+                elif state == "cancel":
+                    self.assertEqual(err.getvalue(), "")
 
 
     def test_artifact_upload_lease(self):
@@ -159,7 +171,7 @@ class WorkerProtocolTests(unittest.TestCase):
                 client = FakeClient()
                 worker = Worker(client, "test-worker", "demo", Path(directory))
                 worker.heartbeat_interval = 60 if case == "fast" else 0.01
-                actions, uploads, beats = [], [], []
+                actions, uploads, beats, errors = [], [], [], []
                 renewed = threading.Event()
                 cancelled = case in ("cancel", "cancel_error")
 
@@ -172,12 +184,14 @@ class WorkerProtocolTests(unittest.TestCase):
                         (root / "artifacts").mkdir()
                         for name in ("a.mat", "b.mat"):
                             (root / "artifacts" / name).touch()
+                    if action == "fail":
+                        errors.append(body["error"])
                     if action == "heartbeat" and uploads:
                         beats.append(threading.current_thread())
                         if len(beats) >= 2:
                             renewed.set()
                             if case == "disconnect":
-                                raise TimeoutError()
+                                raise TimeoutError("private-marker")
                             if case == "invalid":
                                 return {"cancelled": 0}
                             return {"cancelled": cancelled}
@@ -194,9 +208,18 @@ class WorkerProtocolTests(unittest.TestCase):
                 client.post = post
                 client.upload_artifact = upload
                 with patch("photonpilot_worker.worker.start_job") as spawn, \
-                     patch("photonpilot_worker.worker.terminate_tree"):
+                     patch("photonpilot_worker.worker.terminate_tree"), \
+                     patch("sys.stderr", new_callable=io.StringIO) as err:
                     spawn.return_value.poll.return_value = spawn.return_value.returncode = 0
                     worker.run_job(run, "lease")
+                if case in ("disconnect", "invalid"):
+                    reason = "communication error" if case == "disconnect" else "invalid response"
+                    diagnostic = f"Heartbeat during artifact upload: {reason}; lease renewal unconfirmed"
+                    self.assertEqual(errors, [diagnostic])
+                    self.assertIn(diagnostic, err.getvalue())
+                    self.assertNotIn("private-marker", err.getvalue())
+                if cancelled:
+                    self.assertEqual(err.getvalue(), "")
                 success = case in ("fast", "slow")
                 self.assertEqual(uploads, ["a.mat", "b.mat"] if success else ["a.mat"])
                 terminal = [a for a in actions if a in ("complete", "fail")]
@@ -245,11 +268,17 @@ class WorkerProtocolTests(unittest.TestCase):
 
     def test_invalid_heartbeat_fences_running_and_finished_jobs(self):
         run = {"id": "run_check", "execution_mode": "demo", "budget": {"timeout_seconds": 30}}
-        for running, response in ((True, b""), (False, b"{}"), (False, b'{"cancelled":0}')):
+        for running, response, reason in (
+            (True, b"", "invalid response"),
+            (False, b"{}", "invalid response"),
+            (False, b'{"cancelled":0}', "invalid response"),
+            (False, APIError(403, "private-marker"), "HTTP 403"),
+            (True, ConnectionError("private-marker"), "communication error"),
+        ):
             with self.subTest(running=running, response=response), tempfile.TemporaryDirectory() as directory:
                 client = Client("http://127.0.0.1", "test")
                 worker = Worker(client, "test-worker", "demo", Path(directory))
-                paths = []
+                paths, errors = [], []
 
                 def respond(request, **kwargs):
                     action = request.full_url.rsplit("/", 1)[-1]
@@ -257,15 +286,24 @@ class WorkerProtocolTests(unittest.TestCase):
                     if action == "events":
                         job = next(Path(directory).rglob("job.json"))
                         job.with_name("result.json").write_text('{"result": {}}', encoding="utf-8")
+                    if action == "fail":
+                        errors.append(json.loads(request.data)["error"])
+                    if action == "heartbeat" and isinstance(response, Exception):
+                        raise response
                     return io.BytesIO(response if action == "heartbeat" else b"{}")
 
                 with patch.object(client.opener, "open", side_effect=respond), \
                      patch("photonpilot_worker.worker.start_job") as spawn, \
-                     patch("photonpilot_worker.worker.terminate_tree") as terminate:
+                     patch("photonpilot_worker.worker.terminate_tree") as terminate, \
+                     patch("sys.stderr", new_callable=io.StringIO) as err:
                     spawn.return_value.poll.side_effect = [None, 0] if running else [0]
                     spawn.return_value.returncode = 0
                     worker.run_job(run, "lease")
                     self.assertEqual(paths, ["events", "heartbeat", "fail"])
+                    phase = "while running" if running else "before submission"
+                    self.assertEqual(errors, [f"Heartbeat {phase}: {reason}; lease renewal unconfirmed"])
+                    self.assertIn(errors[0], err.getvalue())
+                    self.assertNotIn("private-marker", err.getvalue())
                     if running:
                         terminate.assert_called_once_with(spawn.return_value)
                     self.assertIsNone(worker.active)

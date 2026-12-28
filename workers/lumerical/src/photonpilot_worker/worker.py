@@ -314,11 +314,23 @@ class Worker:
         if self.active is not None:
             terminate_tree(self.active)
 
-    def _heartbeat_cancelled(self, endpoint: str, body: dict[str, Any]) -> bool:
-        reply = self.client.post(endpoint + "/heartbeat", body)
-        if not isinstance(reply, dict) or not isinstance(reply.get("cancelled"), bool):
-            raise ValueError("Invalid heartbeat response; lease renewal unconfirmed")
-        return reply["cancelled"]
+    def _heartbeat_cancelled(self, endpoint: str, body: dict[str, Any], phase: str) -> bool:
+        # Only fixed categories may reach stderr or the persisted failure event.
+        try:
+            reply = self.client.post(endpoint + "/heartbeat", body)
+        except APIError as exc:
+            reason = f"HTTP {exc.status}"
+        except ValueError:
+            reason = "invalid response"
+        except (OSError, http.client.HTTPException):
+            reason = "communication error"
+        except Exception:
+            raise RuntimeError(f"Heartbeat {phase}: unexpected error; lease renewal unconfirmed") from None
+        else:
+            if isinstance(reply, dict) and isinstance(reply.get("cancelled"), bool):
+                return reply["cancelled"]
+            reason = "invalid response"
+        raise ValueError(f"Heartbeat {phase}: {reason}; lease renewal unconfirmed")
 
     def _upload_artifacts(self, artifacts: Path, run_id: str, credentials: dict[str, str]) -> list | None:
         paths = sorted(artifacts.iterdir())
@@ -334,7 +346,9 @@ class Worker:
             while not stop.wait(self.heartbeat_interval):
                 with gate:
                     try:
-                        cancelled = self._heartbeat_cancelled(f"/worker/runs/{run_id}", credentials)
+                        cancelled = self._heartbeat_cancelled(
+                            f"/worker/runs/{run_id}", credentials, "during artifact upload"
+                        )
                     except Exception as exc:
                         failure = exc
                         return
@@ -456,7 +470,9 @@ class Worker:
                         raise TimeoutError("Authorized solver time budget exhausted")
                     if now >= next_heartbeat:
                         # On a lost control connection, stop instead of executing beyond an uncertain lease.
-                        if self._heartbeat_cancelled(endpoint, {**credentials, "message": "Solver job process is active"}):
+                        if self._heartbeat_cancelled(
+                            endpoint, {**credentials, "message": "Solver job process is active"}, "while running"
+                        ):
                             terminate_tree(self.active)
                             return
                         next_heartbeat = now + self.heartbeat_interval
@@ -464,7 +480,7 @@ class Worker:
                 returncode = self.active.returncode
             if self.stopping:
                 raise RuntimeError("Worker stopped before result submission")
-            if self._heartbeat_cancelled(endpoint, credentials):
+            if self._heartbeat_cancelled(endpoint, credentials, "before submission"):
                 return
             if not result_file.exists():
                 raise RuntimeError(f"Solver process exited {returncode} without a result envelope")
@@ -488,14 +504,14 @@ class Worker:
             completion = encode_json({**credentials, "result": submit_result})
             if len(completion) > COMPLETION_LIMIT:
                 # Uploads and encoding may have outlived the lease.
+                message = f"Completion request too large ({len(completion)} bytes, limit {COMPLETION_LIMIT} bytes)"
                 try:
-                    if self._heartbeat_cancelled(endpoint, credentials):
+                    if self._heartbeat_cancelled(endpoint, credentials, "during oversize recheck"):
                         return
-                except (*CONTROL_ERRORS, ValueError):
+                except ValueError as exc:
+                    print(f"{exc}. {message}", file=sys.stderr, flush=True)
                     return
-                raise RuntimeError(
-                    f"Completion request too large ({len(completion)} bytes, limit {COMPLETION_LIMIT} bytes)"
-                )
+                raise RuntimeError(message)
             submitting = True
             self.client.post(endpoint + "/complete", completion)
             print(f"Completed {run_id} ({self.mode})", flush=True)
