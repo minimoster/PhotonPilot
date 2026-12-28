@@ -1,14 +1,47 @@
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { isIP } from 'node:net';
 import { HarnessError } from './types.js';
 import { parseRequest } from './schema.js';
 import { PlannerService } from './service.js';
+import { classifyIPAddress } from './llm-config.js';
 
 const MAX_BODY = 256 * 1024;
 
 export function constantTimeToken(received: string, expected: string): boolean {
   return timingSafeEqual(createHash('sha256').update(received).digest(), createHash('sha256').update(expected).digest());
+}
+
+export function isLoopbackHostHeader(authority: string | undefined): boolean {
+  if (!authority) return false;
+  const trimmed = authority.trim();
+  if (!trimmed || /[\s/@\\]/.test(trimmed)) return false;
+  let host = trimmed;
+  if (host.startsWith('[')) {
+    const end = host.indexOf(']');
+    if (end <= 1) return false;
+    const rest = host.slice(end + 1);
+    if (rest && !/^:\d{1,5}$/.test(rest)) return false;
+    host = host.slice(1, end);
+  } else {
+    const colon = host.indexOf(':');
+    if (colon >= 0) {
+      if (host.indexOf(':', colon + 1) >= 0) return false;
+      if (!/^\d{1,5}$/.test(host.slice(colon + 1))) return false;
+      host = host.slice(0, colon);
+    }
+  }
+  host = host.replace(/\.$/, '').toLowerCase();
+  if (host === 'localhost') return true;
+  return isIP(host) !== 0 && classifyIPAddress(host) === 'loopback';
+}
+
+export function isLoopbackRemoteAddress(remoteAddress: string | undefined): boolean {
+  if (!remoteAddress) return false;
+  const trimmed = remoteAddress.trim();
+  if (!trimmed) return false;
+  return isIP(trimmed) !== 0 && classifyIPAddress(trimmed) === 'loopback';
 }
 
 export function createHarnessServer(service = new PlannerService(), token = process.env.HARNESS_TOKEN ?? ''): Server {
@@ -19,6 +52,16 @@ export function createHarnessServer(service = new PlannerService(), token = proc
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const path = new URL(req.url ?? '/', 'http://localhost').pathname;
     try {
+      // Align token-free local mode with Go control plane: block DNS-rebound Host headers
+      // and non-loopback callers (including no-Origin GET requests).
+      if (!token) {
+        if (!isLoopbackHostHeader(req.headers.host)) {
+          throw new HarnessError('HOST_DENIED', 'Token-free local mode requires a localhost or loopback Host', 403);
+        }
+        if (!isLoopbackRemoteAddress(req.socket?.remoteAddress)) {
+          throw new HarnessError('FORBIDDEN_REMOTE', 'Token-free local mode accepts loopback callers only', 403);
+        }
+      }
       if (req.method === 'GET' && path === '/health') { reply(res, 200, { status: 'ok', version: '0.3.2', service: 'agent-harness' }); return; }
       // This is an internal service. Browser callers must use the Go control plane.
       if (req.headers.origin) throw new HarnessError('FORBIDDEN_ORIGIN', 'Call the harness through the control plane', 403);

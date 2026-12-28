@@ -105,7 +105,19 @@ func New(c Config) (*API, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &API{Store: st, Config: c, client: &http.Client{Timeout: 120 * time.Second}, ctx: ctx, cancel: cancel, planning: map[string]context.CancelFunc{}}
+	a := &API{
+		Store:  st,
+		Config: c,
+		client: &http.Client{
+			Timeout: 120 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		ctx:      ctx,
+		cancel:   cancel,
+		planning: map[string]context.CancelFunc{},
+	}
 	err = st.Update(func(s *State) error {
 		for id, r := range s.Runs {
 			if r.Status == "planning" {

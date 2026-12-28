@@ -55,7 +55,8 @@ HTTP defaults to `127.0.0.1:8090`. The main repository launcher supplies matchin
 | `PI_API_PROTOCOL` | Protocol for custom LLM: `openai-completions` (default), `openai-responses`, `anthropic-messages`, or `google-generative-ai` |
 | `PI_MODEL` | Explicit model ID available to your provider/custom endpoint |
 | `PI_API_KEY` | Provider or custom endpoint API key, injected into `ModelRuntime` only |
-| `PI_LLM_CONFIG_PATH` | Optional local restricted secret file path for runtime custom LLM settings (default `.data/llm-secret.json`, ignored by Git) |
+| `PI_LLM_CONFIG_PATH` | Optional local restricted secret file path for runtime custom LLM settings (defaults outside repo: `%LOCALAPPDATA%/PhotonPilot/llm-config.json` on Windows, `$XDG_CONFIG_HOME/photonpilot/llm-config.json` or `~/.config/photonpilot/llm-config.json` on POSIX) |
+| `PI_ALLOW_PRIVATE_LLM_HOSTS` | Set `1` to opt into private RFC1918/ULA LLM hosts; loopback (`localhost`/`127.0.0.1`/`::1`) and public hosts are allowed by default while cloud metadata/link-local remain blocked |
 
 No live model is enabled merely because Pi is installed. Never place credentials in frontend `VITE_*` variables, uploaded documents, Git, or prompts. Changing the model provider within Pi does not change the Agent framework.
 

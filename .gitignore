@@ -26,4 +26,5 @@ coverage/
 .codex/auth.json
 .pi/agent/auth.json
 llm-secret.json
+llm-config.json
 *.secret.json

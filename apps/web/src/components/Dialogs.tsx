@@ -43,10 +43,38 @@ const LLM_PROTOCOL_LABELS: Record<LLMProtocol, string> = {
   'google-generative-ai': 'Google Generative AI',
 };
 
-export function validateLLMForm(input: { baseUrl: string; protocol: string; model: string }): string | null {
+const LLM_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const LLM_MAX_BASE_URL_CHARS = 2048;
+const LLM_MAX_BASE_URL_BYTES = 2048;
+const LLM_MAX_MODEL_CHARS = 256;
+const LLM_MAX_MODEL_BYTES = 1024;
+const LLM_MAX_API_KEY_CHARS = 4096;
+const LLM_MAX_API_KEY_BYTES = 4096;
+
+function withinUnicodeAndByteLimit(value: string, maxChars: number, maxBytes: number): boolean {
+  return Array.from(value).length <= maxChars && new TextEncoder().encode(value).length <= maxBytes;
+}
+
+export function normalizeLLMEndpoint(baseUrl: string, protocol: string): string | null {
+  const trimmed = baseUrl.trim();
+  if (!trimmed || !(LLM_PROTOCOLS as readonly string[]).includes(protocol)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const normalizedPath = parsed.pathname.replace(/\/+$/, '') || '/';
+    return `${protocol}|${parsed.origin.toLowerCase()}${normalizedPath}`;
+  } catch {
+    return null;
+  }
+}
+
+export function validateLLMForm(input: { baseUrl: string; protocol: string; model: string; apiKey?: string }): string | null {
   const baseUrl = input.baseUrl.trim();
   if (!baseUrl) return '请填写请求地址（Base URL）。';
-  if (/[\u0000-\u001f\u007f\s]/.test(baseUrl)) return '请求地址不能包含空格或控制字符。';
+  if (!withinUnicodeAndByteLimit(baseUrl, LLM_MAX_BASE_URL_CHARS, LLM_MAX_BASE_URL_BYTES)) {
+    return '请求地址长度不能超过 2048 字符 / 字节。';
+  }
+  if (LLM_CONTROL_CHARS_RE.test(baseUrl) || /\s/.test(baseUrl)) return '请求地址不能包含空格或控制字符。';
   let parsed: URL;
   try {
     parsed = new URL(baseUrl);
@@ -54,6 +82,9 @@ export function validateLLMForm(input: { baseUrl: string; protocol: string; mode
     return '请求地址必须是合法的 http:// 或 https:// URL。';
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '请求地址必须使用 http:// 或 https:// 协议。';
+  if (parsed.search || parsed.hash || baseUrl.includes('?') || baseUrl.includes('#')) {
+    return '请求地址不能包含查询参数（?）或片段（#）。';
+  }
   const schemeSep = baseUrl.indexOf('://');
   const rest = baseUrl.slice(schemeSep + 3);
   const authEnd = rest.search(/[/?#]/);
@@ -63,8 +94,44 @@ export function validateLLMForm(input: { baseUrl: string; protocol: string; mode
   }
   if (!(LLM_PROTOCOLS as readonly string[]).includes(input.protocol)) return '不支持的协议类型。';
   const model = input.model.trim();
-  if (!model || model.length > 256 || /[\u0000-\u001f\u007f]/.test(model)) return '请填写有效的模型名称（1–256 字符）。';
+  if (!model || !withinUnicodeAndByteLimit(model, LLM_MAX_MODEL_CHARS, LLM_MAX_MODEL_BYTES) || LLM_CONTROL_CHARS_RE.test(model)) {
+    return '请填写有效的模型名称（1–256 字符，不超过 1024 UTF-8 字节，无控制字符）。';
+  }
+  if (input.apiKey !== undefined && input.apiKey !== '') {
+    const key = input.apiKey.trim();
+    if (!withinUnicodeAndByteLimit(key, LLM_MAX_API_KEY_CHARS, LLM_MAX_API_KEY_BYTES) || LLM_CONTROL_CHARS_RE.test(key)) {
+      return 'API Key 包含非法控制字符或超过 4096 字符 / 字节上限。';
+    }
+  }
   return null;
+}
+
+export async function runGuardedLLMProbe(
+  request: Promise<LLMConfigTestResult>,
+  expectedSeq: number,
+  expectedRevision: number,
+  currentState: () => { mounted: boolean; seq: number; revision: number },
+  onResult: (result: LLMConfigTestResult) => void,
+  onError: (message: string) => void,
+  onDone: () => void,
+): Promise<boolean> {
+  const isCurrent = () => {
+    const state = currentState();
+    return state.mounted && state.seq === expectedSeq && state.revision === expectedRevision;
+  };
+  try {
+    const result = await request;
+    if (!isCurrent()) return false;
+    onResult(result);
+    return true;
+  } catch (err) {
+    if (!isCurrent()) return false;
+    onError(err instanceof Error ? err.message : '测试连接请求失败');
+    return true;
+  } finally {
+    const state = currentState();
+    if (state.mounted && state.seq === expectedSeq) onDone();
+  }
 }
 
 export function buildLLMUpdatePayload(input: {
@@ -114,7 +181,7 @@ export function TokenDialog({
   const [tokenValue, setTokenValue] = useState(getToken());
 
   const [summary, setSummary] = useState<LLMConfigSummary | null>(null);
-  const [loadingConfig, setLoadingConfig] = useState(false);
+  const [loadingConfig, setLoadingConfig] = useState(true);
   const [baseUrl, setBaseUrl] = useState('');
   const [protocol, setProtocol] = useState<LLMProtocol>('openai-completions');
   const [model, setModel] = useState('');
@@ -126,17 +193,31 @@ export function TokenDialog({
   const [saveSuccess, setSaveSuccess] = useState('');
   const [probeResult, setProbeResult] = useState<LLMConfigTestResult | null>(null);
 
+  const mountedRef = useRef(true);
+  const formRevisionRef = useRef(0);
+  const probeSeqRef = useRef(0);
+
+  const markFormChanged = () => {
+    formRevisionRef.current += 1;
+    setSaveSuccess('');
+    setLlmError('');
+    setProbeResult(null);
+  };
+
   useEffect(() => {
+    mountedRef.current = true;
     let active = true;
     setLoadingConfig(true);
     setLlmError('');
     void api<LLMConfigSummary>('/settings/llm')
       .then(data => {
         if (!active) return;
+        formRevisionRef.current += 1;
         setSummary(data);
         setBaseUrl(asText(data.base_url));
         setProtocol((LLM_PROTOCOLS as readonly string[]).includes(data.protocol) ? data.protocol : 'openai-completions');
         setModel(asText(data.model));
+        setProbeResult(null);
       })
       .catch(err => {
         if (active) setLlmError(err instanceof Error ? err.message : '读取模型配置失败');
@@ -146,6 +227,7 @@ export function TokenDialog({
       });
     return () => {
       active = false;
+      mountedRef.current = false;
       setApiKey('');
     };
   }, []);
@@ -155,50 +237,89 @@ export function TokenDialog({
     onClose();
   };
 
+  const savedEndpoint = summary?.has_api_key && summary.base_url
+    ? normalizeLLMEndpoint(summary.base_url, summary.protocol)
+    : null;
+  const currentEndpoint = normalizeLLMEndpoint(baseUrl, protocol);
+  const endpointChanged = Boolean(
+    summary?.has_api_key && (
+      !savedEndpoint ||
+      (baseUrl.trim() !== '' && currentEndpoint !== savedEndpoint)
+    ),
+  );
+  const needsEnvPersistKey = Boolean(
+    summary?.source === 'env' && summary.has_api_key && !endpointChanged,
+  );
+  const inputsDisabled = loadingConfig || saving;
+
   const handleSaveLLM = async (event: FormEvent) => {
     event.preventDefault();
-    const errMsg = validateLLMForm({ baseUrl, protocol, model });
+    if (loadingConfig || saving || testing) return;
+    const errMsg = validateLLMForm({ baseUrl, protocol, model, apiKey });
     if (errMsg) { setLlmError(errMsg); return; }
+    if (!apiKey.trim() && !clearApiKey) {
+      if (endpointChanged) {
+        setLlmError('请求地址或协议已变更，请重新输入新 API Key，或点击“清除密钥”。');
+        return;
+      }
+      if (needsEnvPersistKey) {
+        setLlmError('当前密钥来自服务端环境变量，首次保存至本地文件需重新输入 API Key，或点击“清除密钥”。');
+        return;
+      }
+    }
     setSaving(true); setLlmError(''); setSaveSuccess('');
     try {
       const updated = await put<LLMConfigSummary>(
         '/settings/llm',
         buildLLMUpdatePayload({ baseUrl, protocol, model, apiKey, clearApiKey }),
       );
+      if (!mountedRef.current) return;
+      formRevisionRef.current += 1;
       setSummary(updated);
       setBaseUrl(updated.base_url);
       setProtocol(updated.protocol);
       setModel(updated.model);
       setApiKey('');
       setClearApiKey(false);
+      setProbeResult(null);
       setSaveSuccess(updated.configured ? `已保存配置，当前模型：${updated.model}` : '配置已保存（未设置密钥，Pi 处于未就绪状态）');
       onSaved();
     } catch (err) {
-      setLlmError(err instanceof Error ? err.message : '保存模型配置失败');
+      if (mountedRef.current) setLlmError(err instanceof Error ? err.message : '保存模型配置失败');
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   };
 
   const handleTestLLM = async () => {
-    const errMsg = validateLLMForm({ baseUrl, protocol, model });
+    if (loadingConfig || saving || testing) return;
+    const errMsg = validateLLMForm({ baseUrl, protocol, model, apiKey });
     if (errMsg) { setLlmError(errMsg); return; }
-    if (!apiKey.trim() && (!summary?.has_api_key || clearApiKey)) {
-      setLlmError('请填写 API Key 后再测试连接。');
-      return;
+    if (!apiKey.trim()) {
+      if (endpointChanged) {
+        setLlmError('请求地址或协议已变更，请重新输入新 API Key 后再测试连接。');
+        return;
+      }
+      if (!summary?.has_api_key || clearApiKey) {
+        setLlmError('请填写 API Key 后再测试连接。');
+        return;
+      }
     }
+    const seq = ++probeSeqRef.current;
+    const expectedRevision = formRevisionRef.current;
     setTesting(true); setLlmError(''); setProbeResult(null);
-    try {
-      const result = await post<LLMConfigTestResult>(
+    await runGuardedLLMProbe(
+      post<LLMConfigTestResult>(
         '/settings/llm/test',
         buildLLMTestPayload({ baseUrl, protocol, model, apiKey }),
-      );
-      setProbeResult(result);
-    } catch (err) {
-      setLlmError(err instanceof Error ? err.message : '测试连接请求失败');
-    } finally {
-      setTesting(false);
-    }
+      ),
+      seq,
+      expectedRevision,
+      () => ({ mounted: mountedRef.current, seq: probeSeqRef.current, revision: formRevisionRef.current }),
+      result => setProbeResult(result),
+      message => setLlmError(message),
+      () => setTesting(false),
+    );
   };
 
   const sourceLabel = summary?.source === 'file' ? '本地受限机密文件' : summary?.source === 'env' ? '服务端环境变量' : '未配置';
@@ -231,17 +352,18 @@ export function TokenDialog({
           <input
             type="url"
             required
+            disabled={inputsDisabled}
             autoComplete="off"
             value={baseUrl}
-            onChange={e => { setBaseUrl(e.target.value); setSaveSuccess(''); }}
+            onChange={e => { setBaseUrl(e.target.value); markFormChanged(); }}
             placeholder="https://api.openai.com/v1"
           />
-          <small>支持 OpenAI 官方、中转站或自建兼容地址（仅允许 http:// 或 https://，禁止内嵌凭据）。</small>
+          <small>支持 OpenAI 官方、中转站或自建兼容地址（仅允许 http:// 或 https://，禁止内嵌凭据、查询参数与片段）。</small>
         </label>
 
         <label className="field">
           协议类型
-          <select value={protocol} onChange={e => { setProtocol(e.target.value as LLMProtocol); setSaveSuccess(''); }}>
+          <select disabled={inputsDisabled} value={protocol} onChange={e => { setProtocol(e.target.value as LLMProtocol); markFormChanged(); }}>
             {LLM_PROTOCOLS.map(item => <option key={item} value={item}>{LLM_PROTOCOL_LABELS[item]}</option>)}
           </select>
         </label>
@@ -251,10 +373,11 @@ export function TokenDialog({
           <input
             type="text"
             required
+            disabled={inputsDisabled}
             maxLength={256}
             autoComplete="off"
             value={model}
-            onChange={e => { setModel(e.target.value); setSaveSuccess(''); }}
+            onChange={e => { setModel(e.target.value); markFormChanged(); }}
             placeholder="例如：gpt-4o-mini / claude-sonnet-4-5"
           />
         </label>
@@ -263,26 +386,46 @@ export function TokenDialog({
           API Key
           <input
             type="password"
+            disabled={inputsDisabled}
             autoComplete="new-password"
             value={apiKey}
             onChange={e => {
               setApiKey(e.target.value);
               if (e.target.value) setClearApiKey(false);
-              setSaveSuccess('');
+              markFormChanged();
             }}
-            placeholder={summary?.has_api_key && !clearApiKey ? `已保存（${summary.api_key_masked}），留空保持不变` : '输入服务端模型 API Key'}
+            placeholder={
+              clearApiKey
+                ? '已选择清除密钥'
+                : endpointChanged
+                  ? '请求地址或协议已变更，请重新输入新 API Key'
+                  : needsEnvPersistKey
+                    ? '首次保存到本地文件需重新输入 API Key（测试当前端点可留空）'
+                    : summary?.has_api_key
+                      ? `已保存（${summary.api_key_masked}），留空保持不变`
+                      : '输入服务端模型 API Key'
+            }
           />
+          {endpointChanged && !clearApiKey && !apiKey.trim() && (
+            <small className="llm-key-warn">请求地址或协议已变更，不会复用旧密钥，请重新输入新 API Key（或点击“清除密钥”）。</small>
+          )}
+          {needsEnvPersistKey && !clearApiKey && !apiKey.trim() && (
+            <small className="llm-key-warn">当前密钥来自服务端环境变量，首次保存至本地受限文件需重新输入 API Key（或点击“清除密钥”）；直接测试当前端点可留空。</small>
+          )}
           {summary?.has_api_key && (
             <div className="llm-key-meta">
               {clearApiKey ? (
                 <>
                   <small className="llm-key-warn">保存后将清除已保存的密钥。</small>
-                  <button type="button" className="text-button" onClick={() => setClearApiKey(false)}>撤销清除</button>
+                  <button type="button" className="text-button" disabled={inputsDisabled} onClick={() => { setClearApiKey(false); markFormChanged(); }}>撤销清除</button>
                 </>
               ) : (
                 <>
-                  <small>当前密钥：{summary.api_key_masked}（留空保持不变）</small>
-                  <button type="button" className="text-button" onClick={() => { setClearApiKey(true); setApiKey(''); }}>
+                  <small>
+                    当前密钥：{summary.api_key_masked}
+                    {endpointChanged ? '（端点变更后不复用）' : needsEnvPersistKey ? '（来自环境变量）' : '（留空保持不变）'}
+                  </small>
+                  <button type="button" className="text-button" disabled={inputsDisabled} onClick={() => { setClearApiKey(true); setApiKey(''); markFormChanged(); }}>
                     <Trash2 size={12} />清除密钥
                   </button>
                 </>
@@ -305,10 +448,10 @@ export function TokenDialog({
 
         <footer className="modal-actions">
           <button type="button" className="button" onClick={closeAndClear}>关闭</button>
-          <button type="button" className="button" disabled={testing || saving} onClick={() => void handleTestLLM()}>
+          <button type="button" className="button" disabled={loadingConfig || testing || saving} onClick={() => void handleTestLLM()}>
             {testing ? <LoaderCircle size={14} className="spin" /> : <PlugZap size={14} />}测试连接
           </button>
-          <button type="submit" className="button button-primary" disabled={saving || testing}>
+          <button type="submit" className="button button-primary" disabled={loadingConfig || saving || testing}>
             {saving ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />}保存配置
           </button>
         </footer>

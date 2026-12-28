@@ -387,7 +387,7 @@ kbd { display: inline-flex; align-items: center; justify-content: center; min-he
 .form-error { padding: 8px 10px; margin: 8px 0; border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent); border-radius: 4px; background: var(--danger-soft); color: var(--danger); font-size: 12px; line-height: 1.75; overflow-wrap: anywhere; }
 
 /* Dialogs and accessible command entry. */
-.modal, .command-dialog { margin: auto; padding: 0; width: min(480px, calc(100vw - 32px)); max-height: calc(100dvh - 44px); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow); background: var(--panel); color: var(--text); overflow-y: auto; }
+.modal, .command-dialog { margin: auto; padding: 0; width: min(480px, calc(100vw - 32px)); max-height: calc(100dvh - 44px); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow); background: var(--panel); color: var(--text); overflow-x: hidden; overflow-y: auto; }
 .modal::backdrop, .command-dialog::backdrop { background: #0f21384a; }
 .modal-wide { width: min(640px, calc(100vw - 32px)); }
 .modal-inner { padding: 20px; }
@@ -404,14 +404,16 @@ kbd { display: inline-flex; align-items: center; justify-content: center; min-he
 input::placeholder, textarea::placeholder { color: var(--subtle); }
 .modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 9px; margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--line-soft); }
 .modal-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 18px; padding: 3px; border: 1px solid var(--line); border-radius: 6px; background: var(--input); }
-.modal-tabs > button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; padding: 5px 8px; border-radius: 4px; background: transparent; color: var(--muted); font-size: 12px; }
+.modal-tabs > button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 0; min-height: 32px; padding: 5px 8px; border-radius: 4px; background: transparent; color: var(--muted); font-size: 12px; }
 .modal-tabs > button.active { background: var(--surface); color: var(--text); font-weight: 500; box-shadow: 0 1px 2px #0003; }
-.llm-status-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 5px; background: var(--input); }
-.llm-status-bar small { color: var(--subtle); font-size: 12px; }
+.llm-status-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 5px; background: var(--input); min-width: 0; }
+.llm-status-bar .connection-label { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; line-height: 1.5; }
+.llm-status-bar small { color: var(--subtle); font-size: 12px; flex-shrink: 0; }
 .llm-key-meta { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
 .llm-key-meta .text-button { display: inline-flex; align-items: center; gap: 4px; padding: 0; background: transparent; color: var(--accent); font-size: 12px; }
-.llm-key-warn { color: var(--warning); }
-.llm-probe-result { display: flex; align-items: flex-start; gap: 8px; margin: 10px 0; padding: 9px 11px; border: 1px solid var(--line); border-radius: 5px; font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.llm-key-warn { color: var(--warning); overflow-wrap: anywhere; }
+.llm-probe-result { display: flex; align-items: flex-start; gap: 8px; min-width: 0; margin: 10px 0; padding: 9px 11px; border: 1px solid var(--line); border-radius: 5px; font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.llm-probe-result > span { min-width: 0; overflow-wrap: anywhere; }
 .llm-probe-result.ok { border-color: color-mix(in srgb, var(--success) 40%, transparent); background: color-mix(in srgb, var(--success) 10%, transparent); color: var(--success); }
 .llm-probe-result.err { border-color: color-mix(in srgb, var(--danger) 40%, transparent); background: var(--danger-soft); color: var(--danger); }
 .notice { display: flex; align-items: flex-start; gap: 9px; padding: 12px; border: 1px solid var(--line); border-radius: 5px; color: var(--muted); background: var(--input); font-size: 12px; line-height: 1.8; }
@@ -442,9 +444,9 @@ input::placeholder, textarea::placeholder { color: var(--subtle); }
 .environment-row:last-child { border: 0; }
 .environment-row > svg { margin-top: 3px; }
 .environment-row > div { flex: 1; min-width: 0; }
-.environment-row strong { color: var(--text); font-size: 12px; }
+.environment-row strong { display: block; color: var(--text); font-size: 12px; overflow-wrap: anywhere; }
 .environment-row p { font-size: 12px; line-height: 1.8; margin-top: 4px; overflow-wrap: anywhere; }
-.connection-label { font-size: 12px; color: var(--subtle); white-space: nowrap; }
+.connection-label { font-size: 12px; color: var(--subtle); white-space: nowrap; flex-shrink: 0; }
 .connection-label.online { color: var(--success); }
 .environment-footnote { margin-top: 12px; color: var(--subtle); font-size: 12px; line-height: 1.7; }
 .command-dialog { width: min(590px, calc(100vw - 32px)); margin-top: max(68px, 16dvh); overflow: hidden; }

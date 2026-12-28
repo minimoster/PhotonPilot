@@ -3,8 +3,28 @@ import type { Env, PlannerAdapter, PlanRequest, RuntimeStatus } from '../types.j
 import { SYSTEM_PROMPT, buildPrompt } from '../prompt.js';
 import { isolatedWorkspace, optionalImport, packageInstalled } from './common.js';
 import { createDomainTools, createV2Tools } from '../domain-tools.js';
-import { CUSTOM_LLM_PROVIDER_ID, LLMConfigStore, sanitizeLLMError } from '../llm-config.js';
-import type { LLMConfigTestResult, LLMProtocol } from '../llm-config.js';
+import {
+  assertNoSecretInPayload,
+  createSafeLLMFetch,
+  CUSTOM_LLM_PROVIDER_ID,
+  LLMConfigStore,
+  sanitizeLLMError,
+} from '../llm-config.js';
+import type { LLMConfigTestResult, LLMProtocol, SafeFetchDeps } from '../llm-config.js';
+
+function attachSafeFetch(modelRuntime: any, safeFetch: typeof fetch): void {
+  const proto = Object.getPrototypeOf(modelRuntime);
+  if (typeof proto?.streamSimple === 'function') {
+    modelRuntime.streamSimple = function guardedStreamSimple(model: any, context: any, options?: any) {
+      return proto.streamSimple.call(this, model, context, { ...options, fetch: safeFetch });
+    };
+  }
+  if (typeof proto?.stream === 'function') {
+    modelRuntime.stream = function guardedStream(model: any, context: any, options?: any) {
+      return proto.stream.call(this, model, context, { ...options, fetch: safeFetch });
+    };
+  }
+}
 
 function registerCustomProvider(
   modelRuntime: any,
@@ -36,9 +56,11 @@ function registerCustomProvider(
 export class PiAdapter implements PlannerAdapter {
   id = 'pi' as const;
   readonly configStore: LLMConfigStore;
+  private readonly safeFetchDeps: SafeFetchDeps | undefined;
 
-  constructor(private env: Env, configStore?: LLMConfigStore) {
+  constructor(private env: Env, configStore?: LLMConfigStore, safeFetchDeps?: SafeFetchDeps) {
     this.configStore = configStore ?? new LLMConfigStore(env);
+    this.safeFetchDeps = safeFetchDeps;
   }
 
   status(): RuntimeStatus {
@@ -103,6 +125,8 @@ export class PiAdapter implements PlannerAdapter {
           signal: timeoutController.signal,
         });
         registerCustomProvider(modelRuntime, CUSTOM_LLM_PROVIDER_ID, target.baseUrl, target.protocol, target.model);
+        const safeFetch = createSafeLLMFetch(this.env, this.safeFetchDeps);
+        attachSafeFetch(modelRuntime, safeFetch);
         await modelRuntime.setRuntimeApiKey(CUSTOM_LLM_PROVIDER_ID, target.apiKey, { signal: timeoutController.signal });
         const model = modelRuntime.getModel(CUSTOM_LLM_PROVIDER_ID, target.model);
         if (!model) {
@@ -124,6 +148,7 @@ export class PiAdapter implements PlannerAdapter {
             maxTokens: 16,
             maxRetries: 0,
             timeoutMs: 20_000,
+            fetch: safeFetch,
           },
         );
         const latency_ms = Math.max(0, Math.round(performance.now() - started));
@@ -175,6 +200,7 @@ export class PiAdapter implements PlannerAdapter {
           signal,
         });
         registerCustomProvider(modelRuntime, resolved.provider, resolved.baseUrl, resolved.protocol, resolved.model);
+        attachSafeFetch(modelRuntime, createSafeLLMFetch(this.env, this.safeFetchDeps));
         await modelRuntime.setRuntimeApiKey(resolved.provider, resolved.apiKey, { signal });
         model = modelRuntime.getModel(resolved.provider, resolved.model);
       } else {
@@ -232,7 +258,9 @@ export class PiAdapter implements PlannerAdapter {
         await session.prompt(buildPrompt(request));
         signal.throwIfAborted();
         if (violation) throw new HarnessError('TOOL_DENIED', 'Planner exceeded its domain-tools / output / turn budget', 502);
-        return domain.result();
+        const proposal = domain.result();
+        assertNoSecretInPayload(proposal, [resolved.apiKey, this.env.PI_API_KEY, this.env.HARNESS_TOKEN]);
+        return proposal;
       } finally {
         signal.removeEventListener('abort', abort); unsubscribe();
         await session.dispose();

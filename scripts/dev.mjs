@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -22,11 +23,14 @@ if (goCheck.status !== 0 || !goCheck.stdout.includes('go version go')) {
 }
 const python = process.env.PYTHON_BIN || (spawnSync('python3', ['--version']).status === 0 ? 'python3' : 'python');
 if (spawnSync(python, ['--version']).status !== 0) throw new Error('Python 3.11+ is required');
+const defaultLLMConfigPath = process.platform === 'win32'
+  ? join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'PhotonPilot', 'llm-config.json')
+  : join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'photonpilot', 'llm-config.json');
 const env = {
   ...process.env,
   PHOTONPILOT_ADDR: process.env.PHOTONPILOT_ADDR || '127.0.0.1:8080',
   DATA_DIR: resolve(root, process.env.DATA_DIR || '.data/control-plane'),
-  PI_LLM_CONFIG_PATH: resolve(root, process.env.PI_LLM_CONFIG_PATH || '.data/llm-secret.json'),
+  PI_LLM_CONFIG_PATH: process.env.PI_LLM_CONFIG_PATH ? resolve(root, process.env.PI_LLM_CONFIG_PATH) : defaultLLMConfigPath,
   HARNESS_ADDR: process.env.HARNESS_ADDR || '127.0.0.1',
   HARNESS_PORT: process.env.HARNESS_PORT || '8090',
   HARNESS_URL: process.env.HARNESS_URL || 'http://127.0.0.1:8090',
@@ -47,6 +51,7 @@ console.log('[PhotonPilot] Building Go control plane…');
 // Pass credentials only to the service that consumes them.
 function serviceEnv(name) {
   return Object.fromEntries(Object.entries(env).filter(([key]) => {
+    if (name === 'web' && key === 'PI_LLM_CONFIG_PATH') return false;
     if (!/TOKEN|API_KEY|SECRET|PASSWORD/i.test(key)) return true;
     if (name === 'api') return ['API_TOKEN', 'WORKER_TOKEN', 'HARNESS_TOKEN'].includes(key);
     if (name === 'worker') return key === 'WORKER_TOKEN';

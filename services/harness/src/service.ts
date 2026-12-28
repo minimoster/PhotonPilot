@@ -4,7 +4,7 @@ import type { Env, PlanRequest, PlannerAdapter, PlanResponse, RuntimeId, Runtime
 import { parseResponse } from './schema.js';
 import { DemoAdapter } from './adapters/demo.js';
 import { PiAdapter } from './adapters/pi.js';
-import { LLMConfigStore } from './llm-config.js';
+import { assertNoSecretInPayload, LLMConfigStore } from './llm-config.js';
 import type { LLMConfigSummary, LLMConfigTestResult } from './llm-config.js';
 
 export interface PlannerServiceOptions {
@@ -28,7 +28,9 @@ export class PlannerService {
   readonly timeoutMs: number;
   readonly maxConcurrent: number;
   private cacheEntries: number;
+  private env: Env;
   constructor(env: Env = process.env, options: PlannerServiceOptions = {}) {
+    this.env = env;
     const providedPi = options.adapters?.find((a): a is PiAdapter => a instanceof PiAdapter);
     this.llmConfig = providedPi?.configStore ?? new LLMConfigStore(env, options.llmConfigPath);
     this.piAdapter = providedPi ?? new PiAdapter(env, this.llmConfig);
@@ -90,7 +92,15 @@ export class PlannerService {
           return adapter.plan(request, controller.signal);
         });
         const response = await Promise.race([provider, cancelled]);
-        return parseResponse(response, request);
+        const parsed = parseResponse(response, request);
+        const resolved = this.llmConfig.resolve();
+        const activeSecrets = [
+          resolved.mode === 'none' ? undefined : resolved.apiKey,
+          this.env.PI_API_KEY,
+          this.env.HARNESS_TOKEN,
+        ];
+        assertNoSecretInPayload(parsed, activeSecrets);
+        return parsed;
       } catch (error) {
         if (error instanceof HarnessError) throw error;
         if (controller.signal.aborted) throw new HarnessError('PLAN_TIMEOUT', 'Planning was interrupted or exceeded its time budget', 504);
