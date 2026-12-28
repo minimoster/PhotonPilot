@@ -26,18 +26,16 @@ from .session import ENGINES, session
 from .telemetry import telemetry
 from .thermal_map import REQUIRED_COORDINATE_SYSTEM, write_thermal_mat
 
-HEATER_TEMP_CAP_K = 750.0
-BOUNDARY_FLUX_LIMIT = 0.05
-RESIDUAL_LIMIT = 1e-3
-AMBIENT_K = 300.0
-K_SI = 148.0
-K_SIO2 = 1.38
-K_AIR = 0.026
-DN_DT_BY_STACK = {
-    "soi_220nm": 1.86e-4,
-    "sin_400nm": 2.45e-5,
-    "custom": 1.86e-4,
-}
+from ..guardrails import CATALOG, LIMITS, THERMAL
+
+AMBIENT_K = THERMAL["ambient_k"]
+HEATER_TEMP_CAP_K = AMBIENT_K + LIMITS["max_delta_k"]
+BOUNDARY_FLUX_LIMIT = THERMAL["boundary_flux_limit"]
+RESIDUAL_LIMIT = THERMAL["residual_limit"]
+K_SI = THERMAL["K_SI"]
+K_SIO2 = THERMAL["K_SIO2"]
+K_AIR = THERMAL["K_AIR"]
+DN_DT_BY_STACK = {k: v["dn_dt"] for k, v in STACKS.items()}
 
 _DEMO_ASSUMPTIONS = [
     "Offline analytic-demo 2D cross-section thermal FVM surrogate (zero commercial solver); not calibrated Lumerical DEVICE HEAT.",
@@ -103,16 +101,16 @@ def _solve_2d_fvm_demo(
     is_doped = builder_id == "doped_si_heater"
     eff_clad = min(cladding_thickness_um, 0.25) if is_doped else cladding_thickness_um
     eff_heater_w = min(heater_width_um, waveguide_width_um + 1.2) if is_doped else heater_width_um
-    dn_dt = DN_DT_BY_STACK.get(stack_id, 1.86e-4)
+    dn_dt = DN_DT_BY_STACK.get(stack_id, DN_DT_BY_STACK["custom"])
 
-    margin = 14.0 + trench_width_um
+    margin = THERMAL["demo_margin_um"] + trench_width_um
     if eff_heater_w / 2 > min(margin, pitch_um - waveguide_width_um / 2):
         raise ValueError("heater_width_um extends outside the domain or into the adjacent waveguide")
     clearance = max(0.5 * waveguide_width_um, 0.5 * eff_heater_w) + 0.45
     inner_max_w = max(0.0, pitch_um - 0.5 * waveguide_width_um - clearance - 0.3)
     if trench_width_um > inner_max_w or (trench_width_um > 0 and clearance + trench_width_um > margin):
         raise ValueError("trench_width_um exceeds the available inner gap or outer domain")
-    y_bot_dom = -4.0
+    y_bot_dom = -CATALOG["l1"]["thermal_bottom_um"]
     y_top_dom = max(2.0, eff_clad + 1.0)
     span_x = pitch_um + 2.0 * margin
     span_y = y_top_dom - y_bot_dom
@@ -140,9 +138,10 @@ def _solve_2d_fvm_demo(
     x_out_lo = centers[1] + clearance
     x_out_hi = x_out_lo + trench_width_um
 
+    half_core = STACKS["soi_220nm"]["core_thickness_nm"] / 2000
     src_sum = 0.0
     for j, y in enumerate(ys):
-        fy_core = _cell_overlap(y, dy, -0.11, 0.11)
+        fy_core = _cell_overlap(y, dy, -half_core, half_core)
         fy_src = _cell_overlap(y, dy, eff_clad - 0.125, eff_clad + 0.125)
         fy_tr = _cell_overlap(y, dy, trench_y_lo, y_top_dom) if trench_width_um > 0.0 else 0.0
         for i, x in enumerate(xs):
@@ -315,7 +314,7 @@ def _extract_native_heat(
         app.run()
 
     stack_id = spec["project_source"].get("stack_id") or "soi_220nm"
-    dn_dt = DN_DT_BY_STACK.get(stack_id, 1.86e-4)
+    dn_dt = DN_DT_BY_STACK.get(stack_id, DN_DT_BY_STACK["custom"])
     wg_w = _param(trial_values, defaults, "waveguide_width_um", "width", fallback=0.5)
     pitch = _param(trial_values, defaults, "pitch_um", "pitch", fallback=10.0)
     trench_w = _param(trial_values, defaults, "trench_width_um", fallback=0.0)
@@ -535,7 +534,7 @@ class HeatSolverAdapter:
                             heater_width=heater_w,
                             cladding_thickness=eff_clad,
                             heater_power_mw=power_mw,
-                            dn_dt=DN_DT_BY_STACK.get(stack_id, 1.86e-4),
+                            dn_dt=DN_DT_BY_STACK.get(stack_id, DN_DT_BY_STACK["custom"]),
                             return_field=True,
                         )
                     )

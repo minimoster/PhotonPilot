@@ -1,3 +1,5 @@
+import { knowledge } from '../../../packages/contracts/guardrails.mjs';
+import { Corrections, report } from './diagnostics.js';
 import { Type, type TSchema } from 'typebox';
 import { Check } from 'typebox/value';
 import { offlineV2 } from './evidence-io.js';
@@ -23,7 +25,8 @@ export async function createV2Tools(r: PlanRequest, signal: AbortSignal) {
     const packs = await offlineV2('list_device_packs', {}, signal) as Record<string, Pack>;
     const parent = r.parentV2;
     const frozen = r.frozenV2;
-    let read = false, seen = false, checked = false, accepted: PlanResponse | undefined, attempts = 0;
+    let read = false, seen = false, checked = false, accepted: PlanResponse | undefined;
+    const corrections = new Corrections();
     const gates = [...new Set(parent?.candidate_results.flatMap(row => row.failed_gates))];
     const faults = gates.filter(g => /converg|shutoff|ripple|insufficient.*mode|boundary|passiv|truncat|diverg/i.test(g));
     for (const row of parent?.candidate_results ?? []) {
@@ -50,15 +53,19 @@ export async function createV2Tools(r: PlanRequest, signal: AbortSignal) {
     function tool(name: string, description: string, parameters: TSchema, fn: (a: any) => unknown) {
         return { name, label: name, description, parameters, executionMode: 'sequential' as const, execute: async (_id: string, a: unknown) => {
                 signal.throwIfAborted();
-                if (!Check(parameters, a) || accepted || (!read && name !== 'read_simulation_contract'))
-                    reject('Read contract first and supply typed arguments');
-                return { content: [{ type: 'text' as const, text: JSON.stringify(await fn(a)) }], details: {} };
+                const invoke = async () => {
+                    if (!Check(parameters, a) || accepted || (!read && name !== 'read_simulation_contract'))
+                        reject('Read contract first and supply typed arguments');
+                    return { content: [{ type: 'text' as const, text: JSON.stringify(await fn(a)) }], details: {} };
+                };
+                return name === 'propose_experiment' || name === 'diagnose_and_propose_next'
+                    ? corrections.run(invoke) : invoke();
             } };
     }
     const tools = [
         tool('read_simulation_contract', 'Read immutable scope and supported engines', empty, () => {
             read = true;
-            return { templates: ['mzi-width-sweep', 'universal-lumerical-v2'], v1: 'fixed_nominal TE0', engines: v2Schema.properties.engine.enum, device_packs: Object.keys(packs), budget: r.budget, execution_mode: r.execution_mode, source_asset_id: r.source_asset_id, assets: r.assets, manifest_asset_id: r.project_manifest?.asset_id, require_review: true, solver_launch: false };
+            return { pdk: knowledge(), templates: ['mzi-width-sweep', 'universal-lumerical-v2'], v1: 'fixed_nominal TE0', engines: v2Schema.properties.engine.enum, device_packs: Object.keys(packs), budget: r.budget, execution_mode: r.execution_mode, source_asset_id: r.source_asset_id, assets: r.assets, manifest_asset_id: r.project_manifest?.asset_id, require_review: true, solver_launch: false };
         }),
         tool('inspect_project_manifest', 'Read authorized associated manifest metadata only', empty, () => r.project_manifest ?? null),
         tool('read_device_playbook', 'Read supported engines, parameter mappings and symptom to knob rules', Type.Object({ device_pack: text }, closed), a => Object.hasOwn(packs, a.device_pack) ? packs[a.device_pack] : reject('Unknown pack')),
@@ -71,9 +78,10 @@ export async function createV2Tools(r: PlanRequest, signal: AbortSignal) {
             if (!seen)
                 reject('Read parent first');
             checked = true;
-            return { gates, faults };
+            return { gates, faults, ...(faults.length || gates.length ?
+                report('PHYSICS_ANOMALY','Inspect failed parent gates') : {}) };
         }), tool('diagnose_and_propose_next', 'Submit setup repair or a testable physical hypothesis citing parent ID and metric=value', Type.Object({ diagnosis }, closed), async ({ diagnosis: d }) => {
-            if (!checked || ++attempts > 3 || d.parent_run_id !== parent.run_id)
+            if (!checked || d.parent_run_id !== parent.run_id)
                 reject('Read direct parent and gates first');
             const spec = structuredClone(frozen);
             const action = d.recommended_action;
@@ -117,7 +125,10 @@ export async function createV2Tools(r: PlanRequest, signal: AbortSignal) {
     }
     else
         tools.push(tool('propose_experiment', 'Submit complete v2 proposal', Type.Object({ summary: text, spec: Type.Unsafe(v2Schema) }, closed), a => submit(a.spec, a.summary)));
-    return { tools, result: () => accepted ?? reject('No accepted v2 proposal') };
+    return { tools, corrections, result: () => {
+        if (corrections.terminal) throw corrections.terminal;
+        return accepted ?? reject('No accepted v2 proposal');
+    } };
 }
 export function demoV2(r: PlanRequest): PlanResponse {
     const parent = r.parentV2;

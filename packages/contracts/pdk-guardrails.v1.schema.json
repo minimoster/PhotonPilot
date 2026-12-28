@@ -1,0 +1,647 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "version",
+        "stacks",
+        "limits",
+        "mesh_accuracy",
+        "thermal",
+        "dispersion",
+        "corners",
+        "l1",
+        "packs",
+        "geometry",
+        "passive_ratios",
+        "loss_db",
+        "mode_tail_limit"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": "1"
+        },
+        "stacks": {
+          "type": "object",
+          "required": [
+            "soi_220nm",
+            "sin_400nm"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "soi_220nm": {
+              "type": "object",
+              "required": [
+                "stack_id",
+                "core_material",
+                "clad_material",
+                "upper_material",
+                "core_thickness_nm",
+                "slab_thickness_nm",
+                "sin_thickness_nm",
+                "box_thickness_nm",
+                "clad_thickness_nm",
+                "n_core_1550",
+                "n_clad_1550",
+                "dn_dlambda_um",
+                "base_loss_db_cm",
+                "nominal_width_nm",
+                "dn_dt",
+                "ng_core_1550",
+                "etch_nm"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "stack_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "core_material": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "clad_material": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "upper_material": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "core_thickness_nm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "slab_thickness_nm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "sin_thickness_nm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "box_thickness_nm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "clad_thickness_nm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "n_core_1550": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "n_clad_1550": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "dn_dlambda_um": {
+                  "type": "number"
+                },
+                "base_loss_db_cm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "nominal_width_nm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "dn_dt": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "ng_core_1550": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "etch_nm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                }
+              }
+            },
+            "sin_400nm": {
+              "type": "object",
+              "required": [
+                "stack_id",
+                "core_material",
+                "clad_material",
+                "upper_material",
+                "core_thickness_nm",
+                "slab_thickness_nm",
+                "sin_thickness_nm",
+                "box_thickness_nm",
+                "clad_thickness_nm",
+                "n_core_1550",
+                "n_clad_1550",
+                "dn_dlambda_um",
+                "base_loss_db_cm",
+                "nominal_width_nm",
+                "dn_dt",
+                "ng_core_1550",
+                "etch_nm"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "stack_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "core_material": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "clad_material": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "upper_material": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "core_thickness_nm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "slab_thickness_nm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "sin_thickness_nm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "box_thickness_nm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "clad_thickness_nm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "n_core_1550": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "n_clad_1550": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "dn_dlambda_um": {
+                  "type": "number"
+                },
+                "base_loss_db_cm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "nominal_width_nm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "dn_dt": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "ng_core_1550": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "etch_nm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                }
+              }
+            }
+          }
+        },
+        "limits": {
+          "type": "object",
+          "required": [
+            "min_wavelength_nm",
+            "max_wavelength_nm",
+            "min_width_nm",
+            "min_gap_nm",
+            "min_radius_nm",
+            "min_feature_nm",
+            "min_ppw",
+            "min_pml_um",
+            "min_boundary_um",
+            "max_mesh_nm",
+            "min_thermal_margin_um",
+            "max_delta_k"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "min_wavelength_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "max_wavelength_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_width_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_gap_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_radius_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_feature_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_ppw": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_pml_um": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_boundary_um": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "max_mesh_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_thermal_margin_um": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "max_delta_k": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          }
+        },
+        "mesh_accuracy": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "number"
+          }
+        },
+        "thermal": {
+          "type": "object",
+          "required": [
+            "ambient_k",
+            "K_SI",
+            "K_SIO2",
+            "K_AIR",
+            "dn_dt_clad",
+            "boundary_flux_limit",
+            "residual_limit",
+            "demo_margin_um"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "ambient_k": {
+              "type": "number"
+            },
+            "K_SI": {
+              "type": "number"
+            },
+            "K_SIO2": {
+              "type": "number"
+            },
+            "K_AIR": {
+              "type": "number"
+            },
+            "dn_dt_clad": {
+              "type": "number"
+            },
+            "boundary_flux_limit": {
+              "type": "number"
+            },
+            "residual_limit": {
+              "type": "number"
+            },
+            "demo_margin_um": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          }
+        },
+        "dispersion": {
+          "type": "object",
+          "required": [
+            "frey_2006_si",
+            "temperature_k",
+            "malitson_1965_sio2"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "frey_2006_si": {
+              "type": "array",
+              "minItems": 5,
+              "maxItems": 5,
+              "items": {
+                "type": "array",
+                "minItems": 6,
+                "maxItems": 6,
+                "items": {
+                  "type": "number"
+                }
+              }
+            },
+            "temperature_k": {
+              "type": "number"
+            },
+            "malitson_1965_sio2": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {
+                  "type": "number"
+                }
+              }
+            }
+          }
+        },
+        "corners": {
+          "type": "object",
+          "required": [
+            "nominal",
+            "width_nm",
+            "thickness_nm",
+            "temperature_delta_k"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "nominal": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {
+                "type": "number"
+              }
+            },
+            "width_nm": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "type": "number"
+              }
+            },
+            "thickness_nm": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "type": "number"
+              }
+            },
+            "temperature_delta_k": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "type": "number"
+              }
+            }
+          }
+        },
+        "l1": {
+          "type": "object",
+          "required": [
+            "min_gap_um",
+            "min_radius_um",
+            "min_taper_um",
+            "min_width_um",
+            "max_width_um",
+            "alignment_um",
+            "eim_min_width_um",
+            "eim_max_width_um",
+            "min_dx_um",
+            "thermal_step_um",
+            "thermal_bottom_um"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "min_gap_um": {
+              "type": "number"
+            },
+            "min_radius_um": {
+              "type": "number"
+            },
+            "min_taper_um": {
+              "type": "number"
+            },
+            "min_width_um": {
+              "type": "number"
+            },
+            "max_width_um": {
+              "type": "number"
+            },
+            "alignment_um": {
+              "type": "number"
+            },
+            "eim_min_width_um": {
+              "type": "number"
+            },
+            "eim_max_width_um": {
+              "type": "number"
+            },
+            "min_dx_um": {
+              "type": "number"
+            },
+            "thermal_step_um": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "type": "number"
+              }
+            },
+            "thermal_bottom_um": {
+              "type": "number"
+            }
+          }
+        },
+        "packs": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "required": [
+                "unit",
+                "min",
+                "max"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "unit": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "min": {
+                  "type": "number"
+                },
+                "max": {
+                  "type": "number"
+                }
+              }
+            }
+          }
+        },
+        "geometry": {
+          "type": "object",
+          "required": [
+            "min_width_nm",
+            "min_gap_nm",
+            "min_radius_nm",
+            "min_feature_nm"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "min_width_nm": {
+              "type": "array",
+              "minItems": 12,
+              "maxItems": 12,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "min_gap_nm": {
+              "type": "array",
+              "minItems": 9,
+              "maxItems": 9,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "min_radius_nm": {
+              "type": "array",
+              "minItems": 7,
+              "maxItems": 7,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "min_feature_nm": {
+              "type": "array",
+              "minItems": 13,
+              "maxItems": 13,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "passive_ratios": {
+          "type": "array",
+          "minItems": 7,
+          "maxItems": 7,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "loss_db": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "mode_tail_limit": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "min_wavelength_nm",
+        "max_wavelength_nm",
+        "min_width_nm",
+        "min_gap_nm",
+        "min_radius_nm",
+        "min_feature_nm",
+        "min_ppw",
+        "min_pml_um",
+        "min_boundary_um",
+        "max_mesh_nm",
+        "min_thermal_margin_um",
+        "max_delta_k"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "min_wavelength_nm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "max_wavelength_nm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "min_width_nm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "min_gap_nm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "min_radius_nm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "min_feature_nm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "min_ppw": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "min_pml_um": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "min_boundary_um": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "max_mesh_nm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "min_thermal_margin_um": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "max_delta_k": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    }
+  ]
+}

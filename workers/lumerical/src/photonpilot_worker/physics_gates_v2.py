@@ -6,6 +6,7 @@ import json
 import math
 import re
 from typing import Any
+from .guardrails import LIMITS, THERMAL
 
 RUBRIC_V2 = "universal-gates-v2"
 GATE_IDS_V2 = (
@@ -303,7 +304,7 @@ def evaluate_v2(spec: dict[str, Any], result: dict[str, Any]) -> list[dict[str, 
         if (
             t_status in ("diverged", "failed")
             or (diverged is True)
-            or (residual is not None and not within(residual, 0.0, 1e-3))
+            or (residual is not None and not within(residual, 0.0, THERMAL["residual_limit"]))
         ):
             convergence = "fail"
         elif t_status == "converged" and diverged is False and residual is not None:
@@ -313,7 +314,7 @@ def evaluate_v2(spec: dict[str, Any], result: dict[str, Any]) -> list[dict[str, 
             GATE_IDS_V2[0],
             convergence,
             float(residual) if is_finite(residual) else None,
-            1e-3,
+            THERMAL["residual_limit"],
             "Normalized solver residual and divergence flag",
         )
     )
@@ -374,7 +375,7 @@ def evaluate_v2(spec: dict[str, Any], result: dict[str, Any]) -> list[dict[str, 
             or not is_finite(max_k)
             or min_k <= 0
             or max_k < min_k
-            or max_k > 750.0
+            or max_k > THERMAL["ambient_k"] + spec.get("project_source", {}).get("pdk", LIMITS)["max_delta_k"]
         ):
             thermal_status = "fail"
     gates.append(

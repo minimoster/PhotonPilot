@@ -258,6 +258,7 @@ export class PiAdapter implements PlannerAdapter {
       const abort = () => { void session.abort(); };
       signal.addEventListener('abort', abort, { once: true });
       const unsubscribe = session.subscribe((event: any) => {
+        if (event.type === 'tool_execution_end' && domain.corrections.terminal) abort();
         if ((event.type === 'tool_execution_start' && (++toolCalls > stepLimit || !toolNames.includes(event.toolName))) || (event.type === 'turn_start' && ++turns > stepLimit)) { violation = true; abort(); }
         if (event.type === 'message_update' && event.assistantMessageEvent?.type === 'text_delta') {
           output += event.assistantMessageEvent.delta;
@@ -267,7 +268,8 @@ export class PiAdapter implements PlannerAdapter {
       try {
         if (modelFallbackMessage) throw new HarnessError('MODEL_UNAVAILABLE', 'Pi attempted a model fallback; select an explicitly supported model', 503);
         signal.throwIfAborted();
-        await session.prompt(buildPrompt(request));
+        try { await session.prompt(buildPrompt(request)); }
+        finally { if (domain.corrections.terminal) throw domain.corrections.terminal; }
         signal.throwIfAborted();
         if (violation) throw new HarnessError('TOOL_DENIED', 'Planner exceeded its domain-tools / output / turn budget', 502);
         const proposal = domain.result();

@@ -127,14 +127,14 @@ func ValidateSpecV2(s Spec, b Budget) error {
 			x, ok := c.Values[v.Name]
 			for _, corner := range s.Corners {
 				y := x + corner.Offsets[v.Name]
-				if !ok || !finite(y) || v.Bounds != nil && !within(y, v.Bounds[0], v.Bounds[1]) {
+				if !ok || !finite(y) {
 					return fmt.Errorf("missing or out of bounds parameter %s", v.Name)
 				}
 			}
 		}
 	}
 	if k := s.SolverSettings; k != nil {
-		if k.MeshAccuracy != nil && (*k.MeshAccuracy < 1 || *k.MeshAccuracy > 8) || k.NumModes != nil && (*k.NumModes < 1 || *k.NumModes > 128) || k.SimulationTimeFS != nil && (!finite(*k.SimulationTimeFS) || *k.SimulationTimeFS <= 0) || k.AutoShutoffMin != nil && (!within(*k.AutoShutoffMin, 0, 1) || *k.AutoShutoffMin == 0) || k.BoundaryCondition != "" && !validText(k.BoundaryCondition) {
+		if k.NumModes != nil && (*k.NumModes < 1 || *k.NumModes > 128) || k.SimulationTimeFS != nil && (!finite(*k.SimulationTimeFS) || *k.SimulationTimeFS <= 0) || k.AutoShutoffMin != nil && (!within(*k.AutoShutoffMin, 0, 1) || *k.AutoShutoffMin == 0) || k.BoundaryCondition != "" && !validText(k.BoundaryCondition) {
 			return fmt.Errorf("invalid solver settings")
 		}
 	}
@@ -161,6 +161,21 @@ func ValidateSpecV2(s Spec, b Budget) error {
 			}
 		}
 		goals[g.ID] = true
+	}
+	if err := validateGuardrails(s); err != nil {
+		return err
+	}
+	for _, p := range s.Parameters {
+		if p.Bounds == nil {
+			continue
+		}
+		for _, row := range s.Candidates {
+			for _, corner := range s.Corners {
+				if !within(row.Values[p.Name]+corner.Offsets[p.Name], p.Bounds[0], p.Bounds[1]) {
+					return fmt.Errorf("out of bounds parameter %s", p.Name)
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -248,4 +263,13 @@ func (c *Corner) UnmarshalJSON(data []byte) error {
 func (c *CandidateResult) UnmarshalJSON(data []byte) error {
 	type plain CandidateResult
 	return decodeRecord(data, (*plain)(c), "numeric_passes", "metrics_map", "goal_verdicts")
+}
+
+func (p *ProjectSource) UnmarshalJSON(data []byte) error {
+	type plain ProjectSource
+	return decodeRecord(data, (*plain)(p), "mode")
+}
+func (k *SolverSettings) UnmarshalJSON(data []byte) error {
+	type plain SolverSettings
+	return decodeRecord(data, (*plain)(k))
 }

@@ -51,6 +51,12 @@ def execute_bench(suite,out_dir=None):
     if not (package/"runner.py").is_file():raise ValueError("Run the packaged benchmark from an editable PhotonPilot checkout")
     sys.path.insert(0,str(checkout))
     try:
+        if suite=="class_c":
+            from benchmarks.photonbench_mini.class_c import run
+            report=run()
+            if out_dir:
+                write_new(Path(out_dir)/"photonbench-class-c.json",json.dumps(report,allow_nan=False))
+            return report
         if suite=="v2":
             from benchmarks.photonbench_mini.v2 import run
             report=run()
@@ -75,11 +81,11 @@ def main(argv=None):
     p=sub.add_parser("preflight");p.add_argument("--spec",required=True);p.add_argument("--mapping");p.add_argument("--source");p.add_argument("--output-dir")
     p=sub.add_parser("gate");p.add_argument("--result",required=True);p.add_argument("--output")
     p=sub.add_parser("optimize");p.add_argument("--history",required=True);p.add_argument("--budget",type=int,required=True);p.add_argument("--seed",type=int,default=42)
-    p=sub.add_parser("bench");p.add_argument("--suite",required=True,choices=["mini","v2"]);p.add_argument("--out-dir")
+    p=sub.add_parser("bench");p.add_argument("--suite",required=True,choices=["mini","v2","class_c"]);p.add_argument("--out-dir")
     p = sub.add_parser("introspect")
     p.add_argument("--source", required=True)
     p.add_argument("--output", default="project_manifest.json")
-    commands = ("list_device_packs","suggest_v2_candidates","evaluate_v2_gates")
+    commands = ("preflight_guardrails","list_device_packs","suggest_v2_candidates","evaluate_v2_gates")
     for command in commands:
         sub.add_parser(command)
     a=parser.parse_args(argv)

@@ -1,0 +1,644 @@
+{
+  "dispersion": {
+    "version": "2.0",
+    "template": "universal-lumerical-v2",
+    "engine": "mode_fde",
+    "execution_mode": "demo",
+    "max_trials": 1,
+    "device_pack": "strip_waveguide",
+    "project_source": {
+      "mode": "parameterized_builder",
+      "builder_id": "strip",
+      "stack_id": "soi_220nm"
+    },
+    "wavelength_nm": {
+      "start": 950,
+      "stop": 1600,
+      "points": 3
+    },
+    "parameters": [
+      {
+        "name": "width",
+        "target_object": "core",
+        "property": "x span",
+        "unit": "nm",
+        "bounds": [
+          1,
+          1000
+        ]
+      }
+    ],
+    "candidates": [
+      {
+        "id": "a",
+        "values": {
+          "width": 500
+        }
+      }
+    ],
+    "corners": [
+      {
+        "id": "nominal",
+        "offsets": {}
+      }
+    ],
+    "goals_v2": [
+      {
+        "id": "loss",
+        "metric": "il_db",
+        "comparator": "lte",
+        "threshold": 1
+      }
+    ]
+  },
+  "line": {
+    "version": "2.0",
+    "template": "universal-lumerical-v2",
+    "engine": "mode_fde",
+    "execution_mode": "demo",
+    "max_trials": 1,
+    "device_pack": "strip_waveguide",
+    "project_source": {
+      "mode": "parameterized_builder",
+      "builder_id": "strip",
+      "stack_id": "soi_220nm"
+    },
+    "wavelength_nm": {
+      "start": 1500,
+      "stop": 1600,
+      "points": 3
+    },
+    "parameters": [
+      {
+        "name": "width",
+        "target_object": "core",
+        "property": "x span",
+        "unit": "nm",
+        "bounds": [
+          1,
+          100
+        ]
+      }
+    ],
+    "candidates": [
+      {
+        "id": "a",
+        "values": {
+          "width": 50
+        }
+      }
+    ],
+    "corners": [
+      {
+        "id": "nominal",
+        "offsets": {}
+      }
+    ],
+    "goals_v2": [
+      {
+        "id": "loss",
+        "metric": "il_db",
+        "comparator": "lte",
+        "threshold": 1
+      }
+    ]
+  },
+  "energy": {
+    "version": "2.0",
+    "template": "universal-lumerical-v2",
+    "engine": "mode_fde",
+    "execution_mode": "demo",
+    "max_trials": 1,
+    "device_pack": "strip_waveguide",
+    "project_source": {
+      "mode": "parameterized_builder",
+      "builder_id": "strip",
+      "stack_id": "soi_220nm"
+    },
+    "wavelength_nm": {
+      "start": 1500,
+      "stop": 1600,
+      "points": 3
+    },
+    "parameters": [
+      {
+        "name": "width",
+        "target_object": "core",
+        "property": "x span",
+        "unit": "nm",
+        "bounds": [
+          1,
+          1000
+        ]
+      }
+    ],
+    "candidates": [
+      {
+        "id": "a",
+        "values": {
+          "width": 500
+        }
+      }
+    ],
+    "corners": [
+      {
+        "id": "nominal",
+        "offsets": {}
+      }
+    ],
+    "goals_v2": [
+      {
+        "id": "power",
+        "metric": "total_output_power_ratio",
+        "comparator": "gte",
+        "threshold": 1.1
+      }
+    ]
+  },
+  "nyquist": {
+    "version": "2.0",
+    "template": "universal-lumerical-v2",
+    "engine": "mode_fde",
+    "execution_mode": "demo",
+    "max_trials": 1,
+    "device_pack": "strip_waveguide",
+    "project_source": {
+      "mode": "parameterized_builder",
+      "builder_id": "strip",
+      "stack_id": "soi_220nm"
+    },
+    "wavelength_nm": {
+      "start": 1500,
+      "stop": 1600,
+      "points": 3
+    },
+    "parameters": [
+      {
+        "name": "width",
+        "target_object": "core",
+        "property": "x span",
+        "unit": "nm",
+        "bounds": [
+          1,
+          1000
+        ]
+      }
+    ],
+    "candidates": [
+      {
+        "id": "a",
+        "values": {
+          "width": 500
+        }
+      }
+    ],
+    "corners": [
+      {
+        "id": "nominal",
+        "offsets": {}
+      }
+    ],
+    "goals_v2": [
+      {
+        "id": "loss",
+        "metric": "il_db",
+        "comparator": "lte",
+        "threshold": 1
+      }
+    ],
+    "solver_settings": {
+      "mesh_nm": 60
+    }
+  },
+  "pml": {
+    "version": "2.0",
+    "template": "universal-lumerical-v2",
+    "engine": "mode_fde",
+    "execution_mode": "demo",
+    "max_trials": 1,
+    "device_pack": "strip_waveguide",
+    "project_source": {
+      "mode": "parameterized_builder",
+      "builder_id": "strip",
+      "stack_id": "soi_220nm"
+    },
+    "wavelength_nm": {
+      "start": 1500,
+      "stop": 1600,
+      "points": 3
+    },
+    "parameters": [
+      {
+        "name": "width",
+        "target_object": "core",
+        "property": "x span",
+        "unit": "nm",
+        "bounds": [
+          1,
+          1000
+        ]
+      }
+    ],
+    "candidates": [
+      {
+        "id": "a",
+        "values": {
+          "width": 500
+        }
+      }
+    ],
+    "corners": [
+      {
+        "id": "nominal",
+        "offsets": {}
+      }
+    ],
+    "goals_v2": [
+      {
+        "id": "loss",
+        "metric": "il_db",
+        "comparator": "lte",
+        "threshold": 1
+      }
+    ],
+    "solver_settings": {
+      "pml_um": 0.01
+    }
+  },
+  "thermal": {
+    "version": "2.0",
+    "template": "universal-lumerical-v2",
+    "engine": "heat",
+    "execution_mode": "demo",
+    "max_trials": 1,
+    "device_pack": "thermal_phase_shifter",
+    "project_source": {
+      "mode": "parameterized_builder",
+      "builder_id": "air_trench_shifter",
+      "stack_id": "soi_220nm"
+    },
+    "wavelength_nm": {
+      "start": 1500,
+      "stop": 1600,
+      "points": 3
+    },
+    "parameters": [
+      {
+        "name": "width",
+        "target_object": "core",
+        "property": "x span",
+        "unit": "nm",
+        "bounds": [
+          1,
+          1000
+        ]
+      }
+    ],
+    "candidates": [
+      {
+        "id": "a",
+        "values": {
+          "width": 500
+        }
+      }
+    ],
+    "corners": [
+      {
+        "id": "nominal",
+        "offsets": {}
+      }
+    ],
+    "goals_v2": [
+      {
+        "id": "loss",
+        "metric": "il_db",
+        "comparator": "lte",
+        "threshold": 1
+      }
+    ],
+    "solver_settings": {
+      "thermal_margin_um": 0.1
+    }
+  },
+  "corner": {
+    "version": "2.0",
+    "template": "universal-lumerical-v2",
+    "engine": "mode_fde",
+    "execution_mode": "demo",
+    "max_trials": 2,
+    "device_pack": "strip_waveguide",
+    "project_source": {
+      "mode": "parameterized_builder",
+      "builder_id": "strip",
+      "stack_id": "soi_220nm"
+    },
+    "wavelength_nm": {
+      "start": 1500,
+      "stop": 1600,
+      "points": 3
+    },
+    "parameters": [
+      {
+        "name": "width",
+        "target_object": "core",
+        "property": "x span",
+        "unit": "nm",
+        "bounds": [
+          1,
+          1000
+        ]
+      }
+    ],
+    "candidates": [
+      {
+        "id": "a",
+        "values": {
+          "width": 500
+        }
+      }
+    ],
+    "corners": [
+      {
+        "id": "nominal",
+        "offsets": {}
+      },
+      {
+        "id": "narrow",
+        "offsets": {
+          "width": -350
+        }
+      }
+    ],
+    "goals_v2": [
+      {
+        "id": "loss",
+        "metric": "il_db",
+        "comparator": "lte",
+        "threshold": 1
+      }
+    ]
+  },
+  "gap": {
+    "version": "2.0",
+    "template": "universal-lumerical-v2",
+    "engine": "mode_fde",
+    "execution_mode": "demo",
+    "max_trials": 1,
+    "device_pack": "custom_project",
+    "project_source": {
+      "mode": "uploaded_asset",
+      "asset_id": "fixture"
+    },
+    "wavelength_nm": {
+      "start": 1500,
+      "stop": 1600,
+      "points": 3
+    },
+    "parameters": [
+      {
+        "name": "gap",
+        "target_object": "core",
+        "property": "x span",
+        "unit": "nm",
+        "bounds": [
+          1,
+          1000
+        ]
+      }
+    ],
+    "candidates": [
+      {
+        "id": "a",
+        "values": {
+          "gap": 2
+        }
+      }
+    ],
+    "corners": [
+      {
+        "id": "nominal",
+        "offsets": {}
+      }
+    ],
+    "goals_v2": [
+      {
+        "id": "loss",
+        "metric": "il_db",
+        "comparator": "lte",
+        "threshold": 1
+      }
+    ],
+    "source_asset_id": "fixture"
+  },
+  "radius": {
+    "version": "2.0",
+    "template": "universal-lumerical-v2",
+    "engine": "mode_fde",
+    "execution_mode": "demo",
+    "max_trials": 1,
+    "device_pack": "custom_project",
+    "project_source": {
+      "mode": "uploaded_asset",
+      "asset_id": "fixture"
+    },
+    "wavelength_nm": {
+      "start": 1500,
+      "stop": 1600,
+      "points": 3
+    },
+    "parameters": [
+      {
+        "name": "radius",
+        "target_object": "core",
+        "property": "x span",
+        "unit": "nm",
+        "bounds": [
+          1,
+          1000
+        ]
+      }
+    ],
+    "candidates": [
+      {
+        "id": "a",
+        "values": {
+          "radius": 2
+        }
+      }
+    ],
+    "corners": [
+      {
+        "id": "nominal",
+        "offsets": {}
+      }
+    ],
+    "goals_v2": [
+      {
+        "id": "loss",
+        "metric": "il_db",
+        "comparator": "lte",
+        "threshold": 1
+      }
+    ],
+    "source_asset_id": "fixture"
+  },
+  "feature": {
+    "version": "2.0",
+    "template": "universal-lumerical-v2",
+    "engine": "mode_fde",
+    "execution_mode": "demo",
+    "max_trials": 1,
+    "device_pack": "custom_project",
+    "project_source": {
+      "mode": "uploaded_asset",
+      "asset_id": "fixture"
+    },
+    "wavelength_nm": {
+      "start": 1500,
+      "stop": 1600,
+      "points": 3
+    },
+    "parameters": [
+      {
+        "name": "feature",
+        "target_object": "core",
+        "property": "x span",
+        "unit": "nm",
+        "bounds": [
+          1,
+          1000
+        ]
+      }
+    ],
+    "candidates": [
+      {
+        "id": "a",
+        "values": {
+          "feature": 2
+        }
+      }
+    ],
+    "corners": [
+      {
+        "id": "nominal",
+        "offsets": {}
+      }
+    ],
+    "goals_v2": [
+      {
+        "id": "loss",
+        "metric": "il_db",
+        "comparator": "lte",
+        "threshold": 1
+      }
+    ],
+    "source_asset_id": "fixture"
+  },
+  "mesh": {
+    "version": "2.0",
+    "template": "universal-lumerical-v2",
+    "engine": "mode_fde",
+    "execution_mode": "demo",
+    "max_trials": 1,
+    "device_pack": "strip_waveguide",
+    "project_source": {
+      "mode": "parameterized_builder",
+      "builder_id": "strip",
+      "stack_id": "soi_220nm"
+    },
+    "wavelength_nm": {
+      "start": 1500,
+      "stop": 1600,
+      "points": 3
+    },
+    "parameters": [
+      {
+        "name": "width",
+        "target_object": "core",
+        "property": "x span",
+        "unit": "nm",
+        "bounds": [
+          1,
+          1000
+        ]
+      }
+    ],
+    "candidates": [
+      {
+        "id": "a",
+        "values": {
+          "width": 500
+        }
+      }
+    ],
+    "corners": [
+      {
+        "id": "nominal",
+        "offsets": {}
+      }
+    ],
+    "goals_v2": [
+      {
+        "id": "loss",
+        "metric": "il_db",
+        "comparator": "lte",
+        "threshold": 1
+      }
+    ],
+    "solver_settings": {
+      "mesh_accuracy": 9
+    }
+  },
+  "index": {
+    "version": "2.0",
+    "template": "universal-lumerical-v2",
+    "engine": "mode_fde",
+    "execution_mode": "demo",
+    "max_trials": 1,
+    "device_pack": "strip_waveguide",
+    "project_source": {
+      "mode": "parameterized_builder",
+      "builder_id": "strip",
+      "stack_id": "soi_220nm"
+    },
+    "wavelength_nm": {
+      "start": 1500,
+      "stop": 1600,
+      "points": 3
+    },
+    "parameters": [
+      {
+        "name": "width",
+        "target_object": "core",
+        "property": "x span",
+        "unit": "nm",
+        "bounds": [
+          1,
+          1000
+        ]
+      }
+    ],
+    "candidates": [
+      {
+        "id": "a",
+        "values": {
+          "width": 500
+        }
+      }
+    ],
+    "corners": [
+      {
+        "id": "nominal",
+        "offsets": {}
+      }
+    ],
+    "goals_v2": [
+      {
+        "id": "index",
+        "metric": "neff",
+        "comparator": "gte",
+        "threshold": 5
+      }
+    ]
+  }
+}

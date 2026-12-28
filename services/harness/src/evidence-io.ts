@@ -17,7 +17,7 @@ export async function offlineV2(command:'list_device_packs'|'suggest_v2_candidat
     child.stdin?.end(JSON.stringify(input));
   });
 }
-export type Inspection = {run_id:string; status:string; parent_run_id:string; history:Observation[]; lessons:unknown[]; metrics?:unknown; spec?:unknown; physics_status?:string; evidence_bundle?:{ gates: {gate_id:string;status:string}[] }; diagnostics?:unknown};
+export type Inspection = {run_id:string; status:string; parent_run_id:string; history:Observation[]; lessons:unknown[]; metrics?:unknown; spec?:unknown; physics_status?:string; evidence_bundle?:{ gates: {gate_id:string;status:string}[] }; diagnostic?:unknown; diagnostics?:unknown};
 export type EvidenceIO = { inspect(runId:string):Promise<Inspection>; suggest(rows:Observation[],n:number):Promise<Candidate[]> };
 export function createEvidenceIO(request:PlanRequest, signal:AbortSignal):EvidenceIO {
   return {

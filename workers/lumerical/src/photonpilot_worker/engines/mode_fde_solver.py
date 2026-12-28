@@ -19,8 +19,10 @@ from .runner import run_trials
 from .telemetry import telemetry
 from .thermal_map import read_thermal_mat
 
-_DN_DT_CORE = {"soi_220nm": 1.86e-4, "sin_400nm": 2.45e-5, "custom": 1.86e-4}
-_DN_DT_CLAD = 1.0e-5
+from ..guardrails import CATALOG, LIMITS, THERMAL
+
+_DN_DT_CORE = {k: v["dn_dt"] for k, v in STACKS.items()}
+_DN_DT_CLAD = THERMAL["dn_dt_clad"]
 
 _DEMO_ASSUMPTIONS = [
     "Offline analytic-demo FDE dispersion surrogate; not Lumerical MODE FDE or calibrated PDK data.",
@@ -106,7 +108,7 @@ def _extract_native_fde(app: Any, spec: dict[str, Any], region: str, wavelengths
     extra_diag: list[str] = []
     if hybridization > 0.3:
         extra_diag.append(f"TE0-TM0 hybridization detected (hybridization_index={hybridization:.3f}, te_fraction={te_frac:.3f}).")
-    if parsed.get("boundary_tail_fraction", 0.0) > 1e-3:
+    if parsed.get("boundary_tail_fraction", 0.0) > CATALOG["mode_tail_limit"]:
         extra_diag.append(f"Boundary tail truncation warning (boundary_tail_fraction={parsed['boundary_tail_fraction']:.3e}).")
 
     return {
@@ -127,7 +129,7 @@ def _extract_native_fde(app: Any, spec: dict[str, Any], region: str, wavelengths
             "boundary_tail_fraction": round(float(parsed.get("boundary_tail_fraction", boundary_tail)), 9),
         },
         "solver_telemetry": {
-            "status": "converged" if eigen_res <= 1e-3 else "not_converged",
+            "status": "converged" if eigen_res <= THERMAL["residual_limit"] else "not_converged",
             "residual": float(parsed.get("eigen_residual", eigen_res)),
             "diverged": False,
         },
@@ -178,7 +180,7 @@ def _apply_thermal_map_to_fde(
     n_core = float(stack["n_core_1550"])
     n_clad = float(stack["n_clad_1550"])
     gamma_core = max(0.25, min(0.92, (neff_cold * neff_cold - n_clad * n_clad) / max(0.1, n_core * n_core - n_clad * n_clad)))
-    dn_dt_core = _DN_DT_CORE.get(stack_id, 1.86e-4)
+    dn_dt_core = _DN_DT_CORE.get(stack_id, _DN_DT_CORE["custom"])
     delta_neff = gamma_core * dn_dt_core * dt_core + (1.0 - gamma_core) * _DN_DT_CLAD * dt_clad
     neff_hot = neff_cold + delta_neff
 
@@ -293,7 +295,7 @@ class ModeFDESolverAdapter:
                 res["thermal_summary"] = {
                     "min_k": round(float(tmap["min_k"]), 4),
                     "max_k": round(float(tmap["max_k"]), 4),
-                    "domain_ok": float(tmap["max_k"]) <= 750.0,
+                    "domain_ok": float(tmap["max_k"]) <= THERMAL["ambient_k"] + LIMITS["max_delta_k"],
                 }
             return res
 
@@ -340,6 +342,6 @@ class ModeFDESolverAdapter:
             res["thermal_summary"] = {
                 "min_k": round(float(tmap["min_k"]), 4),
                 "max_k": round(float(tmap["max_k"]), 4),
-                "domain_ok": float(tmap["max_k"]) <= 750.0,
+                "domain_ok": float(tmap["max_k"]) <= THERMAL["ambient_k"] + LIMITS["max_delta_k"],
             }
         return res

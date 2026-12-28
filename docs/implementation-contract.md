@@ -193,3 +193,70 @@ For the Lumerical `mmi_2x2` builder, each S column carries its observed `port_in
 * `native_T_EL_max_db` uses −10 log10(T3 + T4). `native_T_IM_max_db` and the native builder’s `imbalance_max_db` use |10 log10(T3 / T4)|. Each maximum is taken over matched wavelengths in the requested band. A native goal requires native evidence.
 
 The demo remains synthetic. Its imbalance is modal. Historical results without source and mode evidence cannot establish the native verdict.
+
+## P1 · PDK guardrails and diagnostics v1
+
+`packages/contracts/pdk-guardrails.v1.json` is the numerical source. Go embeds it
+via the local contracts module. Browser and Harness import the shared ES module.
+The Python checkout reads the source directly and the worker wheel packages the
+same files at build time. Install with `python -m pip install "./workers/lumerical[physics]"`.
+Rebuild consumers together on changes. Never query retrieved documents for limits.
+
+### Scope and extension
+
+Universal v2 accepts an optional `project_source.pdk` object. Copy the catalog's
+entire `limits` object into this field and tighten the required numeric fields.
+For example, to evaluate a site-specific process with a larger minimum line
+width, raise only `min_width_nm`. Save the entire spec with the run. The second
+branch of `pdk-guardrails.v1.schema.json` is the closed extension schema, mirrored
+in the experiment schema and checked by regression. The first branch validates
+the built-in catalog. Missing, extra, nonnumeric or nonpositive fields are
+schema errors. Minima cannot decrease, maxima cannot increase, and the
+wavelength interval must be nonempty. Rejection never clips inputs. This
+extends the selected platform's design rules without registering new native
+adapters, changing material identities, or granting filesystem access.
+Omitted stack and the legacy custom stack keep the SOI reference values.
+
+The pack bounds are in the registry units. Each trial includes corner offsets.
+Geometry aliases are converted to nm. Width, radius and gap rules also respect
+the feature minimum. L1 geometry qualification and EIM retain their separate
+ranges. The dispersion interval is the shared L1 overlap used as a conservative
+policy for both stacks. Frey temperature polynomial columns and Malitson pairs
+are used only by the existing Si/silica EIM. SiN uses the existing reference
+index and slope. Group index is the local linear estimate n - lambda dn/dlambda.
+Corner arrays describe reference offsets, never additional automatic trials.
+These are engineering defaults, not calibrated foundry rules.
+
+New optional `solver_settings` fields are declarations for preflight only:
+`mesh_nm`, `ppw`, `pml_um`, `boundary_um`, `thermal_margin_um`, `delta_k`.
+They do not set native properties or prove actual solver resolution. For a
+declared optical mesh, step times reference core index times requested (or
+minimum) points per wavelength must fit the shortest wavelength. Check
+mesh_accuracy independently. Enforce passive fraction and loss goal feasibility
+and the reference cladding/core interval for guided index targets. The thermal
+gate also enforces any tightened temperature rise relative to catalog ambient.
+Missing evidence never establishes convergence.
+
+### Tool and run protocol
+
+`photonpilot-cli preflight_guardrails` reads a JSON object containing `spec`
+on stdin. MCP exposes the same tool. Success returns status ok and elapsed_s.
+On rejection use the envelope in `diagnostics.v1.schema.json`. The isolated
+worker adds that envelope alongside legacy error or result. The lease holder
+sends the nested diagnostic on fail/complete, with the existing payload limits.
+Run.diagnostic and terminal Event.data.diagnostic are optional. Run.error
+remains text. Go recomputes physics status before accepting an anomaly on
+completion. Cancellation, lease fencing, review and approval are unchanged.
+
+- SCHEMA_ERROR requests correction of typed input.
+- GUARDRAIL_REJECTED terminates with reject_and_replan and preserves goals.
+- PHYSICS_ANOMALY requests review of failed universal gates. Missing evidence
+  remains needs_review. Infrastructure failures do not establish physical failure.
+- DRC_VIOLATION requires nonempty rule/count/summary records. No layout tool
+  runs in P1.
+
+suggested_action contains only a direction. Attempts count failed proposals
+within a planning session, including malformed submissions. The third failure
+latches human_review, stops further proposals and yields no queued plan.
+No retry loop launches a solver. Run `photonpilot-cli bench --suite class_c`
+for the separate REJECT_AND_REPLAN fixtures shared by all four layers.

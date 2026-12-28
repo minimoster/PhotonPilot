@@ -214,9 +214,14 @@ func (a *API) workerEvent(w http.ResponseWriter, r *http.Request) {
 func (a *API) complete(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		workerAuth
-		Result Result `json:"result"`
+		Diagnostic *Diagnostic `json:"diagnostic,omitempty"`
+		Result     Result      `json:"result"`
 	}
 	if !decode(w, r, &in, 24<<20) {
+		return
+	}
+	if !in.Diagnostic.valid() || in.Diagnostic != nil && in.Diagnostic.Layer != "worker" {
+		writeError(w, 400, "invalid_diagnostic", "Invalid worker diagnostic")
 		return
 	}
 	var out Run
@@ -247,6 +252,12 @@ func (a *API) complete(w http.ResponseWriter, r *http.Request) {
 		if err = reviewPhysics(&in.Result, *run.Spec, s.Assets[run.SourceAssetID].SHA256); err != nil {
 			return httpError{400, "invalid_result", err.Error()}
 		}
+		if in.Result.PhysicsStatus == "physically_invalid" {
+			run.Diagnostic = diagnostic("PHYSICS_ANOMALY", "Physics gates failed")
+			if in.Diagnostic != nil && in.Diagnostic.Code == "PHYSICS_ANOMALY" {
+				run.Diagnostic = in.Diagnostic
+			}
+		}
 		run.Result = &in.Result
 		run.Status = "completed"
 		run.UpdatedAt = time.Now().UTC()
@@ -256,7 +267,7 @@ func (a *API) complete(w http.ResponseWriter, r *http.Request) {
 		worker.Status = "idle"
 		worker.LastSeen = run.UpdatedAt
 		s.Workers[worker.ID] = worker
-		addEvent(s, run.ID, "completed", "Result stored after schema and arithmetic checks; scientific status: "+in.Result.ValidationStatus, map[string]string{"provenance": in.Result.Provenance, "validation_status": in.Result.ValidationStatus})
+		addEvent(s, run.ID, "completed", "Result stored after schema and arithmetic checks; scientific status: "+in.Result.ValidationStatus, completionData(run))
 		out = run
 		return nil
 	})
@@ -269,13 +280,18 @@ func (a *API) complete(w http.ResponseWriter, r *http.Request) {
 func (a *API) fail(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		workerAuth
-		Error string `json:"error"`
+		Diagnostic *Diagnostic `json:"diagnostic,omitempty"`
+		Error      string      `json:"error"`
 	}
 	if !decode(w, r, &in, 16384) {
 		return
 	}
 	if strings.TrimSpace(in.Error) == "" || len(in.Error) > 8000 {
 		writeError(w, 400, "invalid_error", "A failure message of 1–8000 bytes is required")
+		return
+	}
+	if !in.Diagnostic.valid() || in.Diagnostic != nil && in.Diagnostic.Layer != "worker" {
+		writeError(w, 400, "invalid_diagnostic", "Invalid worker diagnostic")
 		return
 	}
 	var out Run
@@ -293,13 +309,14 @@ func (a *API) fail(w http.ResponseWriter, r *http.Request) {
 		}
 		run.Status = "failed"
 		run.Error = in.Error
+		run.Diagnostic = in.Diagnostic
 		run.UpdatedAt = time.Now().UTC()
 		s.Runs[run.ID] = run
 		worker := s.Workers[in.WorkerID]
 		worker.Status = "idle"
 		worker.LastSeen = run.UpdatedAt
 		s.Workers[worker.ID] = worker
-		addEvent(s, run.ID, "failed", in.Error, nil)
+		addEvent(s, run.ID, "failed", in.Error, diagnosticData(run.Diagnostic))
 		out = run
 		return nil
 	})
@@ -368,4 +385,12 @@ func (a *API) workerUpstream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.serveAsset(w, r, asset)
+}
+
+func completionData(run Run) any {
+	data := map[string]any{"provenance": run.Result.Provenance, "validation_status": run.Result.ValidationStatus}
+	if run.Diagnostic != nil {
+		data["diagnostic"] = run.Diagnostic
+	}
+	return data
 }

@@ -34,10 +34,11 @@ type Goals struct {
 	MaxILDB      float64 `json:"max_il_db"`
 }
 type ProjectSource struct {
-	Mode      string `json:"mode"`
-	AssetID   string `json:"asset_id,omitempty"`
-	BuilderID string `json:"builder_id,omitempty"`
-	StackID   string `json:"stack_id,omitempty"`
+	PDK       map[string]float64 `json:"pdk,omitempty"`
+	Mode      string             `json:"mode"`
+	AssetID   string             `json:"asset_id,omitempty"`
+	BuilderID string             `json:"builder_id,omitempty"`
+	StackID   string             `json:"stack_id,omitempty"`
 }
 type Parameter struct {
 	Name         string    `json:"name"`
@@ -55,6 +56,12 @@ type Corner struct {
 	Offsets map[string]float64 `json:"offsets"`
 }
 type SolverSettings struct {
+	MeshNM            *float64 `json:"mesh_nm,omitempty"`
+	PPW               *float64 `json:"ppw,omitempty"`
+	PML               *float64 `json:"pml_um,omitempty"`
+	Boundary          *float64 `json:"boundary_um,omitempty"`
+	Thermal           *float64 `json:"thermal_margin_um,omitempty"`
+	DeltaK            *float64 `json:"delta_k,omitempty"`
 	MeshAccuracy      *int     `json:"mesh_accuracy,omitempty"`
 	SimulationTimeFS  *float64 `json:"simulation_time_fs,omitempty"`
 	AutoShutoffMin    *float64 `json:"auto_shutoff_min,omitempty"`
@@ -265,6 +272,7 @@ func snapshotParent(parent Run) *ParentEvidence {
 }
 
 type Run struct {
+	Diagnostic       *Diagnostic     `json:"diagnostic,omitempty"`
 	ID               string          `json:"id"`
 	ProjectID        string          `json:"project_id"`
 	Title            string          `json:"title"`

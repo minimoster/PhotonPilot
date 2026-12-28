@@ -1,3 +1,4 @@
+import { PlanningFailure } from './diagnostics.js';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
@@ -147,7 +148,7 @@ export function createHarnessServer(service = new PlannerService(), token = proc
       throw new HarnessError('NOT_FOUND', 'Route not found', 404);
     } catch (error) {
       const failure = error instanceof HarnessError ? error : new HarnessError('INTERNAL', 'Internal harness error', 500);
-      if (!res.headersSent && !res.destroyed) reply(res, failure.status, { error: failure.message, code: failure.code });
+      if (!res.headersSent && !res.destroyed) reply(res, failure.status, { error: failure.message, code: failure.code, ...(failure instanceof PlanningFailure ? failure.payload : {}) });
     }
   }
   return server;

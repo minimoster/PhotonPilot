@@ -1,3 +1,4 @@
+import { preflight } from '../../../packages/contracts/guardrails.mjs';
 import type {
   AgentDiagnosis,
   ArtifactRef,
@@ -1047,12 +1048,11 @@ export function validateSpecV2Draft(draft: SpecV2, original: SpecV2, budget: Bud
     }
   }
 
+  const issue = preflight(draft);
+  if (issue) errors.push(issue.code + " · " + issue.message);
   // Solver settings whitelist
   const ss = draft.solver_settings;
   if (ss) {
-    if (ss.mesh_accuracy !== undefined && (!Number.isInteger(ss.mesh_accuracy) || ss.mesh_accuracy < 1 || ss.mesh_accuracy > 8)) {
-      errors.push('mesh_accuracy 须为 1–8 的整数。');
-    }
     if (ss.simulation_time_fs !== undefined && (!finite(ss.simulation_time_fs) || ss.simulation_time_fs <= 0)) {
       errors.push('simulation_time_fs 须大于 0。');
     }

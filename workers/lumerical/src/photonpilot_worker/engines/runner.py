@@ -6,12 +6,13 @@ import tempfile
 from itertools import product
 from pathlib import Path
 
+from ..guardrails import CATALOG
 from .session import ENGINES, session
 
 ADAPTERS = {}  # Fixed (engine, device_pack, builder_id, stack_id) keys populated by native adapters.
 SCALE = {"nm": 1e-9, "um": 1e-6, "µm": 1e-6, "m": 1, "K": 1, "V": 1, "W": 1,
          "mW": 1e-3, "deg": 1, "1": 1, "unitless": 1}
-SETTINGS = {"mesh_accuracy": ("mesh accuracy", 1, 8),
+SETTINGS = {"mesh_accuracy": ("mesh accuracy", 1, CATALOG["mesh_accuracy"][1]),
             "simulation_time_fs": ("simulation time", 1e-15, math.inf),
             "auto_shutoff_min": ("auto shutoff min", 1, 1),
             "num_modes": ("number of trial modes", 1, 128),
@@ -53,6 +54,8 @@ def trials(spec, approved, region):
         raise ValueError("Invalid trial count or missing nominal")
     settings = {}
     for key, value in spec.get("solver_settings", {}).items():
+        if key in ("mesh_nm", "ppw", "pml_um", "boundary_um", "thermal_margin_um", "delta_k"):
+            continue  # declared preflight evidence, never native property names
         prop, scale, limit = SETTINGS[key]
         if limit is None:
             if value not in ("PML", "Metal", "Periodic", "Symmetric", "Anti-Symmetric"):
@@ -61,7 +64,7 @@ def trials(spec, approved, region):
                 for side in ("min", "max"):
                     settings[region, f"{axis} {side} bc"] = value
         else:
-            if not 0 < number(value) <= limit or (limit in (8, 128) and type(value) != int):
+            if not 0 < number(value) <= limit or (key in ("mesh_accuracy", "num_modes") and type(value) != int):
                 raise ValueError("Invalid solver setting")
             settings[region, prop] = value * scale
     for candidate, corner in product(candidates, corners):

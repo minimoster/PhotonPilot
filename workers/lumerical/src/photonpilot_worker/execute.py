@@ -6,6 +6,9 @@ import argparse
 import json
 import traceback
 from pathlib import Path
+from time import monotonic
+
+from .guardrails import diagnosis, preflight_guardrails
 
 from .physics_gates import attach_evidence
 from .physics_gates_v2 import attach_evidence_v2
@@ -19,6 +22,8 @@ def main() -> int:
     parser.add_argument("--work-dir", required=True)
     parser.add_argument("--source-file")
     args = parser.parse_args()
+    started = monotonic()
+    rejected = None
     destination = Path(args.result_file)
     try:
         run = json.loads(Path(args.job_file).read_text(encoding="utf-8"))
@@ -28,6 +33,11 @@ def main() -> int:
         if spec["max_trials"] > run["budget"]["max_trials"]:
             raise ValueError("Plan exceeded the authorized trial budget")
         v2 = spec.get("version") == "2.0"
+        if v2:
+            report = preflight_guardrails(spec)
+            if report["status"] != "ok":
+                rejected = report
+                raise ValueError(report["diagnostic"]["message"])
         adapter = select(spec)
         if spec.get("max_cost_units", 0) > run["budget"].get("max_cost_units", 0) or (
             run["budget"].get("max_cost_units", 0) > 0
@@ -53,10 +63,17 @@ def main() -> int:
             source_sha = sha_file.read_text(encoding="utf-8").strip()
         if v2:
             payload = {"result": attach_evidence_v2(spec, result, source_sha256=source_sha)}
+            if payload["result"].get("physics_status") == "physically_invalid":
+                payload.update(diagnosis("PHYSICS_ANOMALY", "Universal physics gates failed",
+                                         elapsed_s=monotonic() - started))
         else:
             payload = {"result": attach_evidence(spec, result)}
     except Exception as exc:
         payload = {"error": f"{type(exc).__name__}: {exc}"[:1500]}
+        if rejected:
+            payload.update(rejected)
+        elif isinstance(exc, (ValueError, TypeError, KeyError)):
+            payload.update(diagnosis("SCHEMA_ERROR", "Invalid solver input or evidence", elapsed_s=monotonic()-started))
         # Full diagnostics stay on the isolated worker, not in public provider traces.
         traceback.print_exc()
     temporary = destination.with_suffix(".tmp")

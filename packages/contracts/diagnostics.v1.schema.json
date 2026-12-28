@@ -1,0 +1,241 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "status",
+    "diagnostic",
+    "suggested_action",
+    "elapsed_s"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "status": {
+      "enum": [
+        "error",
+        "rejected",
+        "anomaly"
+      ]
+    },
+    "diagnostic": {
+      "type": "object",
+      "required": [
+        "code",
+        "layer",
+        "message",
+        "attempt",
+        "k_max",
+        "retryable",
+        "recommended_action",
+        "violations"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "enum": [
+            "SCHEMA_ERROR",
+            "GUARDRAIL_REJECTED",
+            "PHYSICS_ANOMALY",
+            "DRC_VIOLATION"
+          ]
+        },
+        "layer": {
+          "enum": [
+            "worker",
+            "control_plane",
+            "harness",
+            "web"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
+        },
+        "k_max": {
+          "const": 3
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "recommended_action": {
+          "enum": [
+            "correct_schema",
+            "reject_and_replan",
+            "review_physics",
+            "review_layout",
+            "human_review"
+          ]
+        },
+        "violations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "rule",
+              "count",
+              "summary"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "rule": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 300
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "summary": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 300
+              }
+            }
+          },
+          "maxItems": 32
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "DRC_VIOLATION"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "violations": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "attempt": {
+                "const": 3
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "retryable": {
+                "const": false
+              },
+              "recommended_action": {
+                "const": "human_review"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "SCHEMA_ERROR"
+              },
+              "attempt": {
+                "maximum": 2
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "recommended_action": {
+                "const": "correct_schema"
+              },
+              "retryable": {
+                "const": true
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "GUARDRAIL_REJECTED"
+              },
+              "attempt": {
+                "maximum": 2
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "recommended_action": {
+                "const": "reject_and_replan"
+              },
+              "retryable": {
+                "const": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "PHYSICS_ANOMALY"
+              },
+              "attempt": {
+                "maximum": 2
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "recommended_action": {
+                "const": "review_physics"
+              },
+              "retryable": {
+                "const": true
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "DRC_VIOLATION"
+              },
+              "attempt": {
+                "maximum": 2
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "recommended_action": {
+                "const": "review_layout"
+              },
+              "retryable": {
+                "const": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "suggested_action": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 300,
+      "pattern": "^[^0-9]+$"
+    },
+    "elapsed_s": {
+      "type": "number",
+      "minimum": 0
+    }
+  }
+}

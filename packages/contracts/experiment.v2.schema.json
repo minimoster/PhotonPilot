@@ -120,6 +120,74 @@
             "sin_400nm",
             "custom"
           ]
+        },
+        "pdk": {
+          "type": "object",
+          "required": [
+            "min_wavelength_nm",
+            "max_wavelength_nm",
+            "min_width_nm",
+            "min_gap_nm",
+            "min_radius_nm",
+            "min_feature_nm",
+            "min_ppw",
+            "min_pml_um",
+            "min_boundary_um",
+            "max_mesh_nm",
+            "min_thermal_margin_um",
+            "max_delta_k"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "min_wavelength_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "max_wavelength_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_width_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_gap_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_radius_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_feature_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_ppw": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_pml_um": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_boundary_um": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "max_mesh_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_thermal_margin_um": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "max_delta_k": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          }
         }
       },
       "if": {
@@ -291,9 +359,7 @@
       "required": [],
       "properties": {
         "mesh_accuracy": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 8
+          "type": "integer"
         },
         "simulation_time_fs": {
           "type": "number",
@@ -313,6 +379,24 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 160
+        },
+        "mesh_nm": {
+          "type": "number"
+        },
+        "ppw": {
+          "type": "number"
+        },
+        "pml_um": {
+          "type": "number"
+        },
+        "boundary_um": {
+          "type": "number"
+        },
+        "thermal_margin_um": {
+          "type": "number"
+        },
+        "delta_k": {
+          "type": "number"
         }
       }
     },
