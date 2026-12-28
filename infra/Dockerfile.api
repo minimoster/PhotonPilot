@@ -1,6 +1,8 @@
 FROM golang:1.27-alpine AS build
 WORKDIR /src
-COPY services/control-plane/ ./
+COPY packages/contracts/ ./packages/contracts/
+COPY services/control-plane/ ./services/control-plane/
+WORKDIR /src/services/control-plane
 RUN CGO_ENABLED=0 go build -buildvcs=false -trimpath -o /control-plane ./cmd/server
 FROM alpine:3.22
 RUN addgroup -S photon && adduser -S photon -G photon && mkdir /data && chown photon:photon /data

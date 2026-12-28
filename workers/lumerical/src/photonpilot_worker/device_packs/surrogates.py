@@ -10,6 +10,7 @@ import cmath
 import math
 from typing import Any
 
+from ..guardrails import resolve_stack
 from .registry import STACKS, get_pack, ports_for_pack
 
 _EPS = 1e-12
@@ -96,7 +97,7 @@ def evaluate_surrogate(
     src = spec["project_source"]
     builder_id = src.get("builder_id")
     stack_id = src.get("stack_id") or "soi_220nm"
-    stack = STACKS.get(stack_id, STACKS["soi_220nm"])
+    stack = resolve_stack(spec)
     defaults = {p.name: p.default for p in pack.parameters}
     if "width" in defaults and stack_id == "sin_400nm" and pack_id in ("strip_waveguide", "rib_waveguide", "waveguide_bend", "y_branch", "directional_coupler", "bragg_grating"):
         defaults["width"] = stack["nominal_width_nm"]
@@ -125,6 +126,8 @@ def evaluate_surrogate(
 
     # Central wavelength mode properties
     if use_l1_scipy:
+        if stack_id != "soi_220nm":
+            raise ValueError("GUARDRAIL_REJECTED: L1_fast_physics supports only soi_220nm stack")
         neff_mid, neff1_mid, eigen_res, tail_frac, te_frac = _effective_index_l1_scipy(width_nm, wl_mid)
         neff_lo, _, _, _, _ = _effective_index_l1_scipy(width_nm, max(1150.0, wl_mid - 10.0))
         neff_hi, _, _, _, _ = _effective_index_l1_scipy(width_nm, min(3600.0, wl_mid + 10.0))

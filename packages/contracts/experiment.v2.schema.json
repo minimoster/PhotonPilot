@@ -120,6 +120,158 @@
             "sin_400nm",
             "custom"
           ]
+        },
+        "pdk": {
+          "type": "object",
+          "required": [
+            "min_wavelength_nm",
+            "max_wavelength_nm",
+            "min_width_nm",
+            "min_gap_nm",
+            "min_radius_nm",
+            "min_feature_nm",
+            "min_ppw",
+            "min_pml_um",
+            "min_boundary_um",
+            "max_mesh_nm",
+            "min_thermal_margin_um",
+            "max_delta_k"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "min_wavelength_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "max_wavelength_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_width_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_gap_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_radius_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_feature_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_ppw": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_pml_um": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_boundary_um": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "max_mesh_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_thermal_margin_um": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "max_delta_k": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "stack": {
+              "type": "object",
+              "required": [
+                "core_material",
+                "clad_material",
+                "core_thickness_nm",
+                "n_core_1550",
+                "n_clad_1550",
+                "dn_dt"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "stack_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160,
+                  "pattern": "\\S"
+                },
+                "core_material": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160,
+                  "pattern": "\\S"
+                },
+                "clad_material": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160,
+                  "pattern": "\\S"
+                },
+                "upper_material": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160,
+                  "pattern": "\\S"
+                },
+                "core_thickness_nm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "slab_thickness_nm": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "box_thickness_nm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "clad_thickness_nm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "n_core_1550": {
+                  "type": "number",
+                  "exclusiveMinimum": 1
+                },
+                "n_clad_1550": {
+                  "type": "number",
+                  "exclusiveMinimum": 1
+                },
+                "dn_dlambda_um": {
+                  "type": "number"
+                },
+                "base_loss_db_cm": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "nominal_width_nm": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "dn_dt": {
+                  "type": "number"
+                },
+                "ng_core_1550": {
+                  "type": "number",
+                  "exclusiveMinimum": 1
+                },
+                "etch_nm": {
+                  "type": "number",
+                  "minimum": 0
+                }
+              }
+            }
+          }
         }
       },
       "if": {
@@ -291,9 +443,7 @@
       "required": [],
       "properties": {
         "mesh_accuracy": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 8
+          "type": "integer"
         },
         "simulation_time_fs": {
           "type": "number",
@@ -313,6 +463,24 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 160
+        },
+        "mesh_nm": {
+          "type": "number"
+        },
+        "ppw": {
+          "type": "number"
+        },
+        "pml_um": {
+          "type": "number"
+        },
+        "boundary_um": {
+          "type": "number"
+        },
+        "thermal_margin_um": {
+          "type": "number"
+        },
+        "delta_k": {
+          "type": "number"
         }
       }
     },

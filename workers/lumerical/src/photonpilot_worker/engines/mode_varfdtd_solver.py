@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ..device_packs import evaluate_surrogate, ports_for_pack
+from ..guardrails import THERMAL
 from ..physics_gates_v2 import effective_tier, tier_cost
 from .passive_common import (
     build_v2_result,
@@ -113,7 +114,7 @@ def _extract_native_varfdtd(app: Any, spec: dict[str, Any], region: str, wavelen
         },
         "fde_metrics": {"neff": 2.42},
         "solver_telemetry": {
-            "status": "not_converged" if truncated else ("converged" if actual_shutoff <= 1e-3 else "not_converged"),
+            "status": "not_converged" if truncated else ("converged" if actual_shutoff <= THERMAL["residual_limit"] else "not_converged"),
             "residual": actual_shutoff,
             "diverged": False,
         },

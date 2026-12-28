@@ -3,6 +3,10 @@ from importlib.util import find_spec
 from .base import Preflight,check_project
 from ..science import finite,validate_spec
 
+from ..guardrails import CATALOG
+
+L1 = CATALOG["l1"]
+
 def geometry_preflight(g, dependency="gdsfactory"):
     if dependency not in ("gdsfactory","meep"): raise ValueError("unsupported geometry dependency")
     if find_spec(dependency) is None:
@@ -11,7 +15,7 @@ def geometry_preflight(g, dependency="gdsfactory"):
     if not isinstance(g,dict) or set(g)!={"gap_um","radius_um","taper_length_um","port_offset_um","width_um"}:
         raise ValueError("expected only typed geometry parameters")
     a={k:finite(v,k) for k,v in g.items()}
-    checks={"min_gap":a["gap_um"]>=.20,"bend_radius":a["radius_um"]>=5,"taper_continuity":a["taper_length_um"]>=5 and .3<=a["width_um"]<=10,"port_alignment":abs(a["port_offset_um"])<=.001}
+    checks={"min_gap":a["gap_um"]>=L1["min_gap_um"],"bend_radius":a["radius_um"]>=L1["min_radius_um"],"taper_continuity":a["taper_length_um"]>=L1["min_taper_um"] and L1["min_width_um"]<=a["width_um"]<=L1["max_width_um"],"port_alignment":abs(a["port_offset_um"])<=L1["alignment_um"]}
     if not all(checks.values()): return {"status":"fail","checks":checks}
     if dependency=="gdsfactory":
         import gdsfactory as gf
@@ -19,7 +23,7 @@ def geometry_preflight(g, dependency="gdsfactory"):
         c=gf.components.taper(length=a["taper_length_um"],width1=.50,width2=a["width_um"])
         widths=sorted(port.width for port in c.ports)
         expect=sorted([.50,a["width_um"]])
-        checks["pcell_widths"]=len(widths)==2 and all(abs(x-y)<=.001 for x,y in zip(widths,expect))
+        checks["pcell_widths"]=len(widths)==2 and all(abs(x-y)<=L1["alignment_um"] for x,y in zip(widths,expect))
     return {"status":"pass" if all(checks.values()) else "fail","checks":checks}
 
 class FastAdapter:

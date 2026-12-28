@@ -4,56 +4,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-STACKS: dict[str, dict[str, Any]] = {
-    "soi_220nm": {
-        "stack_id": "soi_220nm",
-        "core_material": "Si (Silicon) - Palik",
-        "clad_material": "SiO2 (Glass) - Palik",
-        "upper_material": "Si3N4 (Silicon Nitride) - Phillip",
-        "core_thickness_nm": 220.0,
-        "slab_thickness_nm": 90.0,
-        "sin_thickness_nm": 400.0,
-        "box_thickness_nm": 2000.0,
-        "clad_thickness_nm": 2000.0,
-        "n_core_1550": 3.476,
-        "n_clad_1550": 1.444,
-        "dn_dlambda_um": -0.095,
-        "base_loss_db_cm": 1.6,
-        "nominal_width_nm": 500.0,
-    },
-    "sin_400nm": {
-        "stack_id": "sin_400nm",
-        "core_material": "Si3N4 (Silicon Nitride) - Phillip",
-        "clad_material": "SiO2 (Glass) - Palik",
-        "upper_material": "Si (Silicon) - Palik",
-        "core_thickness_nm": 400.0,
-        "slab_thickness_nm": 150.0,
-        "sin_thickness_nm": 400.0,
-        "box_thickness_nm": 3000.0,
-        "clad_thickness_nm": 2000.0,
-        "n_core_1550": 1.996,
-        "n_clad_1550": 1.444,
-        "dn_dlambda_um": -0.022,
-        "base_loss_db_cm": 0.35,
-        "nominal_width_nm": 1000.0,
-    },
-    "custom": {
-        "stack_id": "custom",
-        "core_material": "Si (Silicon) - Palik",
-        "clad_material": "SiO2 (Glass) - Palik",
-        "upper_material": "Si3N4 (Silicon Nitride) - Phillip",
-        "core_thickness_nm": 220.0,
-        "slab_thickness_nm": 90.0,
-        "sin_thickness_nm": 400.0,
-        "box_thickness_nm": 2000.0,
-        "clad_thickness_nm": 2000.0,
-        "n_core_1550": 3.476,
-        "n_clad_1550": 1.444,
-        "dn_dlambda_um": -0.095,
-        "base_loss_db_cm": 1.6,
-        "nominal_width_nm": 500.0,
-    },
-}
+from ..guardrails import CATALOG, STACKS
+
+
+def limits(pack: str, name: str) -> tuple[float, float]:
+    rule = CATALOG["packs"][pack][name]
+    return rule["min"], rule["max"]
+
 
 SOLVER_REGIONS = {
     "mode_fde": "FDE",
@@ -113,14 +70,14 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
         supported_stacks=("soi_220nm", "sin_400nm"),
         ports=("p1", "p2"),
         parameters=(
-            ParamDef("width", "core", "x span", "nm", 500.0, (200.0, 4000.0)),
-            ParamDef("height", "core", "z span", "nm", 220.0, (100.0, 1000.0)),
-            ParamDef("length", "core", "y span", "um", 20.0, (1.0, 5000.0)),
+            ParamDef("width", "core", "x span", "nm", 500.0, limits("strip_waveguide", "width")),
+            ParamDef("height", "core", "z span", "nm", 220.0, limits("strip_waveguide", "height")),
+            ParamDef("length", "core", "y span", "um", 20.0, limits("strip_waveguide", "length")),
         ),
         playbooks=(
             PlaybookRule("loss_db_cm", "gt", 3.0, "Elevated propagation loss", "Widen core width or check sidewall scattering / PML tail"),
             PlaybookRule("te_fraction", "lt", 0.85, "Reduced TE polarization purity (TE/TM hybridization)", "Adjust core aspect ratio (width/height) away from crossing"),
-            PlaybookRule("boundary_tail_fraction", "gt", 1e-3, "Mode field reaches FDE domain boundary", "Expand FDE solver x/z span before trusting neff"),
+            PlaybookRule("boundary_tail_fraction", "gt", CATALOG["mode_tail_limit"], "Mode field reaches FDE domain boundary", "Expand FDE solver x/z span before trusting neff"),
         ),
     ),
     "rib_waveguide": DevicePackSpec(
@@ -132,10 +89,10 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
         supported_stacks=("soi_220nm", "sin_400nm"),
         ports=("p1", "p2"),
         parameters=(
-            ParamDef("width", "rib_core", "x span", "nm", 550.0, (250.0, 4000.0)),
-            ParamDef("slab_height", "rib_slab", "z span", "nm", 90.0, (20.0, 300.0)),
-            ParamDef("height", "rib_core", "z span", "nm", 220.0, (120.0, 1000.0)),
-            ParamDef("length", "rib_core", "y span", "um", 20.0, (1.0, 5000.0)),
+            ParamDef("width", "rib_core", "x span", "nm", 550.0, limits("rib_waveguide", "width")),
+            ParamDef("slab_height", "rib_slab", "z span", "nm", 90.0, limits("rib_waveguide", "slab_height")),
+            ParamDef("height", "rib_core", "z span", "nm", 220.0, limits("rib_waveguide", "height")),
+            ParamDef("length", "rib_core", "y span", "um", 20.0, limits("rib_waveguide", "length")),
         ),
         playbooks=(
             PlaybookRule("loss_db_cm", "gt", 2.0, "High rib waveguide loss", "Increase slab_height slightly or widen rib_core"),
@@ -151,9 +108,9 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
         supported_stacks=("soi_220nm", "sin_400nm"),
         ports=("p1", "p2"),
         parameters=(
-            ParamDef("radius", "bend_core", "outer radius", "um", 10.0, (2.0, 200.0)),
-            ParamDef("width", "bend_core", "x span", "nm", 500.0, (300.0, 3000.0)),
-            ParamDef("euler_fraction", "bend_core", "euler fraction", "1", 0.5, (0.0, 1.0)),
+            ParamDef("radius", "bend_core", "outer radius", "um", 10.0, limits("waveguide_bend", "radius")),
+            ParamDef("width", "bend_core", "x span", "nm", 500.0, limits("waveguide_bend", "width")),
+            ParamDef("euler_fraction", "bend_core", "euler fraction", "1", 0.5, limits("waveguide_bend", "euler_fraction")),
         ),
         playbooks=(
             PlaybookRule("bend_loss_db", "gt", 0.1, "Excessive bend radiation or mode-mismatch loss", "Increase bend radius or raise euler_fraction toward 0.5-0.8"),
@@ -171,9 +128,9 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
         signal_ports=("p2",),
         xtalk_ports=("p3", "p4"),
         parameters=(
-            ParamDef("width", "wg_bus", "y span", "nm", 500.0, (300.0, 2000.0)),
-            ParamDef("taper_width", "crossing_taper", "y span", "nm", 1500.0, (700.0, 4000.0)),
-            ParamDef("taper_length", "crossing_taper", "x span", "um", 3.5, (1.0, 15.0)),
+            ParamDef("width", "wg_bus", "y span", "nm", 500.0, limits("waveguide_crossing", "width")),
+            ParamDef("taper_width", "crossing_taper", "y span", "nm", 1500.0, limits("waveguide_crossing", "taper_width")),
+            ParamDef("taper_length", "crossing_taper", "x span", "um", 3.5, limits("waveguide_crossing", "taper_length")),
         ),
         playbooks=(
             PlaybookRule("IL_max_db", "gt", 0.3, "High crossing insertion loss", "Tune taper_width and taper_length to refocus self-image at junction"),
@@ -190,10 +147,10 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
         supported_stacks=("soi_220nm", "sin_400nm"),
         ports=("p1", "p2"),
         parameters=(
-            ParamDef("si_tip_width", "si_taper", "y span", "nm", 140.0, (60.0, 350.0)),
-            ParamDef("sin_width", "sin_taper", "y span", "nm", 900.0, (400.0, 2500.0)),
-            ParamDef("taper_length", "si_taper", "x span", "um", 80.0, (10.0, 400.0)),
-            ParamDef("vertical_gap", "sin_taper", "z", "nm", 250.0, (50.0, 800.0)),
+            ParamDef("si_tip_width", "si_taper", "y span", "nm", 140.0, limits("layer_transition", "si_tip_width")),
+            ParamDef("sin_width", "sin_taper", "y span", "nm", 900.0, limits("layer_transition", "sin_width")),
+            ParamDef("taper_length", "si_taper", "x span", "um", 80.0, limits("layer_transition", "taper_length")),
+            ParamDef("vertical_gap", "sin_taper", "z", "nm", 250.0, limits("layer_transition", "vertical_gap")),
         ),
         playbooks=(
             PlaybookRule("IL_max_db", "gt", 0.5, "Incomplete Si-SiN mode transfer", "Increase taper_length or narrow si_tip_width within lithography limits"),
@@ -211,9 +168,9 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
         ports=("p1", "p2", "p3"),
         signal_ports=("p2", "p3"),
         parameters=(
-            ParamDef("width", "y_stem", "y span", "nm", 500.0, (300.0, 2000.0)),
-            ParamDef("branch_length", "y_junction", "x span", "um", 6.0, (1.5, 30.0)),
-            ParamDef("min_gap", "y_junction", "gap", "nm", 180.0, (80.0, 500.0)),
+            ParamDef("width", "y_stem", "y span", "nm", 500.0, limits("y_branch", "width")),
+            ParamDef("branch_length", "y_junction", "x span", "um", 6.0, limits("y_branch", "branch_length")),
+            ParamDef("min_gap", "y_junction", "gap", "nm", 180.0, limits("y_branch", "min_gap")),
         ),
         playbooks=(
             PlaybookRule("IL_max_db", "gt", 3.5, "Excess Y-branch junction loss (>0.5 dB above 3 dB ideal)", "Increase branch_length or tighten min_gap within foundry DRC"),
@@ -233,10 +190,10 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
         alt_ports_by_builder=(("mmi_2x2", ("p1", "p2", "p3", "p4")),),
         signal_ports=("p2", "p3"),
         parameters=(
-            ParamDef("mmi_width", "mmi_body", "y span", "um", 6.0, (2.0, 20.0)),
-            ParamDef("mmi_length", "mmi_body", "x span", "um", 32.5, (5.0, 250.0)),
-            ParamDef("taper_width", "input_taper", "y span", "um", 1.5, (0.5, 5.0)),
-            ParamDef("port_sep", "output_ports", "y span", "um", 3.0, (1.0, 10.0)),
+            ParamDef("mmi_width", "mmi_body", "y span", "um", 6.0, limits("mmi_splitter", "mmi_width")),
+            ParamDef("mmi_length", "mmi_body", "x span", "um", 32.5, limits("mmi_splitter", "mmi_length")),
+            ParamDef("taper_width", "input_taper", "y span", "um", 1.5, limits("mmi_splitter", "taper_width")),
+            ParamDef("port_sep", "output_ports", "y span", "um", 3.0, limits("mmi_splitter", "port_sep")),
         ),
         playbooks=(
             PlaybookRule("IL_max_db", "gt", 3.6, "MMI self-imaging focal length mismatch", "Sweep mmi_length around beat length L_pi or widen input_taper"),
@@ -256,9 +213,9 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
         drop_ports=("p3",),
         xtalk_ports=("p4",),
         parameters=(
-            ParamDef("width", "arm_upper", "y span", "nm", 500.0, (300.0, 2000.0)),
-            ParamDef("gap", "coupler_region", "gap", "nm", 200.0, (80.0, 800.0)),
-            ParamDef("coupling_length", "coupler_region", "x span", "um", 12.0, (0.5, 200.0)),
+            ParamDef("width", "arm_upper", "y span", "nm", 500.0, limits("directional_coupler", "width")),
+            ParamDef("gap", "coupler_region", "gap", "nm", 200.0, limits("directional_coupler", "gap")),
+            ParamDef("coupling_length", "coupler_region", "x span", "um", 12.0, limits("directional_coupler", "coupling_length")),
         ),
         playbooks=(
             PlaybookRule("imbalance_max_db", "gt", 1.0, "Coupling ratio deviates from target split", "Adjust coupling_length or gap to retune kappa*L"),
@@ -276,10 +233,10 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
         signal_ports=("p2", "p3"),
         xtalk_ports=("p4",),
         parameters=(
-            ParamDef("width_narrow", "arm_narrow", "y span", "nm", 420.0, (250.0, 1500.0)),
-            ParamDef("width_wide", "arm_wide", "y span", "nm", 580.0, (350.0, 2000.0)),
-            ParamDef("gap", "coupler_region", "gap", "nm", 200.0, (80.0, 600.0)),
-            ParamDef("taper_length", "coupler_region", "x span", "um", 60.0, (10.0, 300.0)),
+            ParamDef("width_narrow", "arm_narrow", "y span", "nm", 420.0, limits("adiabatic_coupler", "width_narrow")),
+            ParamDef("width_wide", "arm_wide", "y span", "nm", 580.0, limits("adiabatic_coupler", "width_wide")),
+            ParamDef("gap", "coupler_region", "gap", "nm", 200.0, limits("adiabatic_coupler", "gap")),
+            ParamDef("taper_length", "coupler_region", "x span", "um", 60.0, limits("adiabatic_coupler", "taper_length")),
         ),
         playbooks=(
             PlaybookRule("imbalance_max_db", "gt", 0.5, "Non-adiabatic supermode beating causing imbalance", "Increase taper_length or widen asymmetry (width_wide - width_narrow)"),
@@ -295,10 +252,10 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
         supported_stacks=("soi_220nm", "sin_400nm"),
         ports=("p1", "p2"),
         parameters=(
-            ParamDef("tip_width", "ssc_taper", "y span", "nm", 160.0, (60.0, 450.0)),
-            ParamDef("width", "wg_out", "y span", "nm", 500.0, (300.0, 2000.0)),
-            ParamDef("taper_length", "ssc_taper", "x span", "um", 150.0, (20.0, 600.0)),
-            ParamDef("mfd", "fiber_mode", "beam radius", "um", 3.2, (1.5, 10.5)),
+            ParamDef("tip_width", "ssc_taper", "y span", "nm", 160.0, limits("edge_coupler_ssc", "tip_width")),
+            ParamDef("width", "wg_out", "y span", "nm", 500.0, limits("edge_coupler_ssc", "width")),
+            ParamDef("taper_length", "ssc_taper", "x span", "um", 150.0, limits("edge_coupler_ssc", "taper_length")),
+            ParamDef("mfd", "fiber_mode", "beam radius", "um", 3.2, limits("edge_coupler_ssc", "mfd")),
         ),
         playbooks=(
             PlaybookRule("IL_max_db", "gt", 1.5, "High fiber-to-chip mode overlap or taper loss", "Narrow tip_width to expand mode area toward fiber MFD and lengthen taper_length"),
@@ -315,11 +272,11 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
         supported_stacks=("soi_220nm", "sin_400nm"),
         ports=("p1", "p2"),
         parameters=(
-            ParamDef("pitch", "grating", "pitch", "nm", 630.0, (400.0, 1400.0)),
-            ParamDef("duty_cycle", "grating", "duty cycle", "1", 0.5, (0.2, 0.8)),
-            ParamDef("etch_depth", "grating", "z span", "nm", 70.0, (30.0, 220.0)),
-            ParamDef("fiber_angle", "fiber_port", "angle theta", "deg", 10.0, (0.0, 25.0)),
-            ParamDef("apodization", "grating", "apodization", "1", 0.5, (0.0, 1.0)),
+            ParamDef("pitch", "grating", "pitch", "nm", 630.0, limits("grating_coupler", "pitch")),
+            ParamDef("duty_cycle", "grating", "duty cycle", "1", 0.5, limits("grating_coupler", "duty_cycle")),
+            ParamDef("etch_depth", "grating", "z span", "nm", 70.0, limits("grating_coupler", "etch_depth")),
+            ParamDef("fiber_angle", "fiber_port", "angle theta", "deg", 10.0, limits("grating_coupler", "fiber_angle")),
+            ParamDef("apodization", "grating", "apodization", "1", 0.5, limits("grating_coupler", "apodization")),
         ),
         playbooks=(
             PlaybookRule("center_wavelength_error_nm", "gt", 5.0, "Grating passband center wavelength detuned", "Adjust grating pitch (~2.2 nm shift per nm pitch) or fiber_angle"),
@@ -337,10 +294,10 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
         ports=("p1", "p2"),
         signal_ports=("p2",),
         parameters=(
-            ParamDef("width", "bragg_core", "y span", "nm", 500.0, (300.0, 2000.0)),
-            ParamDef("corrugation_width", "bragg_teeth", "delta width", "nm", 40.0, (5.0, 200.0)),
-            ParamDef("pitch", "bragg_teeth", "pitch", "nm", 316.0, (200.0, 700.0)),
-            ParamDef("num_periods", "bragg_teeth", "periods", "1", 120.0, (10.0, 1000.0)),
+            ParamDef("width", "bragg_core", "y span", "nm", 500.0, limits("bragg_grating", "width")),
+            ParamDef("corrugation_width", "bragg_teeth", "delta width", "nm", 40.0, limits("bragg_grating", "corrugation_width")),
+            ParamDef("pitch", "bragg_teeth", "pitch", "nm", 316.0, limits("bragg_grating", "pitch")),
+            ParamDef("num_periods", "bragg_teeth", "periods", "1", 120.0, limits("bragg_grating", "num_periods")),
         ),
         playbooks=(
             PlaybookRule("center_wavelength_error_nm", "gt", 2.0, "Bragg wavelength offset from target", "Tune grating pitch (lambda_B = 2 * neff * pitch) or nominal width"),
@@ -360,10 +317,10 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
         drop_ports=("p4",),
         xtalk_ports=("p4",),
         parameters=(
-            ParamDef("width", "mzi_arms", "y span", "nm", 1500.0, (400.0, 4000.0)),
-            ParamDef("arm_length", "mzi_arms", "x span", "um", 200.0, (10.0, 5000.0)),
-            ParamDef("delta_length", "mzi_upper_arm", "delta length", "um", 0.0, (0.0, 500.0)),
-            ParamDef("splitter_ratio", "mzi_splitter", "split ratio", "1", 0.5, (0.3, 0.7)),
+            ParamDef("width", "mzi_arms", "y span", "nm", 1500.0, limits("mzi_interferometer", "width")),
+            ParamDef("arm_length", "mzi_arms", "x span", "um", 200.0, limits("mzi_interferometer", "arm_length")),
+            ParamDef("delta_length", "mzi_upper_arm", "delta length", "um", 0.0, limits("mzi_interferometer", "delta_length")),
+            ParamDef("splitter_ratio", "mzi_splitter", "split ratio", "1", 0.5, limits("mzi_interferometer", "splitter_ratio")),
         ),
         playbooks=(
             PlaybookRule("ER_min_db", "lt", 25.0, "Low MZI extinction ratio", "Check splitter_ratio symmetry (target 0.50) and nominal phase balance"),
@@ -381,16 +338,16 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
         supported_stacks=("soi_220nm", "sin_400nm"),
         ports=("p1", "p2"),
         parameters=(
-            ParamDef("heater_width_um", "heater", "x span", "um", 2.5, (0.5, 10.0)),
-            ParamDef("waveguide_width_um", "wg_core", "x span", "um", 0.5, (0.2, 4.0)),
-            ParamDef("pitch_um", "wg_adjacent", "x", "um", 10.0, (4.0, 50.0)),
-            ParamDef("trench_width_um", "air_trench_left", "x span", "um", 2.0, (0.0, 12.0)),
-            ParamDef("cladding_thickness_um", "heater", "z", "um", 1.0, (0.3, 3.0)),
-            ParamDef("heater_length_um", "heater", "y span", "um", 200.0, (20.0, 2000.0)),
-            ParamDef("heater_power_mw", "HEAT::boundary_conditions::heater_power", "total power", "mW", 15.0, (0.5, 200.0)),
+            ParamDef("heater_width_um", "heater", "x span", "um", 2.5, limits("thermal_phase_shifter", "heater_width_um")),
+            ParamDef("waveguide_width_um", "wg_core", "x span", "um", 0.5, limits("thermal_phase_shifter", "waveguide_width_um")),
+            ParamDef("pitch_um", "wg_adjacent", "x", "um", 10.0, limits("thermal_phase_shifter", "pitch_um")),
+            ParamDef("trench_width_um", "air_trench_left", "x span", "um", 2.0, limits("thermal_phase_shifter", "trench_width_um")),
+            ParamDef("cladding_thickness_um", "heater", "z", "um", 1.0, limits("thermal_phase_shifter", "cladding_thickness_um")),
+            ParamDef("heater_length_um", "heater", "y span", "um", 200.0, limits("thermal_phase_shifter", "heater_length_um")),
+            ParamDef("heater_power_mw", "HEAT::boundary_conditions::heater_power", "total power", "mW", 15.0, limits("thermal_phase_shifter", "heater_power_mw")),
         ),
         playbooks=(
-            PlaybookRule("max_t_heater_k", "gt", 750.0, "Heater peak temperature exceeds 750 K reliability/melting cap", "Lengthen heater_length_um, widen heater_width_um, or lower heater_power_mw"),
+            PlaybookRule("max_t_heater_k", "gt", CATALOG["thermal"]["ambient_k"] + CATALOG["limits"]["max_delta_k"], "Heater peak temperature exceeds 750 K reliability/melting cap", "Lengthen heater_length_um, widen heater_width_um, or lower heater_power_mw"),
             PlaybookRule("p_pi_mw", "gt", 23.0, "High pi-phase-shift power P_pi", "Increase trench_width_um for air-trench thermal isolation, reduce cladding_thickness_um (>=0.8 um), or use doped_si_heater"),
             PlaybookRule("crosstalk_ratio", "gt", 0.036, "Elevated thermal crosstalk to adjacent waveguide", "Increase pitch_um or add deep air-isolation trenches (trench_width_um >= 1.5 um)"),
             PlaybookRule("metal_absorption_loss_db_cm", "gt", 1.0, "High metal heater optical proximity absorption", "Increase cladding_thickness_um above 0.9 um before finalizing heater placement"),
@@ -410,12 +367,12 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
         drop_ports=("p3",),
         xtalk_ports=("p4",),
         parameters=(
-            ParamDef("radius_um", "ring_wg", "radius", "um", 15.0, (3.0, 200.0)),
-            ParamDef("coupling_gap_nm", "coupler_1", "gap", "nm", 200.0, (80.0, 600.0)),
-            ParamDef("coupling_length_um", "coupler_1", "coupling length", "um", 4.0, (0.0, 50.0)),
-            ParamDef("kappa", "coupler_1", "coupling coefficient 1", "1", 0.25, (0.01, 0.95)),
-            ParamDef("loss_db_cm", "ring_wg", "loss 1", "1", 2.0, (0.05, 50.0)),
-            ParamDef("heater_power_mw", "ring_shifter", "power", "mW", 0.0, (0.0, 100.0)),
+            ParamDef("radius_um", "ring_wg", "radius", "um", 15.0, limits("microring_resonator", "radius_um")),
+            ParamDef("coupling_gap_nm", "coupler_1", "gap", "nm", 200.0, limits("microring_resonator", "coupling_gap_nm")),
+            ParamDef("coupling_length_um", "coupler_1", "coupling length", "um", 4.0, limits("microring_resonator", "coupling_length_um")),
+            ParamDef("kappa", "coupler_1", "coupling coefficient 1", "1", 0.25, limits("microring_resonator", "kappa")),
+            ParamDef("loss_db_cm", "ring_wg", "loss 1", "1", 2.0, limits("microring_resonator", "loss_db_cm")),
+            ParamDef("heater_power_mw", "ring_shifter", "power", "mW", 0.0, limits("microring_resonator", "heater_power_mw")),
         ),
         playbooks=(
             PlaybookRule("q_factor", "gt", 5000.0, "High-Q microring resonator detected (Q>5000): avoid brute-force 3D FDTD on the full ring", "Extract the coupling region .sparam via FDTD/EME + waveguide dispersion via MODE FDE and synthesize the resonator in INTERCONNECT"),
@@ -436,15 +393,15 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
         drop_ports=("p4",),
         xtalk_ports=("p4",),
         parameters=(
-            ParamDef("heater_power_mw", "phase_shifter_1", "power", "mW", 0.0, (0.0, 100.0)),
-            ParamDef("p_pi_mw", "phase_shifter_1", "p_pi", "mW", 18.0, (1.0, 100.0)),
-            ParamDef("arm_length_um", "wg_arm_1", "length", "um", 200.0, (10.0, 5000.0)),
-            ParamDef("delta_length_um", "wg_arm_2", "delta length", "um", 0.0, (0.0, 500.0)),
-            ParamDef("num_channels", "wdm_bank", "channels", "1", 4.0, (1.0, 16.0)),
-            ParamDef("channel_spacing_nm", "wdm_bank", "channel spacing", "nm", 1.6, (0.2, 20.0)),
-            ParamDef("ring_radius_um", "wdm_ring_1", "radius", "um", 12.0, (3.0, 100.0)),
-            ParamDef("kappa", "wdm_coupler_1", "coupling coefficient 1", "1", 0.22, (0.02, 0.9)),
-            ParamDef("loss_db_cm", "wg_arm_1", "loss 1", "1", 1.6, (0.05, 50.0)),
+            ParamDef("heater_power_mw", "phase_shifter_1", "power", "mW", 0.0, limits("interconnect_circuit", "heater_power_mw")),
+            ParamDef("p_pi_mw", "phase_shifter_1", "p_pi", "mW", 18.0, limits("interconnect_circuit", "p_pi_mw")),
+            ParamDef("arm_length_um", "wg_arm_1", "length", "um", 200.0, limits("interconnect_circuit", "arm_length_um")),
+            ParamDef("delta_length_um", "wg_arm_2", "delta length", "um", 0.0, limits("interconnect_circuit", "delta_length_um")),
+            ParamDef("num_channels", "wdm_bank", "channels", "1", 4.0, limits("interconnect_circuit", "num_channels")),
+            ParamDef("channel_spacing_nm", "wdm_bank", "channel spacing", "nm", 1.6, limits("interconnect_circuit", "channel_spacing_nm")),
+            ParamDef("ring_radius_um", "wdm_ring_1", "radius", "um", 12.0, limits("interconnect_circuit", "ring_radius_um")),
+            ParamDef("kappa", "wdm_coupler_1", "coupling coefficient 1", "1", 0.22, limits("interconnect_circuit", "kappa")),
+            ParamDef("loss_db_cm", "wg_arm_1", "loss 1", "1", 1.6, limits("interconnect_circuit", "loss_db_cm")),
         ),
         playbooks=(
             PlaybookRule("extinction_ratio_db", "lt", 20.0, "Low circuit extinction ratio", "Tune heater_power_mw to pi/0 operating point, balance coupler .sparam split ratio, or match ring critical coupling"),

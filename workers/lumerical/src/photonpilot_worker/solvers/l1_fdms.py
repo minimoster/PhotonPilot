@@ -8,6 +8,7 @@ Silica: Malitson (1965), https://doi.org/10.1364/JOSA.55.001205 .
 from __future__ import annotations
 from functools import lru_cache
 import math
+from ..guardrails import CATALOG, STACKS, THERMAL, LIMITS
 from ..science import validate_spec,power_point,summarize
 
 class DependencyMissing(RuntimeError): pass
@@ -20,32 +21,35 @@ def deps():
         raise DependencyMissing("dependency_missing: install numpy and scipy in the physics environment") from e
     return np,sp,sl
 
+L1 = CATALOG["l1"]
+DISP = CATALOG["dispersion"]
+SOI = STACKS["soi_220nm"]
+HALF = SOI["core_thickness_nm"] / 2000
+
+
 def material_indices(wl):
-    if not 1.1<=wl<=3.71:raise ValueError("Sellmeier model validated range 1.1–3.71 um")
-    t=295.; powers=[t**j for j in range(5)]
-    cols=zip((10.4907,-1346.61,4.42827e7,.299713,-3517.10,1.71400e6),
-             (-2.08020e-4,29.1664,-1.76213e6,-1.14234e-5,42.3892,-1.44984e5),
-             (4.21694e-6,-.278724,-7.61575e4,1.67134e-7,-.357957,-6907.44),
-             (-5.82298e-9,.00105939,678.414,-2.51049e-10,.00117504,-39.3699),
-             (3.44688e-12,-1.35089e-6,103.243,2.32484e-14,-1.13212e-6,23.5770))
+    if not LIMITS["min_wavelength_nm"]/1000 <= wl <= LIMITS["max_wavelength_nm"]/1000:
+        raise ValueError("Outside Sellmeier model validated range")
+    t=DISP["temperature_k"]; powers=[t**j for j in range(5)]
+    cols=zip(*DISP["frey_2006_si"])
     v=[math.fsum(a*b for a,b in zip(c,powers)) for c in cols]
     l2=wl*wl
     si=math.sqrt(1+sum(v[i]*l2/(l2-v[i+3]**2) for i in range(3)))
-    ox=math.sqrt(1+sum(a*l2/(l2-b*b) for a,b in [(0.6961663,.0684043),(.4079426,.1162414),(.8974794,9.896161)]))
+    ox=math.sqrt(1+sum(a*l2/(l2-b*b) for a,b in DISP["malitson_1965_sio2"]))
     return si,ox
 
 @lru_cache(maxsize=4096)
 def solve_modes(width,wl,dx=.035,extent=4.):
     np,sp,sl=deps()
-    if not .1<=width<=6 or not .01<=dx<=.07:raise ValueError("unsupported EIM width or mesh")
+    if not L1["eim_min_width_um"]<=width<=L1["eim_max_width_um"] or not L1["min_dx_um"]<=dx<=LIMITS["max_mesh_nm"]/1000:raise ValueError("unsupported EIM width or mesh")
     si,ox=material_indices(wl);k=2*math.pi/wl
     # Symmetric 220 nm TE slab dispersion; EIM then solves transverse x eigenmodes.
-    V=k*.11*math.sqrt(si*si-ox*ox);lo=0.;hi=min(V,math.pi/2-1e-10)
+    V=k*HALF*math.sqrt(si*si-ox*ox);lo=0.;hi=min(V,math.pi/2-1e-10)
     for _ in range(64):
         u=(lo+hi)/2
         if u*math.tan(u)>math.sqrt(max(0,V*V-u*u)):hi=u
         else:lo=u
-    nvert=math.sqrt(si*si-(((lo+hi)/2)/(.11*k))**2)
+    nvert=math.sqrt(si*si-(((lo+hi)/2)/(HALF*k))**2)
     x=np.arange(-extent+dx,extent,dx)
     # Center the grid for parity, integrate material filling per cell to retain nm changes.
     x=x-x.mean()
@@ -71,31 +75,31 @@ def thermal(
     heater_width=3.,
     cladding_thickness=1.,
     trench_depth=3.4,
-    ambient_k=300.,
+    ambient_k=THERMAL["ambient_k"],
     heater_power_mw=None,
-    dn_dt=1.86e-4,
+    dn_dt=SOI["dn_dt"],
     return_field=False,
 ):
     np,sp,sl=deps()
-    if not .1<=width<=6 or not 1<=length<=10000 or not pitch>max(width,3):raise ValueError("invalid thermal geometry")
-    if not .05<=step<=.5:raise ValueError("unsupported thermal mesh")
+    if not L1["eim_min_width_um"]<=width<=L1["eim_max_width_um"] or not 1<=length<=10000 or not pitch>max(width,3):raise ValueError("invalid thermal geometry")
+    if not L1["thermal_step_um"][0]<=step<=L1["thermal_step_um"][1]:raise ValueError("unsupported thermal mesh")
     if not 0.<=trench_width<=12. or not .3<=heater_width<=12. or not .1<=cladding_thickness<=4.:
         raise ValueError("invalid heater or trench geometry")
     # Cell-centred finite volume: bottom y=-4 um at T=0, top/side
     # adiabatic (no face flux). Source integrates to 1 W/m of heater.
-    margin=6.+max(0.,trench_width)
+    margin=LIMITS["min_thermal_margin_um"]+max(0.,trench_width)
     y_top=max(2.,cladding_thickness+1.)
-    nx=math.ceil((pitch+2*margin)/step);ny=math.ceil((y_top+4.)/step)
-    dx=(pitch+2*margin)/nx;dy=(y_top+4.)/ny
+    nx=math.ceil((pitch+2*margin)/step);ny=math.ceil((y_top+L1["thermal_bottom_um"])/step)
+    dx=(pitch+2*margin)/nx;dy=(y_top+L1["thermal_bottom_um"])/ny
     xs=-pitch/2-margin+(np.arange(nx)+.5)*dx
-    ys=-4+(np.arange(ny)+.5)*dy
+    ys=-L1["thermal_bottom_um"]+(np.arange(ny)+.5)*dy
     xx,yy=np.meshgrid(xs,ys)
     centers=(-pitch/2,pitch/2)
     def frac(coord,cell,a,b):
         return np.clip((np.minimum(coord+cell/2,b)-np.maximum(coord-cell/2,a))/cell,0,1)
     # 220 nm silicon film, exact cell-volume fraction including partial edges.
-    cores=[frac(xx,dx,c-width/2,c+width/2)*frac(yy,dy,-.11,.11) for c in centers]
-    conductivity=1.38+(148.-1.38)*(cores[0]+cores[1])
+    cores=[frac(xx,dx,c-width/2,c+width/2)*frac(yy,dy,-HALF,HALF) for c in centers]
+    conductivity=THERMAL["K_SIO2"]+(THERMAL["K_SI"]-THERMAL["K_SIO2"])*(cores[0]+cores[1])
     if trench_width>0.:
         # Deep air-isolation trenches (k_air = 0.026 W/m/K) flanking the heated arm
         # without overlapping either silicon waveguide core or the heater strip.
@@ -114,7 +118,7 @@ def thermal(
         trench_mask=np.maximum(trench_mask,frac(xx,dx,x_out_lo,x_out_hi)*frac(yy,dy,y_bot,y_top))
         # Preserve Si cores strictly; apply air conductivity only in cladding/BOX cells.
         trench_mask=trench_mask*(1.-np.clip(cores[0]+cores[1],0.,1.))
-        conductivity=conductivity*(1.-trench_mask)+0.026*trench_mask
+        conductivity=conductivity*(1.-trench_mask)+THERMAL["K_AIR"]*trench_mask
     # Heater cross-section independent of mesh (0.25 um thick at y=cladding_thickness).
     src=frac(xx,dx,centers[1]-heater_width/2,centers[1]+heater_width/2)*frac(yy,dy,cladding_thickness-.125,cladding_thickness+.125)
     rhs=src.ravel()/(src.sum()*dx*dy*1e-12)

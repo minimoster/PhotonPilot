@@ -4,6 +4,7 @@ COPY package*.json ./
 COPY apps/web/package.json apps/web/package.json
 COPY services/harness/package.json services/harness/package.json
 RUN npm ci --no-audit --no-fund
+COPY packages/contracts/ packages/contracts/
 COPY apps/web/ apps/web/
 RUN npm run build --workspace @photonpilot/web
 FROM nginxinc/nginx-unprivileged:1.28-alpine

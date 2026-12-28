@@ -21,6 +21,7 @@ export interface ProjectSource {
   asset_id?: string;
   builder_id?: string;
   stack_id?: StackID;
+  pdk?: Record<string, number | Record<string, unknown>>;
 }
 export interface ParameterDef {
   name: string;
@@ -33,6 +34,12 @@ export interface CandidateTuple { id: string; values: Record<string, number> }
 export interface CornerDef { id: string; offsets: Record<string, number> }
 export interface SolverSettings {
   mesh_accuracy?: number;
+  mesh_nm?: number;
+  ppw?: number;
+  pml_um?: number;
+  boundary_um?: number;
+  thermal_margin_um?: number;
+  delta_k?: number;
   simulation_time_fs?: number;
   auto_shutoff_min?: number;
   num_modes?: number;
@@ -205,6 +212,12 @@ export interface Run {
   spec?: Spec;
   result?: Result;
   error?: string;
+  diagnostic?: {
+    code: 'SCHEMA_ERROR' | 'GUARDRAIL_REJECTED' | 'PHYSICS_ANOMALY' | 'DRC_VIOLATION';
+    layer: string; message: string; attempt: number; k_max: 3; retryable: boolean;
+    recommended_action: string;
+    violations: { rule: string; count: number; summary: string }[];
+  };
   created_at: string;
   updated_at: string;
 }

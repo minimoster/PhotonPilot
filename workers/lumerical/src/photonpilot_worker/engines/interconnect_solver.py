@@ -25,6 +25,7 @@ from ..device_packs import (
 )
 from ..device_packs.builders_active import build_interconnect_project
 from ..device_packs.surrogates import _effective_index_analytic
+from ..guardrails import resolve_stack
 from ..physics_gates_v2 import effective_tier, expected_provenance_status, tier_cost
 from .passive_common import (
     load_upstream_artifacts,
@@ -206,7 +207,7 @@ def _evaluate_circuit_trial(
     src = spec["project_source"]
     builder_id = src.get("builder_id")
     stack_id = src.get("stack_id") or "soi_220nm"
-    stack = STACKS.get(stack_id, STACKS["soi_220nm"])
+    stack = resolve_stack(spec)
     defaults = {p.name: p.default for p in pack.parameters}
     ports = list(ports_for_pack(pack_id, builder_id, spec.get("port_mappings")))
     wl_mid = wavelengths_nm[len(wavelengths_nm) // 2]
@@ -667,6 +668,8 @@ class InterconnectSolverAdapter:
 
         if spec["execution_mode"] == "demo":
             use_l1 = tier == "L1_fast_physics"
+            if use_l1 and (src.get("stack_id") or "soi_220nm") != "soi_220nm":
+                raise ValueError("GUARDRAIL_REJECTED: L1_fast_physics supports only soi_220nm stack")
             for idx, (cid, kid, vals) in enumerate(tuples, 1):
                 if cancelled():
                     raise InterruptedError("Cancelled")

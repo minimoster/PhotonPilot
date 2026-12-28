@@ -21,6 +21,7 @@ SCHEMAS={
  "evaluate_v2_gates":schema(["spec","result"],{"spec":OBJ,"result":OBJ}),
  "suggest_v2_candidates":schema(["parameters","history","goals_v2","budget"],{"parameters":ARR,"history":ARR,"goals_v2":ARR,"budget":{"type":"integer","minimum":1,"maximum":64},"seed":{"type":"integer"}}),
  "read_simulation_contract":schema([],{}),
+ "preflight_guardrails":schema(["spec"],{"spec":OBJ}),
  "preflight_check":schema(["spec"],{"spec":OBJ,"source":{"type":"string","maxLength":110},"mapping":OBJ}),
  "run_physics_gates":schema(["spec","result"],{"spec":OBJ,"result":OBJ}),
  "suggest_next_candidates":schema(["history","budget"],{"history":ARR,"budget":{"type":"integer","minimum":1,"maximum":32},"seed":{"type":"integer","minimum":0,"maximum":4294967295}}),
@@ -31,6 +32,7 @@ NAMES={
  "evaluate_v2_gates":"Evaluate inline v2 evidence",
  "suggest_v2_candidates":"Rank bounded design candidates offline",
  "read_simulation_contract":"Read the supported synthetic photonics contract",
+ "preflight_guardrails":"Validate declared v2 PDK and physical constraints without a solver",
  "preflight_check":"Read-only validation of a named project in a host-approved directory; no native solve",
  "run_physics_gates":"Evaluate typed spectra supplied inline",
  "suggest_next_candidates":"Suggest bounded width candidates from supplied history",
@@ -46,6 +48,9 @@ def dispatch(name,args,root):
     if name not in SCHEMAS or not isinstance(args,dict):raise ValueError("unknown tool or invalid arguments")
     shape=SCHEMAS[name]
     if set(args)-set(shape["properties"]) or set(shape["required"])-set(args):raise ValueError("missing or unknown tool arguments")
+    if name=="preflight_guardrails":
+        from .guardrails import preflight_guardrails
+        return preflight_guardrails(args["spec"])
     if name=="list_device_packs":
         from dataclasses import asdict
         from .device_packs import DEVICE_PACKS

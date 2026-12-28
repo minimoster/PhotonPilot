@@ -1,3 +1,5 @@
+import { knowledge } from '../../../packages/contracts/guardrails.mjs';
+import { Corrections } from './diagnostics.js';
 export { createV2Tools } from './v2.js';
 import { Type } from 'typebox';
 import { createEvidenceIO, type EvidenceIO, type Inspection } from './evidence-io.js';
@@ -6,6 +8,7 @@ import type { PlanRequest, PlanResponse } from './types.js';
 import { HarnessError } from './types.js';
 
 const finite = Type.Number();
+const looseObject = Type.Object({}, { additionalProperties: true });
 export const proposalParameters = Type.Object({
   summary: Type.String({ minLength: 1, maxLength: 4000 }),
   spec: Type.Object({
@@ -28,7 +31,7 @@ export const proposalParameters = Type.Object({
 export function createDomainTools(request: PlanRequest, signal: AbortSignal, io?: EvidenceIO) {
   let accepted: PlanResponse | undefined;
   let reads = 0;
-  let proposals = 0;
+  const corrections = new Corrections();
   let evidenceRead = false;
   const parent = request.parent_evidence;
   const frozen=request.frozen_spec;
@@ -53,7 +56,7 @@ export function createDomainTools(request: PlanRequest, signal: AbortSignal, io?
         signal.throwIfAborted();
         if (++reads > 2) throw new HarnessError('TOOL_BUDGET', 'Contract read budget exhausted');
         const contract = {
-          template: 'mzi-width-sweep', mode: request.execution_mode,
+          template: 'mzi-width-sweep', mode: request.execution_mode, pdk_limits: knowledge().limits,
           source_asset_id: request.source_asset_id ?? null, assets_metadata_only: request.assets ?? [],
           max_trials: request.budget.max_trials, corners_per_width: 3,
           immutable: { input_mode: 'TE0', metric: 'output_contrast', drive_policy: 'fixed_nominal', desired_port: 'P3' },
@@ -80,14 +83,14 @@ export function createDomainTools(request: PlanRequest, signal: AbortSignal, io?
       {name:'inspect_run',label:'Inspect scoped run',description:'Read only the Go-authorized ancestor run and its evidence',parameters:idArgs,executionMode:'sequential' as const,
         execute:async (_id:string,args:unknown)=>{
           const id=ensureID(args); inspected=await evidence.inspect(id);diagnosed=false;
-          const {history:_history,lessons:_lessons,diagnostics:_diagnostics,...view}=inspected;
+          const {history:_history,lessons:_lessons,diagnostics:_diagnostics,diagnostic:_diagnostic,...view}=inspected;
           return response(view);
         }},
       {name:'read_physics_diagnostics',label:'Read physics diagnostics',description:'Read worst paired wavelength and failing gates for a previously inspected run',parameters:idArgs,executionMode:'sequential' as const,
         execute:async (_id:string,args:unknown)=>{
           const id=ensureID(args);if(!inspected||inspected.run_id!==id)throw new HarnessError('EVIDENCE_REQUIRED','Inspect this run first');
           diagnosed=true;
-          return response({run_id:id,diagnostics:inspected.diagnostics??null,heldout_corner:inspected.evidence_bundle?.gates.find(g=>g.gate_id==='heldout_corner_check')??null,failing_gates:inspected.evidence_bundle?.gates.filter(g=>g.status==='fail'||g.status==='needs_review')??[],gaps:'Absent telemetry and unmeasured corners are hypotheses, not solved facts'});
+          return response({run_id:id,diagnostic:inspected.diagnostic,diagnostics:inspected.diagnostics??null,heldout_corner:inspected.evidence_bundle?.gates.find(g=>g.gate_id==='heldout_corner_check')??null,failing_gates:inspected.evidence_bundle?.gates.filter(g=>g.status==='fail'||g.status==='needs_review')??[],gaps:'Absent telemetry and unmeasured corners are hypotheses, not solved facts'});
         }},
       {name:'read_lessons',label:'Read evidence-backed lessons',description:'Read persisted lessons for the inspected lineage only',parameters:idArgs,executionMode:'sequential' as const,
         execute:async (_id:string,args:unknown)=>{
@@ -95,13 +98,13 @@ export function createDomainTools(request: PlanRequest, signal: AbortSignal, io?
           if(!inspected||inspected.run_id!==id)throw new HarnessError('EVIDENCE_REQUIRED','Inspect this run first');
           return response({run_id:id,lessons:inspected.lessons});
         }},
-      {name:'propose_next_experiment',label:'Propose bounded next experiment',description:'Use the deterministic optimizer to propose width candidates; Go retains approval and budgets',parameters:Type.Object({parent_run_id:Type.String({minLength:1,maxLength:128}),count:Type.Integer({minimum:1,maximum:12})},{additionalProperties:false}),executionMode:'sequential' as const,
+      {name:'propose_next_experiment',label:'Propose bounded next experiment',description:'Use the deterministic optimizer to propose width candidates as {parent_run_id, count}; Go retains approval and budgets',parameters:looseObject,executionMode:'sequential' as const,
         execute:async (_id:string,args:unknown)=>{
           signal.throwIfAborted();
+          if (accepted) throw new HarnessError('TOOL_BUDGET', 'Proposal budget exhausted; proposal already accepted');
           const a=args as {parent_run_id:string;count:number};
-          if(!a||Object.keys(a).length!==2||!Number.isInteger(a.count)||a.count<1||a.count>12||a.count*3>request.budget.max_trials||a.parent_run_id!==parent?.run_id)throw new HarnessError('INVALID_PLAN','Parent or trial count is outside the approved scope');
+          if(!a||typeof a!=='object'||Array.isArray(a)||Object.keys(a).length!==2||!Number.isInteger(a.count)||a.count<1||a.count>12||a.count*3>request.budget.max_trials||a.parent_run_id!==parent?.run_id)throw new HarnessError('INVALID_PLAN','Parent or trial count is outside the approved scope');
           if(!frozen||!inspected||inspected.run_id!==a.parent_run_id||!diagnosed||!reads)throw new HarnessError('EVIDENCE_REQUIRED','Read the contract, inspect the direct parent, then read its diagnostics');
-          if(++proposals>3)throw new HarnessError('TOOL_BUDGET','Proposal correction budget exhausted');
           const candidates=await evidence.suggest(inspected.history,a.count);
           const widths_um=candidates.map(c=>c.widths_um[0]);
           const summary='父实验 '+a.parent_run_id+'；确定性优化器仅建议臂宽，所有冻结条件保持不变，预测与缺失物理项待验证。';
@@ -111,23 +114,27 @@ export function createDomainTools(request: PlanRequest, signal: AbortSignal, io?
     ] : []),
     {
       name: 'propose_experiment', label: 'Validate experiment proposal',
-      description: 'Validate and submit one complete experiment proposal under the immutable contract. Validation failures must be corrected. No simulation is started by this tool.',
-      parameters: proposalParameters,
+      description: 'Validate and submit one complete experiment proposal as {summary: string, spec: SpecV1} under the immutable contract. Validation failures must be corrected. No simulation is started by this tool.',
+      parameters: looseObject,
       executionMode: 'sequential' as const,
       execute: async (_toolCallId: string, args: unknown) => {
         signal.throwIfAborted();
         if (scoped) throw new HarnessError('FROZEN_PLAN','Budgeted derived runs must use propose_next_experiment');
         if (reads === 0) throw new HarnessError('CONTRACT_REQUIRED', 'Read the authorized simulation contract first');
         if (parent && !evidenceRead) throw new HarnessError('EVIDENCE_REQUIRED', 'Read the parent result summary first');
-        if (++proposals > 3) throw new HarnessError('TOOL_BUDGET', 'Proposal correction budget exhausted');
+        if (accepted) throw new HarnessError('TOOL_BUDGET', 'Proposal budget exhausted; proposal already accepted');
         accepted = parseResponse(args, request);
         return { content: [{ type: 'text' as const, text: JSON.stringify({ accepted: true, planned_trials: accepted.spec.max_trials, requires_control_plane_validation: true }) }], details: { accepted: true } };
       },
     },
   ];
   return {
-    tools,
-    result: () => { if (!accepted) throw new HarnessError('NO_PROPOSAL', 'Pi did not submit a valid experiment through propose_experiment', 502); return structuredClone(accepted); },
-    counts: () => ({ reads, proposals }),
+    corrections,
+    tools: tools.map(t => {
+      if (!t.name.startsWith('propose_')) return t;
+      return {...t, execute:(id:string, args:unknown) => corrections.run(() => t.execute(id,args))};
+    }),
+    result: () => { if (corrections.terminal) throw corrections.terminal; if (!accepted) throw new HarnessError('NO_PROPOSAL', 'Pi did not submit a valid experiment through propose_experiment', 502); return structuredClone(accepted); },
+    counts: () => ({ reads, proposals: corrections.count }),
   };
 }

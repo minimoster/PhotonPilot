@@ -398,11 +398,12 @@ func (a *API) plan(run Run, version string) {
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		var problem struct {
-			Error string `json:"error"`
-			Code  string `json:"code"`
+			Diagnostic *Diagnostic `json:"diagnostic"`
+			Error      string      `json:"error"`
+			Code       string      `json:"code"`
 		}
 		_ = json.NewDecoder(io.LimitReader(resp.Body, 16384)).Decode(&problem)
-		a.planFailed(run.ID, fmt.Sprintf("Harness returned %d: %s", resp.StatusCode, limitText(problem.Error, 2000)))
+		a.planFailed(run.ID, fmt.Sprintf("Harness returned %d: %s", resp.StatusCode, limitText(problem.Error, 2000)), problem.Diagnostic)
 		return
 	}
 	var out struct {
@@ -476,7 +477,7 @@ func (a *API) plan(run Run, version string) {
 		a.planFailed(run.ID, "Could not persist the validated plan")
 	}
 }
-func (a *API) planFailed(id, message string) {
+func (a *API) planFailed(id, message string, details ...*Diagnostic) {
 	_ = a.Store.Update(func(s *State) error {
 		r, ok := s.Runs[id]
 		if !ok || r.Status != "planning" {
@@ -484,9 +485,19 @@ func (a *API) planFailed(id, message string) {
 		}
 		r.Status = "failed"
 		r.Error = message
+		if len(details) > 0 && details[0] != nil && details[0].Layer == "harness" && details[0].valid() {
+			r.Diagnostic = details[0]
+		}
+		if strings.HasPrefix(message, "Plan validation failed: ") {
+			code := "SCHEMA_ERROR"
+			if strings.Contains(message, "GUARDRAIL_REJECTED") {
+				code = "GUARDRAIL_REJECTED"
+			}
+			r.Diagnostic = diagnostic(code, "Plan validation failed")
+		}
 		r.UpdatedAt = time.Now().UTC()
 		s.Runs[id] = r
-		addEvent(s, id, "failed", message, nil)
+		addEvent(s, id, "failed", message, diagnosticData(r.Diagnostic))
 		return nil
 	})
 }

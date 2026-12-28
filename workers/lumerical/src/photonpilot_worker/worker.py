@@ -404,6 +404,7 @@ class Worker:
         credentials = {"worker_id": self.id, "lease_token": lease}
         endpoint = f"/worker/runs/{run_id}"
         submitting = False
+        failure_data = {}
         try:
             source = work_dir / "source.fsp"
             if self.mode == "lumerical" and run.get("spec", {}).get("project_source", {}).get("mode") != "parameterized_builder":
@@ -486,6 +487,8 @@ class Worker:
                 raise RuntimeError(f"Solver process exited {returncode} without a result envelope")
             payload = json.loads(result_file.read_text(encoding="utf-8"))
             if payload.get("error"):
+                if "diagnostic" in payload:
+                    failure_data["diagnostic"] = payload["diagnostic"]
                 raise RuntimeError(payload["error"])
             if returncode != 0:
                 raise RuntimeError(f"Solver process exited {returncode}")
@@ -501,7 +504,8 @@ class Worker:
                 # Per v2 contract, omit local evidence_bundle on initial submission so Go seals
                 # the canonical SHA-256 over Go's typed JSON including produced_artifacts.
                 submit_result = {k: v for k, v in submit_result.items() if k != "evidence_bundle"}
-            completion = encode_json({**credentials, "result": submit_result})
+            extra = {"diagnostic": payload["diagnostic"]} if "diagnostic" in payload else {}
+            completion = encode_json({**credentials, **extra, "result": submit_result})
             if len(completion) > COMPLETION_LIMIT:
                 # Uploads and encoding may have outlived the lease.
                 message = f"Completion request too large ({len(completion)} bytes, limit {COMPLETION_LIMIT} bytes)"
@@ -523,7 +527,7 @@ class Worker:
             if self.active is not None:
                 terminate_tree(self.active)
             try:
-                self.client.post(endpoint + "/fail", {**credentials, "error": str(exc)[:1500]})
+                self.client.post(endpoint + "/fail", {**credentials, **failure_data, "error": str(exc)[:1500]})
             except CONTROL_ERRORS:
                 # A cancelled/expired lease must remain terminal. Never retry completion.
                 pass

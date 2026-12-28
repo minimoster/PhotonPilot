@@ -526,13 +526,13 @@ func reviewPhysicsV2(r *Result, s Spec, sourceSHA string) error {
 	var residual *float64
 	if t := r.Telemetry; t != nil {
 		residual = t.Residual
-		if t.Status == "diverged" || t.Status == "failed" || t.Diverged != nil && *t.Diverged || residual != nil && !within(*residual, 0, 1e-3) {
+		if t.Status == "diverged" || t.Status == "failed" || t.Diverged != nil && *t.Diverged || residual != nil && !within(*residual, 0, pdk.Thermal["residual_limit"]) {
 			convergence = "fail"
 		} else if t.Status == "converged" && t.Diverged != nil && residual != nil {
 			convergence = "pass"
 		}
 	}
-	add("solver_convergence", convergence, residual, ref(1e-3), "Normalized solver residual and divergence flag")
+	add("solver_convergence", convergence, residual, ref(pdk.Thermal["residual_limit"]), "Normalized solver residual and divergence flag")
 	if len(r.SMatrix) > 0 {
 		add("passive_energy_passivity", "pass", ref(peakPower(r.SMatrix)), ref(1.002), "Maximum supplied power-normalized input column")
 	} else {
@@ -548,13 +548,17 @@ func reviewPhysicsV2(r *Result, s Spec, sourceSHA string) error {
 		}
 	}
 	add("mode_or_boundary_integrity", mode, nil, nil, "Positive effective index and normalized overlap")
+	maxRise := pdk.Limits["max_delta_k"]
+	if s.ProjectSource != nil && s.ProjectSource.PDK != nil && s.ProjectSource.PDK.MaxDeltaK != nil {
+		maxRise = *s.ProjectSource.PDK.MaxDeltaK
+	}
 	thermal := "skipped"
 	if s.Engine == "heat" {
 		thermal = "needs_review"
 	}
 	if t := r.ThermalSummary; t != nil {
 		thermal = "needs_review"
-		if !t.DomainOK || !finite(t.MinK) || !finite(t.MaxK) || t.MinK <= 0 || t.MaxK < t.MinK || t.MaxK > 750 {
+		if !t.DomainOK || !finite(t.MinK) || !finite(t.MaxK) || t.MinK <= 0 || t.MaxK < t.MinK || t.MaxK > pdk.Thermal["ambient_k"]+maxRise {
 			thermal = "fail"
 		}
 	}

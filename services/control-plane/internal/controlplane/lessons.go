@@ -196,6 +196,9 @@ func (a *API) inspectLineage(w http.ResponseWriter, r *http.Request) {
 		lessons = lessons[:64]
 	}
 	out := map[string]any{"run_id": target.ID, "parent_run_id": target.ParentRunID, "status": target.Status, "history": rows, "lessons": lessons}
+	if target.Diagnostic != nil {
+		out["diagnostic"] = target.Diagnostic
+	}
 	if target.Spec != nil {
 		x := *target.Spec
 		x.Assumptions = nil

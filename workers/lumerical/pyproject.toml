@@ -7,7 +7,7 @@ name = "photonpilot-worker"
 version = "0.3.2"
 description = "Leased simulation worker and transparent analytic demo for PhotonPilot"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["jsonschema>=4.20,<5"]
 
 [project.optional-dependencies]
 physics = ["numpy>=1.26", "scipy>=1.11"]

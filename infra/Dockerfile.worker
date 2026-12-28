@@ -1,5 +1,6 @@
 FROM python:3.13-slim
 WORKDIR /app
+COPY packages/contracts/ packages/contracts/
 COPY workers/lumerical/ workers/lumerical/
 RUN pip install --no-cache-dir ./workers/lumerical && useradd --create-home photon && mkdir /data && chown photon:photon /data
 USER photon
