@@ -8,6 +8,20 @@ export default defineConfig({
     port: Number(process.env.PORT || 5173),
     strictPort: true,
     allowedHosts: ['terminal.local'],
+    fs: {
+      strict: true,
+      deny: [
+        '.env',
+        '.env.*',
+        '*.{crt,pem}',
+        '**/.git/**',
+        '**/.data/**',
+        '**/llm-config.json*',
+        '**/llm-secret.json*',
+        '**/*.secret.json*',
+        '**/*.tmp',
+      ],
+    },
     proxy: {
       '/api': { target: process.env.CONTROL_PLANE_URL || 'http://127.0.0.1:8080', changeOrigin: true },
     },

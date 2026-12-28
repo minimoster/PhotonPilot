@@ -17,7 +17,7 @@ import { AssetsDialog, CompareDialog, EnvironmentDialog, GuideDialog, ProjectDia
 import { formatTime } from './components/RunStatus';
 import { useRunEvents } from './hooks/useRunEvents';
 
-type Dialog = 'project' | 'token' | 'guide' | 'assets' | 'environment' | 'compare' | null;
+type Dialog = 'project' | 'token' | 'llm' | 'guide' | 'assets' | 'environment' | 'compare' | null;
 type Screen = 'run' | 'start' | 'audit';
 type Theme = 'dark' | 'light';
 const canvasViews: { id: CanvasTab; label: string; icon: typeof Network }[] = [
@@ -453,6 +453,7 @@ export default function App() {
     { id: 'pi', label: piOpen ? '收起 Pi 面板' : '打开 Pi 面板', group: '设置', icon: Sparkles, run: () => setPiOpen(!piOpen) },
     { id: 'tree', label: treeOpen ? '收起实验谱系' : '打开实验谱系', group: '设置', icon: PanelLeft, run: toggleTree },
     { id: 'environment', label: '查看执行环境', group: '设置', icon: SlidersHorizontal, run: () => setDialog('environment') },
+    { id: 'llm-config', label: '模型配置 / 自定义 LLM', detail: '自定义请求地址、协议类型、模型名称与服务端 API Key', group: '设置', icon: Sparkles, run: () => setDialog('llm') },
     { id: 'token', label: '配置控制面访问令牌', group: '设置', icon: Settings2, run: () => setDialog('token') },
     { id: 'refresh', label: '刷新工作台数据', group: '设置', icon: RefreshCw, run: refresh },
     { id: 'guide', label: '打开使用指南', group: '设置', icon: BookOpen, run: () => setDialog('guide') },
@@ -485,7 +486,7 @@ export default function App() {
         <button className="icon-button" onClick={openNewPlan} aria-label="新建实验计划" title="新建实验计划"><Plus size={17} /></button>
         <button className="icon-button" onClick={refresh} disabled={loading} aria-label="刷新数据" title="刷新数据"><RefreshCw size={15} className={loading ? 'spin' : undefined} /></button>
         <button className="icon-button theme-toggle" onClick={() => setTheme(value => value === 'dark' ? 'light' : 'dark')} aria-label={theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'} title={theme === 'dark' ? 'Light' : 'Lab Dark'}>{theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}</button>
-        <button className="icon-button connection-settings" onClick={() => setDialog('token')} aria-label="连接设置" title="连接设置"><Settings2 size={16} /></button>
+        <button className="icon-button connection-settings" onClick={() => setDialog('llm')} aria-label="连接与模型设置" title="连接与模型设置"><Settings2 size={16} /></button>
         <button ref={piToggle} className={'icon-button pi-toolbar-toggle' + (piOpen ? ' active' : '')} onClick={() => setPiOpen(!piOpen)} aria-label={piOpen ? '收起 Pi 面板' : '打开 Pi 面板'} aria-expanded={piOpen}><Sparkles size={17} /></button>
       </div>
     </header>
@@ -523,7 +524,7 @@ export default function App() {
       {!piOpen && <aside className="pi-rail"><button className="icon-button" onClick={() => setPiOpen(true)} aria-label="展开 Pi 副驾驶" title="展开 Pi 副驾驶"><PanelRightOpen size={16} /></button><button className="pi-rail-label" onClick={() => setPiOpen(true)}><Sparkles size={15} />Pi 副驾驶{reviewCount > 0 && <b>{reviewCount}</b>}</button></aside>}
     </div>
     <footer className="lab-statusbar">
-      <button className={'status-connection' + (connected ? ' online' : '')} onClick={() => setDialog('token')}>{connected ? <Wifi size={11} /> : <WifiOff size={11} />}<span>{connected ? '控制面已连接' : '控制面未连接'}</span></button>
+      <button className={'status-connection' + (connected ? ' online' : '')} onClick={() => setDialog(connected ? 'llm' : 'token')}>{connected ? <Wifi size={11} /> : <WifiOff size={11} />}<span>{connected ? '控制面已连接' : '控制面未连接'}</span></button>
       <span className="status-separator" />
       <span className="status-current">{screen === 'audit' ? '光谱复核' : selectedRun ? (statusNames[selectedRun.status] ?? asText(selectedRun.status)) + (selectedRun.spec ? ' · ' + selectedRun.spec.max_trials + ' 个工况' : '') : '等待新实验'}</span>
       <span className="statusbar-spacer" />
@@ -537,10 +538,11 @@ export default function App() {
     <input ref={uploadInput} type="file" accept=".fsp,.lms,.ldev,.icp,.sparam,.mat,.json,.pdf,.md,.txt,.csv" className="visually-hidden" tabIndex={-1} aria-label="选择上传资料" onChange={event => void upload(event.target.files?.[0])} />
     {commandOpen && <CommandPalette commands={commands} onClose={() => setCommandOpen(false)} />}
     {dialog === 'project' && <ProjectDialog onClose={() => setDialog(null)} onCreate={createProject} />}
-    {dialog === 'token' && <TokenDialog onClose={() => setDialog(null)} onSaved={refresh} />}
+    {dialog === 'llm' && <TokenDialog initialTab="llm" onClose={() => setDialog(null)} onSaved={refresh} />}
+    {dialog === 'token' && <TokenDialog initialTab="token" onClose={() => setDialog(null)} onSaved={refresh} />}
     {dialog === 'guide' && <GuideDialog onClose={() => setDialog(null)} />}
     {dialog === 'assets' && <AssetsDialog assets={assets} canUpload={!!project && connected} busy={!!busy} onUpload={openUpload} onDownload={downloadAsset} onClose={() => setDialog(null)} />}
-    {dialog === 'environment' && <EnvironmentDialog runtimes={runtimes} workers={workers} onRefresh={refresh} onToken={() => setDialog('token')} onClose={() => setDialog(null)} />}
+    {dialog === 'environment' && <EnvironmentDialog runtimes={runtimes} workers={workers} onRefresh={refresh} onToken={() => setDialog('token')} onLLMConfig={() => setDialog('llm')} onClose={() => setDialog(null)} />}
     {dialog === 'compare' && selectedRun && <CompareDialog run={selectedRun} runs={runs} compareID={compareID} onSelect={id => { setCompareID(id); setTab('spectra'); }} onClose={() => setDialog(null)} />}
   </div>;
 }

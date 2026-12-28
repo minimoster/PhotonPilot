@@ -528,7 +528,11 @@ export default function PiPanel(props: Props) {
       <div className="composer-modes">
         <label><span className="visually-hidden">规划模式</span>
           <select value={runtime} onChange={event => { markDraftChanged(); pendingDefaultRuntime.current = false; setRuntime(event.target.value as CreateRun['runtime']); }}>
-            {Object.entries(runtimeNames).map(([id, label]) => <option value={id} key={id} disabled={id !== runtime && !props.runtimes.find(item => item.id === id)?.available}>{label}{!props.runtimes.find(item => item.id === id)?.available ? ' · 未就绪' : ''}</option>)}
+            {Object.entries(runtimeNames).map(([id, label]) => {
+              const info = props.runtimes.find(item => item.id === id);
+              const suffix = !info?.available ? ' · 未就绪' : info.model ? ` · ${info.model}` : '';
+              return <option value={id} key={id} disabled={id !== runtime && !info?.available}>{label}{suffix}</option>;
+            })}
           </select><ChevronDown size={11} />
         </label>
         <label><span className="visually-hidden">执行环境</span>

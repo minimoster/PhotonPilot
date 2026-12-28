@@ -298,6 +298,8 @@ type RuntimeStatus struct {
 	Name      string `json:"name"`
 	Available bool   `json:"available"`
 	Detail    string `json:"detail"`
+	Model     string `json:"model,omitempty"`
+	Protocol  string `json:"protocol,omitempty"`
 }
 type WorkerStatus struct {
 	Engines  []string  `json:"engines,omitempty"`

@@ -105,7 +105,19 @@ func New(c Config) (*API, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &API{Store: st, Config: c, client: &http.Client{Timeout: 120 * time.Second}, ctx: ctx, cancel: cancel, planning: map[string]context.CancelFunc{}}
+	a := &API{
+		Store:  st,
+		Config: c,
+		client: &http.Client{
+			Timeout: 120 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		ctx:      ctx,
+		cancel:   cancel,
+		planning: map[string]context.CancelFunc{},
+	}
 	err = st.Update(func(s *State) error {
 		for id, r := range s.Runs {
 			if r.Status == "planning" {
@@ -161,6 +173,9 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /runs/{id}/events", a.streamEvents)
 	mux.HandleFunc("GET /runs/{id}/report", a.report)
 	mux.HandleFunc("GET /runtimes", a.runtimes)
+	mux.HandleFunc("GET /settings/llm", a.getLLMSettings)
+	mux.HandleFunc("PUT /settings/llm", a.putLLMSettings)
+	mux.HandleFunc("POST /settings/llm/test", a.testLLMSettings)
 	mux.HandleFunc("GET /workers", a.workers)
 	mux.HandleFunc("POST /worker/register", a.registerWorker)
 	mux.HandleFunc("POST /worker/claim", a.claim)
@@ -219,7 +234,7 @@ func (a *API) middleware(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID, X-Worker-Id, X-Lease-Token")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(204)

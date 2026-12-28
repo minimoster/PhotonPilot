@@ -55,7 +55,14 @@ export interface PlanResponse {
   summary: string;
   runtime: RuntimeId;
 }
-export interface RuntimeStatus { id: RuntimeId; name: string; available: boolean; detail: string }
+export interface RuntimeStatus {
+  id: RuntimeId;
+  name: string;
+  available: boolean;
+  detail: string;
+  model?: string;
+  protocol?: string;
+}
 export interface PlannerAdapter {
   id: RuntimeId;
   status(): Promise<RuntimeStatus> | RuntimeStatus;

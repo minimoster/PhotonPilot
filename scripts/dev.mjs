@@ -1,7 +1,8 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 as pathWin32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -22,10 +23,64 @@ if (goCheck.status !== 0 || !goCheck.stdout.includes('go version go')) {
 }
 const python = process.env.PYTHON_BIN || (spawnSync('python3', ['--version']).status === 0 ? 'python3' : 'python');
 if (spawnSync(python, ['--version']).status !== 0) throw new Error('Python 3.11+ is required');
+function resolvePathThroughExistingAncestor(targetPath) {
+  const resolved = resolve(targetPath);
+  let current = resolved;
+  const tail = [];
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return tail.length ? join(real, ...tail) : real;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return resolved;
+      tail.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
+function isInsideDir(candidate, dir) {
+  const realCandidate = resolvePathThroughExistingAncestor(candidate);
+  const realDir = resolvePathThroughExistingAncestor(dir);
+  const a = process.platform === 'win32' ? realCandidate.toLowerCase() : realCandidate;
+  const b = process.platform === 'win32' ? realDir.toLowerCase() : realDir;
+  const pathImpl = process.platform === 'win32' ? pathWin32 : { relative, isAbsolute, sep };
+  const rel = pathImpl.relative(b, a);
+  return !(rel === '..' || rel.startsWith(`..${pathImpl.sep}`) || pathImpl.isAbsolute(rel));
+}
+function resolveDefaultLLMConfigPath() {
+  const forbidden = [root, join(root, 'apps/web')];
+  const candidates = [];
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA?.trim();
+    if (localAppData && pathWin32.isAbsolute(localAppData)) {
+      candidates.push(pathWin32.resolve(pathWin32.join(localAppData, 'PhotonPilot', 'llm-config.json')));
+    }
+    candidates.push(pathWin32.resolve(pathWin32.join(homedir(), 'AppData', 'Local', 'PhotonPilot', 'llm-config.json')));
+    candidates.push(pathWin32.resolve(pathWin32.join(tmpdir(), 'PhotonPilot', 'llm-config.json')));
+  } else {
+    const xdg = process.env.XDG_CONFIG_HOME?.trim();
+    if (xdg && xdg.startsWith('/')) {
+      candidates.push(resolve(join(xdg, 'photonpilot', 'llm-config.json')));
+    }
+    candidates.push(resolve(join(homedir(), '.config', 'photonpilot', 'llm-config.json')));
+    candidates.push(resolve(join(tmpdir(), 'photonpilot-config', 'llm-config.json')));
+  }
+  const selected = candidates.find(candidate => !forbidden.some(dir => isInsideDir(candidate, dir)));
+  if (!selected) throw new Error('Could not resolve an out-of-workspace default path for PI_LLM_CONFIG_PATH');
+  return selected;
+}
+const llmConfigPath = process.env.PI_LLM_CONFIG_PATH?.trim()
+  ? resolve(root, process.env.PI_LLM_CONFIG_PATH.trim())
+  : resolveDefaultLLMConfigPath();
+if (isInsideDir(llmConfigPath, root)) {
+  throw new Error('PI_LLM_CONFIG_PATH must point outside the repository and Vite workspace root.');
+}
 const env = {
   ...process.env,
   PHOTONPILOT_ADDR: process.env.PHOTONPILOT_ADDR || '127.0.0.1:8080',
   DATA_DIR: resolve(root, process.env.DATA_DIR || '.data/control-plane'),
+  PI_LLM_CONFIG_PATH: llmConfigPath,
   HARNESS_ADDR: process.env.HARNESS_ADDR || '127.0.0.1',
   HARNESS_PORT: process.env.HARNESS_PORT || '8090',
   HARNESS_URL: process.env.HARNESS_URL || 'http://127.0.0.1:8090',
@@ -46,6 +101,7 @@ console.log('[PhotonPilot] Building Go control plane…');
 // Pass credentials only to the service that consumes them.
 function serviceEnv(name) {
   return Object.fromEntries(Object.entries(env).filter(([key]) => {
+    if (name === 'web' && key === 'PI_LLM_CONFIG_PATH') return false;
     if (!/TOKEN|API_KEY|SECRET|PASSWORD/i.test(key)) return true;
     if (name === 'api') return ['API_TOKEN', 'WORKER_TOKEN', 'HARNESS_TOKEN'].includes(key);
     if (name === 'worker') return key === 'WORKER_TOKEN';

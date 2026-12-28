@@ -29,6 +29,9 @@ JSON response bodies are direct objects or arrays, not `{data:...}`. Errors: `{e
 - GET `/runs/{id}/events`: SSE `event: run_event` with Event JSON, reconnect Last-Event-ID. Fetch-based streaming with Authorization header is acceptable; polling run detail is fallback.
 - GET `/runs/{id}/report`: JSON export with run, events, assets (no file contents or credentials).
 - GET `/runtimes`: RuntimeStatus[]. Harness capability discovery proxied; unavailable configured providers must be shown honestly, never silently converted to demo.
+- GET `/settings/llm`: masked custom LLM config summary (`{configured,source,base_url,protocol,model,has_api_key,api_key_masked}`) proxied to Harness. Never returns plaintext API keys.
+- PUT `/settings/llm`: validates `base_url` (`http://` or `https://` without embedded credentials/control chars), `protocol` (`openai-completions|openai-responses|anthropic-messages|google-generative-ai`), `model`, optional `api_key` (blank keeps stored key), and optional `clear_api_key:true`, then proxies to Harness to persist in the local restricted secret file and refresh live runtime state. Control plane never writes `api_key` to `store.json`, SSE events, or logs.
+- POST `/settings/llm/test`: validates optional override fields and proxies a minimal probe request to Harness; returns `{ok,latency_ms,model,message}` with strict secret redaction.
 - GET `/workers`: WorkerStatus[].
 
 Project `{id,name,description,created_at}`.
@@ -36,7 +39,7 @@ Asset `{id,project_id,name,kind,size,sha256,created_at}`.
 Run `{id,project_id,title,request,workflow,runtime,execution_mode,status,budget,source_asset_id?,parent_run_id?,require_review,spec?,result?,error?,created_at,updated_at}`.
 Run status `planning|awaiting_review|queued|running|completed|failed|cancelled`.
 Event `{id,run_id,type,message,created_at,data?}`; id monotonically increasing integer. Event types include `planning|plan_ready|awaiting_review|approved|queued|started|progress|completed|failed|cancelled`.
-RuntimeStatus `{id,name,available,detail}`.
+RuntimeStatus `{id,name,available,detail,model?,protocol?}`.
 WorkerStatus `{id,name,mode,status,last_seen}`.
 
 Spec: `{version:"1.0",template:"mzi-width-sweep",wavelength_nm:{start:1500,stop:1600,points:101},widths_um:[1.35,1.5,1.75,2],arm_length_um:200,width_error_nm:10,input_mode:"TE0",metric:"output_contrast",drive_policy:"fixed_nominal",goals:{nominal_er_db:30,max_delta_er_db:5,max_il_db:1},max_trials:12,execution_mode:"demo"}`. Allow `source_asset_id` and `assumptions:string[]`. All dimensions/ranges/budgets validated by Go and worker; exactly 3 corners per width. No schema field is permission to execute arbitrary code.
@@ -108,6 +111,10 @@ requests accept no evidence override. Root runs and older records omit it.
 
 - GET `/health`: status.
 - GET `/v1/runtimes`: RuntimeStatus[].
+- GET `/v1/status`: `{status,runtimes,llm_config}` live runtime readiness and masked custom LLM config summary.
+- GET `/v1/llm-config`: masked LLM configuration summary (`{configured,source,base_url,protocol,model,has_api_key,api_key_masked}`), never plaintext API key.
+- PUT `/v1/llm-config`: validates and atomically persists custom LLM config (`base_url`, `protocol`, `model`, optional `api_key` / `clear_api_key`) into the restricted local secret file (`PI_LLM_CONFIG_PATH`, default outside repo under `%LOCALAPPDATA%/PhotonPilot/llm-config.json` on Windows or `$XDG_CONFIG_HOME/photonpilot/llm-config.json` / `~/.config/photonpilot/llm-config.json` on POSIX; `0600` on POSIX / SID owner-only ACL on Windows) and immediately refreshes in-memory Pi readiness. Stored credentials are bound to the normalized `(base_url, protocol)` endpoint and never reused across endpoints.
+- POST `/v1/llm-config/test`: probes the submitted or saved custom LLM configuration via `ModelRuntime.registerProvider` + `completeSimple`, returning `{ok,latency_ms,model,message}` with all secrets redacted.
 - POST `/v1/plan`: `{run_id,request,workflow,runtime,execution_mode,budget,source_asset_id?,assets?:Asset[],parent_evidence?}` -> `{spec:Spec,summary:string,runtime:string}`. Errors non-2xx `{error,code}`. Configurable `HARNESS_TOKEN` Bearer shared service auth; `/health` can be public. No backend or worker tokens available to LLM tools. Real providers constrained to structured planning with no shell/file write tools by default.
 
 ## Worker HTTP protocol to Go
