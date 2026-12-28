@@ -13,6 +13,7 @@ import { PiAdapter } from '../src/adapters/pi.js';
 import { packageInstalled } from '../src/adapters/common.js';
 import {
   assertNoSecretInPayload,
+  atomicWriteSecretFile,
   classifyProbeError,
   containsSecret,
   createSafeLLMFetch,
@@ -23,6 +24,7 @@ import {
   normalizeLLMEndpoint,
   parseLLMConfigUpdate,
   readPersistedLLMConfig,
+  resolvePathThroughExistingAncestor,
   sanitizeLLMError,
   validateApiKey,
   validateBaseUrl,
@@ -298,27 +300,71 @@ test('LLMConfigStore binds saved credentials to normalized endpoint and blocks c
   }
 });
 
-test('POSIX parent directory 0775 tightening, symlink rejection, and overly broad existing file rejection', { skip: process.platform === 'win32' }, async () => {
+test('resolvePathThroughExistingAncestor resolves multi-level nonexistent tails cleanly on current platform', async () => {
+  const baseDir = await mkdtemp(join(tmpdir(), 'photonpilot-ancestor-'));
+  try {
+    const deepNonexistent = join(baseDir, 'not-created-a', 'not-created-b', 'llm-config.json');
+    const resolved = resolvePathThroughExistingAncestor(deepNonexistent);
+    assert(isPathInsideRoot(resolved, baseDir));
+    assert(resolved.endsWith(join('not-created-a', 'not-created-b', 'llm-config.json')));
+  } finally {
+    await rm(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('POSIX dedicated 0700 subdir creation, refusal to chmod existing 0775/01777 dirs, symlink XDG ancestor escape, and insecure file rejection', { skip: process.platform === 'win32' }, async () => {
   const baseDir = await mkdtemp(join(tmpdir(), 'photonpilot-posix-acl-'));
   try {
-    // 1. Pre-existing 0775 parent directory gets tightened to 0700 on save
-    const looseDir = join(baseDir, 'loose-parent');
-    await mkdir(looseDir, { mode: 0o775 });
-    await chmod(looseDir, 0o775);
-    assert.equal((await stat(looseDir)).mode & 0o777, 0o775);
-
-    const secretPath = join(looseDir, 'llm-config.json');
+    // 1. Non-existent dedicated subdirectory is created as 0700 with 0600 file
+    const dedicatedDir = join(baseDir, 'dedicated-new');
+    const secretPath = join(dedicatedDir, 'llm-config.json');
     const store = new LLMConfigStore({ PI_LLM_CONFIG_PATH: secretPath });
     await store.update({
       base_url: 'https://relay.example.invalid/v1',
       protocol: 'openai-completions',
       model: 'gpt-4o-mini',
-      api_key: 'sk-posix-tighten-1234',
+      api_key: 'sk-posix-dedicated-1234',
     });
-    assert.equal((await stat(looseDir)).mode & 0o777, 0o700);
-    assert.equal((await stat(secretPath)).mode & 0o777, 0o600);
+    assert.equal((await stat(dedicatedDir)).mode & 0o7777, 0o700);
+    assert.equal((await stat(secretPath)).mode & 0o7777, 0o600);
 
-    // 2. Existing config file with 0644 permissions is refused on read
+    // 2. Pre-existing 0775 broad parent directory MUST be rejected without chmod or leftover temp files
+    const looseDir = join(baseDir, 'shared-0775');
+    await mkdir(looseDir, { mode: 0o775 });
+    await chmod(looseDir, 0o775);
+    assert.equal((await stat(looseDir)).mode & 0o7777, 0o775);
+    const looseStore = new LLMConfigStore({ PI_LLM_CONFIG_PATH: join(looseDir, 'llm-config.json') });
+    await assert.rejects(
+      looseStore.update({
+        base_url: 'https://relay.example.invalid/v1',
+        protocol: 'openai-completions',
+        model: 'gpt-4o-mini',
+        api_key: 'sk-should-reject-1234',
+      }),
+      (err: any) => err.code === 'INSECURE_CONFIG_DIRECTORY' && err.status === 500,
+    );
+    assert.equal((await stat(looseDir)).mode & 0o7777, 0o775);
+    assert.deepEqual(await readdir(looseDir), []);
+
+    // 3. Pre-existing 01777 sticky shared directory (e.g. /tmp) MUST be rejected without chmod or temp files
+    const stickyDir = join(baseDir, 'shared-1777');
+    await mkdir(stickyDir, { mode: 0o777 });
+    await chmod(stickyDir, 0o1777);
+    assert.equal((await stat(stickyDir)).mode & 0o7777, 0o1777);
+    const stickyStore = new LLMConfigStore({ PI_LLM_CONFIG_PATH: join(stickyDir, 'llm-config.json') });
+    await assert.rejects(
+      stickyStore.update({
+        base_url: 'https://relay.example.invalid/v1',
+        protocol: 'openai-completions',
+        model: 'gpt-4o-mini',
+        api_key: 'sk-should-reject-1777',
+      }),
+      (err: any) => err.code === 'INSECURE_CONFIG_DIRECTORY' && err.status === 500,
+    );
+    assert.equal((await stat(stickyDir)).mode & 0o7777, 0o1777);
+    assert.deepEqual(await readdir(stickyDir), []);
+
+    // 4. Existing config file with 0644 permissions is refused on read
     await chmod(secretPath, 0o644);
     assert.throws(
       () => readPersistedLLMConfig(secretPath),
@@ -328,10 +374,10 @@ test('POSIX parent directory 0775 tightening, symlink rejection, and overly broa
     assert.equal(insecureStore.resolve().mode, 'none');
     assert.throws(() => insecureStore.summary(), (err: any) => err.code === 'INSECURE_CONFIG_FILE');
 
-    // 3. Symlink config file is refused on both read and write
+    // 5. Symlink config file is refused on both read and write
     const realTarget = join(baseDir, 'real-target.json');
     await writeFile(realTarget, '{}', { mode: 0o600 });
-    const symlinkFile = join(looseDir, 'symlink-config.json');
+    const symlinkFile = join(dedicatedDir, 'symlink-config.json');
     await symlink(realTarget, symlinkFile);
     assert.throws(
       () => readPersistedLLMConfig(symlinkFile),
@@ -348,7 +394,7 @@ test('POSIX parent directory 0775 tightening, symlink rejection, and overly broa
       (err: any) => err.code === 'CONFIG_PERSIST_FAILED',
     );
 
-    // 4. Symlink parent directory is refused on write
+    // 6. Symlink parent directory is refused on write
     const realDir = join(baseDir, 'real-dir');
     await mkdir(realDir, { mode: 0o700 });
     const symlinkDir = join(baseDir, 'symlink-dir');
@@ -361,8 +407,41 @@ test('POSIX parent directory 0775 tightening, symlink rejection, and overly broa
         model: 'gpt-4o-mini',
         api_key: 'sk-symlink-dir-1234',
       }),
-      (err: any) => err.code === 'CONFIG_PERSIST_FAILED',
+      (err: any) => err.code === 'INSECURE_CONFIG_DIRECTORY',
     );
+
+    // 7. Symlinked XDG_CONFIG_HOME pointing into repo/Vite root before photonpilot/ exists is rejected consistently
+    const fakeRepo = join(baseDir, 'fake-repo');
+    const fakeWeb = join(fakeRepo, 'apps', 'web');
+    await mkdir(fakeWeb, { recursive: true, mode: 0o700 });
+    const xdgSymlink = join(baseDir, 'xdg-link');
+    await symlink(fakeWeb, xdgSymlink);
+
+    const beforeSubdir = defaultLLMConfigPath({ XDG_CONFIG_HOME: xdgSymlink }, process.platform, [fakeRepo, fakeWeb]);
+    assert(!isPathInsideRoot(beforeSubdir, fakeRepo));
+    assert(!isPathInsideRoot(beforeSubdir, fakeWeb));
+
+    await assert.rejects(
+      atomicWriteSecretFile(
+        join(xdgSymlink, 'photonpilot', 'llm-config.json'),
+        {
+          version: 1,
+          base_url: 'https://relay.example.invalid/v1',
+          protocol: 'openai-completions',
+          model: 'gpt-4o-mini',
+          api_key: 'sk-must-not-enter-repo',
+          updated_at: new Date().toISOString(),
+        },
+        undefined,
+        [fakeRepo, fakeWeb],
+      ),
+      (err: any) => err.code === 'INSECURE_CONFIG_DIRECTORY',
+    );
+
+    // Creating photonpilot/ inside fakeWeb keeps defaultLLMConfigPath identical to first-run selection
+    await mkdir(join(fakeWeb, 'photonpilot'), { mode: 0o700 });
+    const afterSubdir = defaultLLMConfigPath({ XDG_CONFIG_HOME: xdgSymlink }, process.platform, [fakeRepo, fakeWeb]);
+    assert.equal(afterSubdir, beforeSubdir);
   } finally {
     await rm(baseDir, { recursive: true, force: true });
   }

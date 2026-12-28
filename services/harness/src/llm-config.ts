@@ -151,29 +151,30 @@ function withinUnicodeAndByteLimit(value: string, maxChars: number, maxBytes: nu
   return Array.from(value).length <= maxChars && Buffer.byteLength(value, 'utf8') <= maxBytes;
 }
 
-function tryRealpath(targetPath: string, platform: NodeJS.Platform): string {
+export function resolvePathThroughExistingAncestor(targetPath: string, platform: NodeJS.Platform = process.platform): string {
   const pathImpl = platform === 'win32' ? pathWin32 : pathPosix;
-  if (platform === process.platform) {
+  const resolved = pathImpl.resolve(targetPath);
+  if (platform !== process.platform) return resolved;
+
+  let current = resolved;
+  const tail: string[] = [];
+  while (true) {
     try {
-      return realpathSync(targetPath);
+      const real = realpathSync(current);
+      return tail.length ? pathImpl.join(real, ...tail) : real;
     } catch {
-      const parent = pathImpl.dirname(targetPath);
-      if (parent !== targetPath) {
-        try {
-          return pathImpl.join(realpathSync(parent), targetPath.slice(parent.length).replace(/^[/\\]+/, ''));
-        } catch {
-          // Fallback to resolved path when neither target nor parent exists yet.
-        }
-      }
+      const parent = pathImpl.dirname(current);
+      if (parent === current) return resolved;
+      tail.unshift(pathImpl.basename(current));
+      current = parent;
     }
   }
-  return pathImpl.resolve(targetPath);
 }
 
 export function isPathInsideRoot(candidatePath: string, rootPath: string, platform: NodeJS.Platform = process.platform): boolean {
   const pathImpl = platform === 'win32' ? pathWin32 : pathPosix;
-  const normCandidate = tryRealpath(candidatePath, platform);
-  const normRoot = tryRealpath(rootPath, platform);
+  const normCandidate = resolvePathThroughExistingAncestor(candidatePath, platform);
+  const normRoot = resolvePathThroughExistingAncestor(rootPath, platform);
   const compareCandidate = platform === 'win32' ? normCandidate.toLowerCase() : normCandidate;
   const compareRoot = platform === 'win32' ? normRoot.toLowerCase() : normRoot;
   const rel = pathImpl.relative(compareRoot, compareCandidate);
@@ -858,8 +859,8 @@ export function readPersistedLLMConfig(
     if (uid !== undefined && (dirStat.uid !== uid || fileStat.uid !== uid)) {
       throw new HarnessError('INSECURE_CONFIG_FILE', 'LLM config file or directory is not owned by the current user', 500);
     }
-    if ((dirStat.mode & 0o077) !== 0) {
-      throw new HarnessError('INSECURE_CONFIG_FILE', 'LLM config parent directory permissions must not be group/world accessible', 500);
+    if ((dirStat.mode & 0o1077) !== 0) {
+      throw new HarnessError('INSECURE_CONFIG_FILE', 'LLM config parent directory permissions must not be group/world/sticky accessible', 500);
     }
     if ((fileStat.mode & 0o077) !== 0) {
       throw new HarnessError('INSECURE_CONFIG_FILE', 'LLM config file permissions must be 0600 or stricter', 500);
@@ -1017,9 +1018,10 @@ async function ensureSafeParentDirectory(dirPath: string, effectivePlatform: Nod
     try {
       const existing = await lstat(dirPath);
       if (existing.isSymbolicLink() || !existing.isDirectory()) {
-        throw new Error('Secret config parent directory must not be a symlink');
+        throw new HarnessError('INSECURE_CONFIG_DIRECTORY', 'Secret config parent directory must not be a symlink', 500);
       }
     } catch (err: any) {
+      if (err instanceof HarnessError) throw err;
       if (err?.code !== 'ENOENT') throw err;
       await mkdir(dirPath, { recursive: true, mode: 0o700 });
     }
@@ -1036,17 +1038,19 @@ async function ensureSafeParentDirectory(dirPath: string, effectivePlatform: Nod
 
   if (existing) {
     if (existing.isSymbolicLink() || !existing.isDirectory()) {
-      throw new Error('Secret config parent directory must not be a symlink');
+      throw new HarnessError('INSECURE_CONFIG_DIRECTORY', 'Secret config parent directory must not be a symlink', 500);
     }
     if (uid !== undefined && Number(existing.uid) !== uid) {
-      throw new Error('Secret config parent directory is not owned by current user');
+      throw new HarnessError('INSECURE_CONFIG_DIRECTORY', 'Secret config parent directory is not owned by current user', 500);
     }
-    if ((Number(existing.mode) & 0o077) !== 0) {
-      await chmod(dirPath, 0o700);
-      const after = await lstat(dirPath);
-      if (after.isSymbolicLink() || !after.isDirectory() || (uid !== undefined && Number(after.uid) !== uid) || (Number(after.mode) & 0o077) !== 0) {
-        throw new Error('Secret config parent directory permissions could not be tightened to 0700');
-      }
+    // Never mutate permissions on an existing shared/sticky/broad directory (e.g. /tmp or 0775).
+    const mode = Number(existing.mode);
+    if ((mode & 0o1000) !== 0 || (mode & 0o077) !== 0) {
+      throw new HarnessError(
+        'INSECURE_CONFIG_DIRECTORY',
+        'Existing secret config parent directory has broad or sticky permissions; use a dedicated 0700 directory',
+        500,
+      );
     }
     return;
   }
@@ -1054,8 +1058,14 @@ async function ensureSafeParentDirectory(dirPath: string, effectivePlatform: Nod
   await mkdir(dirPath, { recursive: true, mode: 0o700 });
   await chmod(dirPath, 0o700);
   const created = await lstat(dirPath);
-  if (created.isSymbolicLink() || !created.isDirectory() || (uid !== undefined && Number(created.uid) !== uid) || (Number(created.mode) & 0o077) !== 0) {
-    throw new Error('Created secret config directory failed security verification');
+  const createdMode = Number(created.mode);
+  if (
+    created.isSymbolicLink() ||
+    !created.isDirectory() ||
+    (uid !== undefined && Number(created.uid) !== uid) ||
+    (createdMode & 0o1077) !== 0
+  ) {
+    throw new HarnessError('INSECURE_CONFIG_DIRECTORY', 'Created secret config directory failed security verification', 500);
   }
 }
 
@@ -1072,7 +1082,7 @@ async function assertSafeTargetForOverwrite(filePath: string, effectivePlatform:
       }
     }
   } catch (err: any) {
-    if (err?.code === 'ENOENT') return;
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return;
     throw err;
   }
 }
@@ -1081,13 +1091,39 @@ export async function atomicWriteSecretFile(
   filePath: string,
   data: PersistedLLMConfig,
   aclRunner?: WindowsAclRunner,
+  forbiddenRoots: readonly string[] = [REPO_ROOT, WEB_ROOT],
 ): Promise<void> {
   const runner = aclRunner ?? defaultWindowsAclRunner;
   const effectivePlatform = runner.platform ?? process.platform;
   const dir = dirname(filePath);
 
-  await ensureSafeParentDirectory(dir, effectivePlatform);
+  // 1. Reject targets or parent directories resolving inside repository / Vite serving roots before touching disk.
+  if (
+    forbiddenRoots.some(root =>
+      isPathInsideRoot(filePath, root, effectivePlatform) || isPathInsideRoot(dir, root, effectivePlatform),
+    )
+  ) {
+    throw new HarnessError(
+      'INSECURE_CONFIG_DIRECTORY',
+      'Secret config path must reside outside the repository and Vite workspace root',
+      500,
+    );
+  }
+
+  // 2. Validate existing target safety before checking or creating the parent directory.
   await assertSafeTargetForOverwrite(filePath, effectivePlatform);
+
+  // 3. Validate existing parent directory (without mutating shared/sticky dirs) or create dedicated 0700 dir.
+  await ensureSafeParentDirectory(dir, effectivePlatform);
+
+  // 4. Re-verify resolved parent directory remains outside forbidden roots after creation/inspection.
+  if (forbiddenRoots.some(root => isPathInsideRoot(dir, root, effectivePlatform))) {
+    throw new HarnessError(
+      'INSECURE_CONFIG_DIRECTORY',
+      'Secret config parent directory resolved inside the repository or Vite workspace root',
+      500,
+    );
+  }
 
   const tmpPath = `${filePath}.${randomBytes(8).toString('hex')}.tmp`;
   const payload = JSON.stringify(data, null, 2) + '\n';
@@ -1354,7 +1390,8 @@ export class LLMConfigStore {
     if (this.configPath) {
       try {
         await atomicWriteSecretFile(this.configPath, record, this.aclRunner);
-      } catch {
+      } catch (error) {
+        if (error instanceof HarnessError) throw error;
         throw new HarnessError('CONFIG_PERSIST_FAILED', 'Could not persist LLM configuration securely', 500);
       }
     }

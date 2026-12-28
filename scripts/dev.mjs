@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, win32 as pathWin32 } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, win32 as pathWin32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -23,9 +23,25 @@ if (goCheck.status !== 0 || !goCheck.stdout.includes('go version go')) {
 }
 const python = process.env.PYTHON_BIN || (spawnSync('python3', ['--version']).status === 0 ? 'python3' : 'python');
 if (spawnSync(python, ['--version']).status !== 0) throw new Error('Python 3.11+ is required');
+function resolvePathThroughExistingAncestor(targetPath) {
+  const resolved = resolve(targetPath);
+  let current = resolved;
+  const tail = [];
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return tail.length ? join(real, ...tail) : real;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return resolved;
+      tail.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
 function isInsideDir(candidate, dir) {
-  const realCandidate = (() => { try { return realpathSync(candidate); } catch { return resolve(candidate); } })();
-  const realDir = (() => { try { return realpathSync(dir); } catch { return resolve(dir); } })();
+  const realCandidate = resolvePathThroughExistingAncestor(candidate);
+  const realDir = resolvePathThroughExistingAncestor(dir);
   const a = process.platform === 'win32' ? realCandidate.toLowerCase() : realCandidate;
   const b = process.platform === 'win32' ? realDir.toLowerCase() : realDir;
   const rel = process.platform === 'win32' ? pathWin32.relative(b, a) : relative(b, a);
