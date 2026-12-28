@@ -15,11 +15,14 @@ type catalog struct {
 	Limits  map[string]float64
 	Mesh    [2]int `json:"mesh_accuracy"`
 	Stacks  map[string]*struct {
-		Core float64 `json:"n_core_1550"`
-		Clad float64 `json:"n_clad_1550"`
+		Core        float64 `json:"n_core_1550"`
+		Clad        float64 `json:"n_clad_1550"`
+		DNDLambdaUM float64 `json:"dn_dlambda_um"`
 	}
-	Geometry map[string][]string
-	Packs    map[string]map[string]struct {
+	ParamAliases map[string]string            `json:"param_aliases"`
+	PackAliases  map[string]map[string]string `json:"pack_param_aliases"`
+	Geometry     map[string][]string
+	Packs        map[string]map[string]struct {
 		Unit     string
 		Min, Max float64
 	}
@@ -67,6 +70,30 @@ func convertUnit(value float64, fromUnit, toUnit string) (float64, bool) {
 	return value * (src.factor / dst.factor), true
 }
 
+func canonicalParam(devicePack, name string) string {
+	pack := pdk.Packs[devicePack]
+	if pack != nil {
+		if _, ok := pack[name]; ok {
+			return name
+		}
+	}
+	mapped := name
+	if alias, ok := pdk.ParamAliases[name]; ok {
+		mapped = alias
+	}
+	if pack != nil {
+		if _, ok := pack[mapped]; ok {
+			return mapped
+		}
+	}
+	if pa := pdk.PackAliases[devicePack]; pa != nil {
+		if alias, ok := pa[mapped]; ok {
+			return alias
+		}
+	}
+	return mapped
+}
+
 func (c *PDKConfig) limitsMap() (map[string]float64, error) {
 	fields := map[string]*float64{
 		"min_wavelength_nm":     c.MinWavelengthNM,
@@ -95,7 +122,7 @@ func (c *PDKConfig) limitsMap() (map[string]float64, error) {
 	return out, nil
 }
 
-func validateCustomStack(cs *CustomStack) error {
+func validateCustomStack(baseDNDLambda float64, cs *CustomStack) error {
 	if !validText(cs.CoreMaterial) || !validText(cs.CladMaterial) ||
 		(cs.StackID != "" && !validText(cs.StackID)) || (cs.UpperMaterial != "" && !validText(cs.UpperMaterial)) {
 		return fmt.Errorf("SCHEMA_ERROR: invalid custom stack text")
@@ -116,19 +143,42 @@ func validateCustomStack(cs *CustomStack) error {
 		cs.EtchNM != nil && (!finite(*cs.EtchNM) || *cs.EtchNM < 0) {
 		return fmt.Errorf("SCHEMA_ERROR: invalid custom stack optional field")
 	}
+	h := cs.CoreThicknessNM
+	var etch, slab float64
+	switch {
+	case cs.EtchNM == nil && cs.SlabThicknessNM == nil:
+		slab, etch = 0, h
+	case cs.EtchNM != nil && cs.SlabThicknessNM == nil:
+		etch = *cs.EtchNM
+		slab = h - etch
+	case cs.EtchNM == nil && cs.SlabThicknessNM != nil:
+		slab = *cs.SlabThicknessNM
+		etch = h - slab
+	default:
+		etch = *cs.EtchNM
+		slab = *cs.SlabThicknessNM
+	}
+	dnDLambda := baseDNDLambda
+	if cs.DNDLambdaUM != nil {
+		dnDLambda = *cs.DNDLambdaUM
+	}
+	ngCore := cs.NCore1550 - 1.55*dnDLambda
+	if cs.NGCore1550 != nil {
+		ngCore = *cs.NGCore1550
+	}
 	if cs.NCore1550 <= cs.NClad1550 {
 		return rejectPDK("stack index contrast")
 	}
-	if cs.EtchNM != nil && *cs.EtchNM > cs.CoreThicknessNM {
+	if etch < 0 || etch > h {
 		return rejectPDK("stack etch depth")
 	}
-	if cs.SlabThicknessNM != nil && *cs.SlabThicknessNM >= cs.CoreThicknessNM {
+	if slab < 0 || slab >= h {
 		return rejectPDK("stack slab thickness")
 	}
-	if cs.EtchNM != nil && cs.SlabThicknessNM != nil && *cs.EtchNM+*cs.SlabThicknessNM > cs.CoreThicknessNM+1e-9 {
+	if etch+slab > h+1e-9 {
 		return rejectPDK("stack thickness")
 	}
-	if cs.NGCore1550 != nil && *cs.NGCore1550 < cs.NClad1550 {
+	if ngCore <= 1 || ngCore < cs.NClad1550 {
 		return rejectPDK("stack group index")
 	}
 	return nil
@@ -138,7 +188,11 @@ func rejectPDK(rule string) error { return fmt.Errorf("GUARDRAIL_REJECTED: %s", 
 
 func validateGuardrails(s Spec) error {
 	l := pdk.Limits
-	stack := pdk.Stacks[s.ProjectSource.StackID]
+	stackID := s.ProjectSource.StackID
+	if stackID == "" {
+		stackID = "soi_220nm"
+	}
+	stack := pdk.Stacks[stackID]
 	if stack == nil {
 		stack = pdk.Stacks["soi_220nm"]
 	}
@@ -149,10 +203,10 @@ func validateGuardrails(s Spec) error {
 			return err
 		}
 		if ext.Stack != nil {
-			if s.ProjectSource.StackID != "custom" {
+			if stackID != "custom" {
 				return fmt.Errorf("SCHEMA_ERROR: custom stack requires stack_id custom")
 			}
-			if err := validateCustomStack(ext.Stack); err != nil {
+			if err := validateCustomStack(stack.DNDLambdaUM, ext.Stack); err != nil {
 				return err
 			}
 			nCore, nClad = ext.Stack.NCore1550, ext.Stack.NClad1550
@@ -164,6 +218,9 @@ func validateGuardrails(s Spec) error {
 			}
 		}
 		l = mapped
+	}
+	if s.FidelityTier == "L1_fast_physics" && stackID != "soi_220nm" {
+		return rejectPDK("L1_fast_physics supports only soi_220nm stack")
 	}
 	w := s.WavelengthNM
 	if l["min_wavelength_nm"] > l["max_wavelength_nm"] || w.Points > 0 && (w.Start < l["min_wavelength_nm"] || w.Stop > l["max_wavelength_nm"]) {
@@ -187,11 +244,17 @@ func validateGuardrails(s Spec) error {
 			return rejectPDK("thermal safety")
 		}
 	}
+	seenCanonical := map[string]bool{}
 	for _, p := range s.Parameters {
-		rule, known := pdk.Packs[s.DevicePack][p.Name]
+		canon := canonicalParam(s.DevicePack, p.Name)
+		if seenCanonical[canon] {
+			return fmt.Errorf("SCHEMA_ERROR: duplicate canonical parameter %s", canon)
+		}
+		seenCanonical[canon] = true
+		rule, known := pdk.Packs[s.DevicePack][canon]
 		minimum := 0.0
 		for key, names := range pdk.Geometry {
-			if slices.Contains(names, p.Name) {
+			if slices.Contains(names, p.Name) || slices.Contains(names, canon) {
 				minimum = max(l[key], l["min_feature_nm"])
 			}
 		}

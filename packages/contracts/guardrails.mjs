@@ -30,6 +30,16 @@ function convertUnit(value, fromUnit, toUnit) {
   return value * (src[1] / dst[1]);
 }
 
+export function canonicalParam(devicePack, name) {
+  const pack = catalog.packs[devicePack];
+  if (pack && Object.hasOwn(pack, name)) return name;
+  const mapped = Object.hasOwn(catalog.param_aliases, name) ? catalog.param_aliases[name] : name;
+  if (pack && Object.hasOwn(pack, mapped)) return mapped;
+  const packAliases = catalog.pack_param_aliases[devicePack];
+  if (packAliases && Object.hasOwn(packAliases, mapped)) return packAliases[mapped];
+  return mapped;
+}
+
 const stackSchema = experiment.properties.project_source.properties.pdk.properties.stack;
 const limitKeys = Object.keys(catalog.limits);
 const stackRequired = new Set(stackSchema.required);
@@ -39,31 +49,45 @@ const stackPositive = new Set(['core_thickness_nm', 'box_thickness_nm', 'clad_th
 const stackNonNeg = new Set(['slab_thickness_nm', 'base_loss_db_cm', 'etch_nm']);
 const stackGtOne = new Set(['n_core_1550', 'n_clad_1550', 'ng_core_1550']);
 
-function validateCustomStack(cs) {
-  if (!cs || typeof cs !== 'object' || Array.isArray(cs)) return schema;
+function mergeAndValidateCustomStack(base, cs) {
+  if (!cs || typeof cs !== 'object' || Array.isArray(cs)) return { error: schema };
   for (const key of Object.keys(cs)) {
-    if (!stackAllowed.has(key)) return schema;
+    if (!stackAllowed.has(key)) return { error: schema };
   }
   for (const key of stackRequired) {
-    if (!Object.hasOwn(cs, key)) return schema;
+    if (!Object.hasOwn(cs, key)) return { error: schema };
   }
   for (const [key, val] of Object.entries(cs)) {
     if (stackStrings.has(key)) {
-      if (typeof val !== 'string' || !val.trim() || [...val].length > 160) return schema;
+      if (typeof val !== 'string' || !val.trim() || [...val].length > 160) return { error: schema };
     } else {
-      if (!Number.isFinite(val)) return schema;
-      if (stackPositive.has(key) && val <= 0) return schema;
-      if (stackNonNeg.has(key) && val < 0) return schema;
-      if (stackGtOne.has(key) && val <= 1) return schema;
+      if (!Number.isFinite(val)) return { error: schema };
+      if (stackPositive.has(key) && val <= 0) return { error: schema };
+      if (stackNonNeg.has(key) && val < 0) return { error: schema };
+      if (stackGtOne.has(key) && val <= 1) return { error: schema };
     }
   }
-  if (cs.n_core_1550 <= cs.n_clad_1550) return reject('stack index contrast');
-  if (cs.etch_nm !== undefined && cs.etch_nm > cs.core_thickness_nm) return reject('stack etch depth');
-  if (cs.slab_thickness_nm !== undefined && cs.slab_thickness_nm >= cs.core_thickness_nm) return reject('stack slab thickness');
-  if (cs.etch_nm !== undefined && cs.slab_thickness_nm !== undefined &&
-      cs.etch_nm + cs.slab_thickness_nm > cs.core_thickness_nm + 1e-9) return reject('stack thickness');
-  if (cs.ng_core_1550 !== undefined && cs.ng_core_1550 < cs.n_clad_1550) return reject('stack group index');
-  return null;
+  const merged = { ...base, ...cs };
+  const h = merged.core_thickness_nm;
+  const hasEtch = Object.hasOwn(cs, 'etch_nm');
+  const hasSlab = Object.hasOwn(cs, 'slab_thickness_nm');
+  if (!hasEtch && !hasSlab) {
+    merged.slab_thickness_nm = 0;
+    merged.etch_nm = h;
+  } else if (hasEtch && !hasSlab) {
+    merged.slab_thickness_nm = h - cs.etch_nm;
+  } else if (!hasEtch && hasSlab) {
+    merged.etch_nm = h - cs.slab_thickness_nm;
+  }
+  if (!Object.hasOwn(cs, 'ng_core_1550')) {
+    merged.ng_core_1550 = merged.n_core_1550 - 1.55 * merged.dn_dlambda_um;
+  }
+  if (merged.n_core_1550 <= merged.n_clad_1550) return { error: reject('stack index contrast') };
+  if (merged.etch_nm < 0 || merged.etch_nm > h) return { error: reject('stack etch depth') };
+  if (merged.slab_thickness_nm < 0 || merged.slab_thickness_nm >= h) return { error: reject('stack slab thickness') };
+  if (merged.etch_nm + merged.slab_thickness_nm > h + 1e-9) return { error: reject('stack thickness') };
+  if (merged.ng_core_1550 <= 1 || merged.ng_core_1550 < merged.n_clad_1550) return { error: reject('stack group index') };
+  return { material: merged };
 }
 
 // Shared browser and harness rules. Structural errors are handled by each caller too.
@@ -89,14 +113,18 @@ export function preflight(s) {
     }
     if (hasStack) {
       if (!isCustom) return schema;
-      const stackIssue = validateCustomStack(pdk.stack);
-      if (stackIssue) return stackIssue;
-      material = { ...material, ...pdk.stack };
+      const resolved = mergeAndValidateCustomStack(material, pdk.stack);
+      if (resolved.error) return resolved.error;
+      material = resolved.material;
     }
     for (const [key, base] of Object.entries(catalog.limits)) {
       if (key.startsWith('min_') ? pdk[key] < base : pdk[key] > base) return reject('PDK relaxation');
     }
     l = pdk;
+  }
+
+  if (s.fidelity_tier === 'L1_fast_physics' && stackId !== 'soi_220nm') {
+    return reject('L1_fast_physics supports only soi_220nm stack');
   }
 
   const w = s.wavelength_nm;
@@ -116,13 +144,18 @@ export function preflight(s) {
   if (k.delta_k < 0 || k.delta_k > l.max_delta_k) return reject('thermal safety');
   if (k.mesh_nm !== undefined && (k.mesh_nm <= 0 || k.mesh_nm > l.max_mesh_nm ||
       w && k.mesh_nm * material.n_core_1550 * (k.ppw ?? l.min_ppw) > w.start)) return reject('mesh resolution');
+  const seenCanonical = new Set();
   for (const p of s.parameters) {
-    const rule = catalog.packs[s.device_pack]?.[p.name];
+    if (typeof p?.name !== 'string') return schema;
+    const canon = canonicalParam(s.device_pack, p.name);
+    if (seenCanonical.has(canon)) return schema;
+    seenCanonical.add(canon);
+    const rule = catalog.packs[s.device_pack]?.[canon];
     for (const row of s.candidates) for (const corner of s.corners) {
       const x = row.values?.[p.name] + (corner.offsets?.[p.name] ?? 0);
       if (!Number.isFinite(x)) return schema;
       for (const [key, names] of Object.entries(catalog.geometry)) {
-        if (!names.includes(p.name)) continue;
+        if (!names.includes(p.name) && !names.includes(canon)) continue;
         const nm = convertUnit(x, p.unit, 'nm');
         if (nm === null) return schema;
         if (nm < Math.max(l[key], l.min_feature_nm)) return reject(key);

@@ -27,22 +27,26 @@
         "stack_id": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 160
+          "maxLength": 160,
+          "pattern": "\\S"
         },
         "core_material": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 160
+          "maxLength": 160,
+          "pattern": "\\S"
         },
         "clad_material": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 160
+          "maxLength": 160,
+          "pattern": "\\S"
         },
         "upper_material": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 160
+          "maxLength": 160,
+          "pattern": "\\S"
         },
         "core_thickness_nm": {
           "type": "number",
@@ -110,6 +114,8 @@
         "corners",
         "l1",
         "packs",
+        "param_aliases",
+        "pack_param_aliases",
         "geometry",
         "passive_ratios",
         "loss_db",
@@ -424,6 +430,25 @@
             }
           }
         },
+        "param_aliases": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        },
+        "pack_param_aliases": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            }
+          }
+        },
         "geometry": {
           "type": "object",
           "required": [
@@ -577,22 +602,26 @@
             "stack_id": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 160
+              "maxLength": 160,
+              "pattern": "\\S"
             },
             "core_material": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 160
+              "maxLength": 160,
+              "pattern": "\\S"
             },
             "clad_material": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 160
+              "maxLength": 160,
+              "pattern": "\\S"
             },
             "upper_material": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 160
+              "maxLength": 160,
+              "pattern": "\\S"
             },
             "core_thickness_nm": {
               "type": "number",

@@ -126,6 +126,8 @@ def evaluate_surrogate(
 
     # Central wavelength mode properties
     if use_l1_scipy:
+        if stack_id != "soi_220nm":
+            raise ValueError("GUARDRAIL_REJECTED: L1_fast_physics supports only soi_220nm stack")
         neff_mid, neff1_mid, eigen_res, tail_frac, te_frac = _effective_index_l1_scipy(width_nm, wl_mid)
         neff_lo, _, _, _, _ = _effective_index_l1_scipy(width_nm, max(1150.0, wl_mid - 10.0))
         neff_hi, _, _, _, _ = _effective_index_l1_scipy(width_nm, min(3600.0, wl_mid + 10.0))

@@ -99,6 +99,41 @@ test('H2 unit conversion, M1 custom stack, and M3 cross-layer parity', () => {
   const noBounds = base();
   delete noBounds.parameters[0].bounds;
   validateV2(noBounds, request);
+
+  // Devin audit H1: solver-recognized width aliases (w, wg_width) cannot bypass guardrails.
+  for (const alias of ['w', 'wg_width']) {
+    const a = base();
+    a.parameters = [{ name: alias, target_object: 'core', property: 'x span', unit: 'nm' }];
+    a.candidates = [{ id: 'a', values: { [alias]: 10 } }];
+    assert.throws(() => validateV2(a, request), /GUARDRAIL_REJECTED/);
+    a.parameters[0].unit = 'W';
+    assert.throws(() => validateV2(a, request), /SCHEMA_ERROR/);
+  }
+
+  // Devin audit H3: L1_fast_physics deterministically rejected on sin_400nm and custom stacks.
+  for (const stack_id of ['sin_400nm', 'custom']) {
+    const l1 = base();
+    l1.fidelity_tier = 'L1_fast_physics';
+    l1.max_cost_units = 10;
+    l1.project_source.stack_id = stack_id;
+    assert.throws(() => validateV2(l1, request), /GUARDRAIL_REJECTED/);
+  }
+  const l1Soi = base();
+  l1Soi.fidelity_tier = 'L1_fast_physics';
+  l1Soi.max_cost_units = 10;
+  l1Soi.project_source.stack_id = 'soi_220nm';
+  validateV2(l1Soi, request);
+
+  // Devin audit M1: core_thickness_nm=100 omitting etch/slab passes; whitespace-only core_material fails SCHEMA_ERROR.
+  const thin = base();
+  thin.project_source.stack_id = 'custom';
+  thin.project_source.pdk = {
+    ...knowledge().limits,
+    stack: { core_material: 'SiN-thin', clad_material: 'SiO2', core_thickness_nm: 100, n_core_1550: 2.0, n_clad_1550: 1.444, dn_dt: 2.45e-5 },
+  };
+  validateV2(thin, request);
+  thin.project_source.pdk.stack.core_material = '   ';
+  assert.throws(() => validateV2(thin, request), /SCHEMA_ERROR/);
 });
 
 test('refusal and third failed proposal latch across later calls', async () => {

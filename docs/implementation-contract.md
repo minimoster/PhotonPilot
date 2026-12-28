@@ -224,20 +224,33 @@ never clips inputs. This extends the selected platform's design rules without
 registering new native adapters or granting filesystem access.
 
 The pack bounds are in the registry units. Each trial includes corner offsets.
-Geometry aliases are converted to nm, and known device-pack parameters convert
-compatible same-dimension units (length `nm`/`um`/`µm`/`μm`/`m`, power `mW`/`W`,
-angle `deg`/`rad`, dimensionless `1`/`unitless`, temperature `K`) into the rule
-unit before checking `[min, max]`; incompatible units on known pack parameters
-return `SCHEMA_ERROR`. Width, radius and gap rules also respect the feature
-minimum. Passive loss goal checks cover `il_db`, `il_max_db`,
-`insertion_loss_db`, `modal_il_max_db`, and `native_t_el_max_db`. L1 geometry
-qualification and EIM retain their separate ranges. The dispersion interval is
-the shared L1 overlap used as a conservative policy for both stacks. Frey
-temperature polynomial columns and Malitson pairs are used only by the existing
-Si/silica EIM. SiN uses the existing reference index and slope. Group index is
-the local linear estimate n - lambda dn/dlambda. Corner arrays describe reference
-offsets, never additional automatic trials. These are engineering defaults, not
-calibrated foundry rules.
+Solver-recognized parameter aliases (`param_aliases` and `pack_param_aliases`,
+such as `w`/`wg_width` -> `width`, `power` -> `heater_power_mw`, and
+pack-specific thermal/circuit aliases) are canonicalized across all four layers
+before enforcing geometry minimums and device-pack bounds; duplicate canonical
+parameters return `SCHEMA_ERROR`. Geometry aliases are converted to nm, and
+known device-pack parameters convert compatible same-dimension units (length
+`nm`/`um`/`µm`/`μm`/`m`, power `mW`/`W`, angle `deg`/`rad`, dimensionless
+`1`/`unitless`, temperature `K`) into the rule unit before checking `[min, max]`;
+incompatible units on known pack parameters return `SCHEMA_ERROR`. During Python
+execution, a deep execution copy normalizes aliased names and compatible units
+to canonical pack units without mutating the persisted spec. Because the current
+open-numerical L1 FDMS/Sellmeier kernel models SOI 220 nm only, `L1_fast_physics`
+requests on `sin_400nm` or `custom` stacks are deterministically rejected with
+`GUARDRAIL_REJECTED` (use `L0_analytic` demo or `L2_high_fidelity_lumerical`
+until multi-stack L1 kernels land). Custom `pdk.stack` objects reject
+whitespace-only material names and derive omitted `slab_thickness_nm`/`etch_nm`
+consistently (`slab=0, etch=core_thickness_nm` when both omitted) before
+enforcing merged thickness and index-contrast bounds across all four layers.
+Width, radius and gap rules also respect the feature minimum. Passive loss goal
+checks cover `il_db`, `il_max_db`, `insertion_loss_db`, `modal_il_max_db`, and
+`native_t_el_max_db`. L1 geometry qualification and EIM retain their separate
+ranges. The dispersion interval is the shared L1 overlap used as a conservative
+policy for both stacks. Frey temperature polynomial columns and Malitson pairs
+are used only by the existing Si/silica EIM. SiN uses the existing reference
+index and slope. Group index is the local linear estimate n - lambda dn/dlambda.
+Corner arrays describe reference offsets, never additional automatic trials.
+These are engineering defaults, not calibrated foundry rules.
 
 New optional `solver_settings` fields are declarations for preflight only:
 `mesh_nm`, `ppw`, `pml_um`, `boundary_um`, `thermal_margin_um`, `delta_k`.

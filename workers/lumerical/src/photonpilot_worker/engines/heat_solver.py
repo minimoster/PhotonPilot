@@ -509,6 +509,8 @@ class HeatSolverAdapter:
         if spec["execution_mode"] == "demo":
             use_l1 = tier == "L1_fast_physics"
             if use_l1:
+                if stack_id != "soi_220nm":
+                    raise ValueError("GUARDRAIL_REJECTED: L1_fast_physics supports only soi_220nm stack")
                 from ..solvers.l1_fdms import thermal as l1_thermal
                 solver_adapter = "l1-fdms-tmm"
                 assumptions = _L1_ASSUMPTIONS

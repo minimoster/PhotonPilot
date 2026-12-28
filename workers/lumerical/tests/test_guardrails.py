@@ -12,7 +12,14 @@ from photonpilot_worker.device_packs.surrogates import evaluate_surrogate
 from photonpilot_worker.engines.heat_solver import HeatSolverAdapter
 from photonpilot_worker.engines.mode_fde_solver import ModeFDESolverAdapter
 from photonpilot_worker.engines.thermal_map import REQUIRED_COORDINATE_SYSTEM, write_thermal_mat
-from photonpilot_worker.guardrails import CATALOG, LIMITS, contract, diagnosis, preflight_guardrails
+from photonpilot_worker.guardrails import (
+    CATALOG,
+    LIMITS,
+    contract,
+    diagnosis,
+    preflight_guardrails,
+    resolve_stack,
+)
 from photonpilot_worker.mcp_server import dispatch
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -138,6 +145,106 @@ class Guardrails(unittest.TestCase):
             neg["goals_v2"] = [{"id": "mmi", "metric": metric, "comparator": "lte", "threshold": -0.1}]
             self.assertEqual(preflight_guardrails(neg)["diagnostic"]["code"], "GUARDRAIL_REJECTED")
 
+    def test_devin_audit_h1_aliases_h3_l1_stack_and_m1_merged_stack(self):
+        # H1: Solver-recognized aliases (w, wg_width) cannot bypass guardrails.
+        for alias in ("w", "wg_width"):
+            a = deepcopy(CASES["pml"])
+            del a["solver_settings"]
+            a["parameters"] = [{"name": alias, "target_object": "core", "property": "x span", "unit": "nm"}]
+            a["candidates"] = [{"id": "a", "values": {alias: 10}}]
+            self.assertEqual(preflight_guardrails(a)["diagnostic"]["code"], "GUARDRAIL_REJECTED")
+            a["parameters"][0]["unit"] = "W"
+            self.assertEqual(preflight_guardrails(a)["diagnostic"]["code"], "SCHEMA_ERROR")
+
+        # H3: L1_fast_physics deterministically rejected on sin_400nm and custom stacks.
+        for stack_id in ("sin_400nm", "custom"):
+            l1 = deepcopy(CASES["pml"])
+            del l1["solver_settings"]
+            l1["fidelity_tier"] = "L1_fast_physics"
+            l1["max_cost_units"] = 10
+            l1["project_source"]["stack_id"] = stack_id
+            resp = preflight_guardrails(l1)
+            self.assertEqual(resp["diagnostic"]["code"], "GUARDRAIL_REJECTED")
+            self.assertFalse(resp["diagnostic"]["retryable"])
+            self.assertEqual(resp["diagnostic"]["recommended_action"], "reject_and_replan")
+            with self.assertRaisesRegex(ValueError, "GUARDRAIL_REJECTED"):
+                evaluate_surrogate(l1, {"width": 500.0}, [1550.0], use_l1_scipy=True)
+
+        l1_soi = deepcopy(CASES["pml"])
+        del l1_soi["solver_settings"]
+        l1_soi["fidelity_tier"] = "L1_fast_physics"
+        l1_soi["max_cost_units"] = 10
+        l1_soi["project_source"]["stack_id"] = "soi_220nm"
+        self.assertEqual(preflight_guardrails(l1_soi)["status"], "ok")
+
+        # M1: Thin custom stack omitting etch/slab derives slab=0, etch=100; whitespace-only core_material fails SCHEMA_ERROR.
+        thin = deepcopy(CASES["pml"])
+        del thin["solver_settings"]
+        thin["project_source"]["stack_id"] = "custom"
+        thin["project_source"]["pdk"] = dict(
+            LIMITS,
+            stack=dict(
+                core_material="SiN-thin",
+                clad_material="SiO2",
+                core_thickness_nm=100.0,
+                n_core_1550=2.0,
+                n_clad_1550=1.444,
+                dn_dt=2.45e-5,
+            ),
+        )
+        self.assertEqual(preflight_guardrails(thin)["status"], "ok")
+        merged = resolve_stack(thin)
+        self.assertEqual(merged["etch_nm"], 100.0)
+        self.assertEqual(merged["slab_thickness_nm"], 0.0)
+        thin["project_source"]["pdk"]["stack"]["core_material"] = "   "
+        self.assertEqual(preflight_guardrails(thin)["diagnostic"]["code"], "SCHEMA_ERROR")
+
+    def test_devin_audit_h2_execution_unit_equivalence_and_immutability(self):
+        # H2 optical L1: 500 nm == 0.5 um == 0.5 µm == 5e-7 m produce identical neff without mutating spec.
+        neffs = []
+        for unit, val in (("nm", 500.0), ("um", 0.5), ("µm", 0.5), ("m", 5e-7)):
+            spec = deepcopy(CASES["pml"])
+            del spec["solver_settings"]
+            spec["fidelity_tier"] = "L1_fast_physics"
+            spec["max_cost_units"] = 10
+            spec["parameters"] = [{"name": "width", "target_object": "core", "property": "x span", "unit": unit}]
+            spec["candidates"] = [{"id": "a", "values": {"width": val}}]
+            before = deepcopy(spec)
+            self.assertEqual(preflight_guardrails(spec)["status"], "ok")
+            res = ModeFDESolverAdapter(spec).run(spec)
+            self.assertEqual(spec, before)
+            neffs.append(res["candidate_results"][0]["metrics_map"]["neff"])
+        for other in neffs[1:]:
+            self.assertAlmostEqual(neffs[0], other, places=10)
+
+        # H2 HEAT: 50 mW == 0.05 W produce identical peak temperature without mutating spec.
+        max_temps = []
+        with tempfile.TemporaryDirectory() as folder:
+            for unit, val in (("mW", 50.0), ("W", 0.05)):
+                hspec = {
+                    "version": "2.0",
+                    "template": "universal-lumerical-v2",
+                    "engine": "heat",
+                    "device_pack": "thermal_phase_shifter",
+                    "execution_mode": "demo",
+                    "max_trials": 1,
+                    "project_source": {
+                        "mode": "parameterized_builder",
+                        "builder_id": "tin_top_heater",
+                        "stack_id": "soi_220nm",
+                    },
+                    "parameters": [{"name": "heater_power_mw", "target_object": "heater", "property": "power", "unit": unit}],
+                    "candidates": [{"id": "a", "values": {"heater_power_mw": val}}],
+                    "corners": [{"id": "nominal", "offsets": {}}],
+                    "goals_v2": [{"id": "p_pi", "metric": "p_pi_mw", "comparator": "lte", "threshold": 100.0}],
+                }
+                before = deepcopy(hspec)
+                self.assertEqual(preflight_guardrails(hspec)["status"], "ok")
+                hres = HeatSolverAdapter(hspec).run(hspec, work_dir=Path(folder))
+                self.assertEqual(hspec, before)
+                max_temps.append(hres["thermal_summary"]["max_k"])
+        self.assertAlmostEqual(max_temps[0], max_temps[1], places=10)
+
     def test_m3_tightened_max_delta_k_propagates_to_heat_and_fde(self):
         # M3(b): Tightened max_delta_k=100 (400 K cap) fails thermal_summary.domain_ok in HEAT and MODE FDE.
         heat_spec = {
@@ -221,3 +328,8 @@ class Guardrails(unittest.TestCase):
                     self.assertFalse(report["diagnostic"]["retryable"])
         report["diagnostic"]["violations"] = []
         self.assertFalse(validator.is_valid(report))
+        # L1: suggested_action enum blocks full-width and Arabic-Indic digit bypasses.
+        for bad_action in ("Review ５００", "Review ٥٠٠", "Set width to wider value"):
+            bad = diagnosis("GUARDRAIL_REJECTED", "Test")
+            bad["suggested_action"] = bad_action
+            self.assertFalse(validator.is_valid(bad), bad_action)

@@ -68,4 +68,37 @@ test('draft uses the Class C fixtures and the same PDK limits',()=>{
   delete negLoss.solver_settings;
   negLoss.goals_v2=[{id:'mmi',metric:'modal_IL_max_db',comparator:'lte',threshold:-0.1}];
   assert.match(validate(negLoss).errors.join(' '),/GUARDRAIL_REJECTED/);
+
+  // Devin audit H1: width aliases w and wg_width
+  for(const alias of ['w','wg_width']){
+    const a=structuredClone(cases.pml);
+    delete a.solver_settings;
+    a.parameters=[{name:alias,target_object:'core',property:'x span',unit:'nm'}];
+    a.candidates=[{id:'a',values:{[alias]:10}}];
+    assert.match(validate(a).errors.join(' '),/GUARDRAIL_REJECTED/);
+    a.parameters[0].unit='W';
+    assert.match(validate(a).errors.join(' '),/SCHEMA_ERROR/);
+  }
+
+  // Devin audit H3: L1_fast_physics on non-soi_220nm stacks
+  for(const stack_id of ['sin_400nm','custom']){
+    const l1=structuredClone(cases.pml);
+    delete l1.solver_settings;
+    l1.fidelity_tier='L1_fast_physics';
+    l1.max_cost_units=10;
+    l1.project_source.stack_id=stack_id;
+    assert.match(validate(l1).errors.join(' '),/GUARDRAIL_REJECTED/);
+  }
+
+  // Devin audit M1: core_thickness_nm=100 omitting etch/slab and whitespace-only core_material
+  const thin=structuredClone(cases.pml);
+  delete thin.solver_settings;
+  thin.project_source.stack_id='custom';
+  thin.project_source.pdk={
+    ...knowledge().limits,
+    stack:{core_material:'SiN-thin',clad_material:'SiO2',core_thickness_nm:100,n_core_1550:2.0,n_clad_1550:1.444,dn_dt:2.45e-5},
+  };
+  assert.deepEqual(validate(thin).errors,[]);
+  thin.project_source.pdk.stack.core_material='   ';
+  assert.match(validate(thin).errors.join(' '),/SCHEMA_ERROR/);
 });

@@ -547,6 +547,36 @@
     },
     "custom_project": {}
   },
+  "param_aliases": {
+    "w": "width",
+    "wg_width": "width",
+    "width_nm": "width",
+    "width_um": "width",
+    "waveguide_width_nm": "width",
+    "line_width_nm": "width",
+    "gap_nm": "gap",
+    "gap_um": "gap",
+    "spacing_nm": "gap",
+    "spacing_um": "gap",
+    "radius_nm": "radius",
+    "bend_radius": "radius",
+    "bend_radius_nm": "radius",
+    "bend_radius_um": "radius",
+    "power": "heater_power_mw",
+    "power_mw": "heater_power_mw",
+    "heater_power": "heater_power_mw"
+  },
+  "pack_param_aliases": {
+    "thermal_phase_shifter": {
+      "width": "waveguide_width_um",
+      "pitch": "pitch_um",
+      "length": "heater_length_um"
+    },
+    "interconnect_circuit": {
+      "arm_length": "arm_length_um",
+      "delta_length": "delta_length_um"
+    }
+  },
   "geometry": {
     "min_width_nm": [
       "width",

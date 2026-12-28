@@ -162,6 +162,58 @@ func TestPDKUnitConversionCustomStackAndDrifts(t *testing.T) {
 			t.Fatalf("expected GUARDRAIL_REJECTED for negative %s, got %v", metric, err)
 		}
 	}
+
+	// Devin audit H1: solver-recognized width aliases (w, wg_width) cannot bypass guardrails.
+	for _, alias := range []string{"w", "wg_width"} {
+		a := universalSpec()
+		a.DevicePack = "strip_waveguide"
+		a.ProjectSource.BuilderID = "strip"
+		a.Parameters = []Parameter{{Name: alias, TargetObject: "core", Property: "x span", Unit: "nm"}}
+		a.Candidates = []Candidate{{ID: "a", Values: map[string]float64{alias: 10}}}
+		if err := ValidateSpec(a, b); err == nil || !strings.Contains(err.Error(), "GUARDRAIL_REJECTED") {
+			t.Fatalf("expected GUARDRAIL_REJECTED for %s=10 nm, got %v", alias, err)
+		}
+		a.Parameters[0].Unit = "W"
+		if err := ValidateSpec(a, b); err == nil || !strings.Contains(err.Error(), "SCHEMA_ERROR") {
+			t.Fatalf("expected SCHEMA_ERROR for %s=10 W, got %v", alias, err)
+		}
+	}
+
+	// Devin audit H3: L1_fast_physics deterministically rejected on sin_400nm and custom stacks.
+	bL1 := Budget{MaxTrials: 3, MaxCostUnits: 30}
+	for _, stackID := range []string{"sin_400nm", "custom"} {
+		l1 := universalSpec()
+		l1.FidelityTier = "L1_fast_physics"
+		l1.MaxCostUnits = 10
+		l1.ProjectSource.StackID = stackID
+		if err := ValidateSpec(l1, bL1); err == nil || !strings.Contains(err.Error(), "GUARDRAIL_REJECTED") {
+			t.Fatalf("expected GUARDRAIL_REJECTED for L1_fast_physics on %s, got %v", stackID, err)
+		}
+	}
+	l1SOI := universalSpec()
+	l1SOI.FidelityTier = "L1_fast_physics"
+	l1SOI.MaxCostUnits = 10
+	l1SOI.ProjectSource.StackID = "soi_220nm"
+	if err := ValidateSpec(l1SOI, bL1); err != nil {
+		t.Fatalf("expected soi_220nm L1_fast_physics to pass, got %v", err)
+	}
+
+	// Devin audit M1: core_thickness_nm=100 omitting etch/slab passes consistently; whitespace-only core_material fails SCHEMA_ERROR.
+	thin := universalSpec()
+	thin.ProjectSource.StackID = "custom"
+	thinExt := basePDKConfig()
+	thinExt.Stack = &CustomStack{
+		CoreMaterial: "SiN-thin", CladMaterial: "SiO2",
+		CoreThicknessNM: 100, NCore1550: 2.0, NClad1550: 1.444, DNDT: 2.45e-5,
+	}
+	thin.ProjectSource.PDK = thinExt
+	if err := ValidateSpec(thin, b); err != nil {
+		t.Fatalf("expected thin custom stack omitting etch/slab to pass, got %v", err)
+	}
+	thinExt.Stack.CoreMaterial = "   "
+	if err := ValidateSpec(thin, b); err == nil || !strings.Contains(err.Error(), "SCHEMA_ERROR") {
+		t.Fatalf("expected SCHEMA_ERROR for whitespace-only core_material, got %v", err)
+	}
 }
 
 func TestWorkerDiagnostics(t *testing.T) {

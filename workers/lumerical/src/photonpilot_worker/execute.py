@@ -8,7 +8,7 @@ import traceback
 from pathlib import Path
 from time import monotonic
 
-from .guardrails import diagnosis, preflight_guardrails
+from .guardrails import diagnosis, normalize_spec_for_execution, preflight_guardrails
 
 from .physics_gates import attach_evidence
 from .physics_gates_v2 import attach_evidence_v2
@@ -54,7 +54,8 @@ def main() -> int:
         )
         if v2 and spec.get("engine") != "heat" and "emit_sparam" in (spec.get("assumptions") or []):
             run_kwargs["emit_sparam"] = True
-        result = adapter.run(spec, **run_kwargs)
+        exec_spec = normalize_spec_for_execution(spec) if v2 else spec
+        result = adapter.run(exec_spec, **run_kwargs)
         result["fidelity_tier"] = adapter.fidelity_tier
         result["estimated_unit_cost"] = adapter.estimated_unit_cost
         source_sha = ""

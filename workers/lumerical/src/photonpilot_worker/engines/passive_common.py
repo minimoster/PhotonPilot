@@ -17,6 +17,7 @@ from ..device_packs import (
     get_pack,
     ports_for_pack,
 )
+from ..guardrails import convert_unit, target_param_unit
 from ..physics_gates_v2 import effective_tier, expected_provenance_status, tier_cost
 from .runner import number
 from .session import ENGINES, session
@@ -80,7 +81,8 @@ def resolve_trial_tuples(spec: dict[str, Any]) -> tuple[list[tuple[str, str, dic
                     lo, hi = p["bounds"]
                     if not float(number(lo)) <= val <= float(number(hi)):
                         raise ValueError(f"Parameter {name} outside bounds")
-                resolved[name] = val
+                target_name, target_unit = target_param_unit(spec, name, p["unit"])
+                resolved[target_name] = convert_unit(val, p["unit"], target_unit)
             tuples.append((cand["id"], corner["id"], resolved))
             if corner["id"] == "nominal":
                 nominals[cand["id"]] = resolved

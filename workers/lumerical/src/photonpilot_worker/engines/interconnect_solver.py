@@ -668,6 +668,8 @@ class InterconnectSolverAdapter:
 
         if spec["execution_mode"] == "demo":
             use_l1 = tier == "L1_fast_physics"
+            if use_l1 and (src.get("stack_id") or "soi_220nm") != "soi_220nm":
+                raise ValueError("GUARDRAIL_REJECTED: L1_fast_physics supports only soi_220nm stack")
             for idx, (cid, kid, vals) in enumerate(tuples, 1):
                 if cancelled():
                     raise InterruptedError("Cancelled")

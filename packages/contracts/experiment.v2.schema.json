@@ -202,22 +202,26 @@
                 "stack_id": {
                   "type": "string",
                   "minLength": 1,
-                  "maxLength": 160
+                  "maxLength": 160,
+                  "pattern": "\\S"
                 },
                 "core_material": {
                   "type": "string",
                   "minLength": 1,
-                  "maxLength": 160
+                  "maxLength": 160,
+                  "pattern": "\\S"
                 },
                 "clad_material": {
                   "type": "string",
                   "minLength": 1,
-                  "maxLength": 160
+                  "maxLength": 160,
+                  "pattern": "\\S"
                 },
                 "upper_material": {
                   "type": "string",
                   "minLength": 1,
-                  "maxLength": 160
+                  "maxLength": 160,
+                  "pattern": "\\S"
                 },
                 "core_thickness_nm": {
                   "type": "number",

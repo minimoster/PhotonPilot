@@ -229,9 +229,13 @@
     },
     "suggested_action": {
       "type": "string",
-      "minLength": 1,
-      "maxLength": 300,
-      "pattern": "^[^0-9]+$"
+      "enum": [
+        "Check field types and required fields",
+        "Review conflicting physical constraints and replan",
+        "Inspect convergence and physics evidence",
+        "Inspect layout rules",
+        "Request human review"
+      ]
     },
     "elapsed_s": {
       "type": "number",
