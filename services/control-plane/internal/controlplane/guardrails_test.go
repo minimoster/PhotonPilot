@@ -214,6 +214,19 @@ func TestPDKUnitConversionCustomStackAndDrifts(t *testing.T) {
 	if err := ValidateSpec(thin, b); err == nil || !strings.Contains(err.Error(), "SCHEMA_ERROR") {
 		t.Fatalf("expected SCHEMA_ERROR for whitespace-only core_material, got %v", err)
 	}
+
+	// Uploaded native MODE FDE strip_waveguide with width=0.5 um passes Go preflight.
+	uploaded := universalSpec()
+	uploaded.Engine = "mode_fde"
+	uploaded.DevicePack = "strip_waveguide"
+	uploaded.ExecutionMode = "lumerical"
+	uploaded.SourceAssetID = "asset_fde_1"
+	uploaded.ProjectSource = &ProjectSource{Mode: "uploaded_asset", AssetID: "asset_fde_1", StackID: "soi_220nm"}
+	uploaded.Parameters = []Parameter{{Name: "width", TargetObject: "core", Property: "x span", Unit: "um"}}
+	uploaded.Candidates = []Candidate{{ID: "a", Values: map[string]float64{"width": 0.5}}}
+	if err := ValidateSpec(uploaded, b); err != nil {
+		t.Fatalf("expected uploaded native MODE FDE strip_waveguide with width=0.5 um to pass, got %v", err)
+	}
 }
 
 func TestWorkerDiagnostics(t *testing.T) {

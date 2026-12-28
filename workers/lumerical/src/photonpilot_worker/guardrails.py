@@ -107,6 +107,10 @@ def normalize_spec_for_execution(spec):
     out = deepcopy(spec)
     if out.get("version") != "2.0":
         return out
+    # Preserve operator-approved parameter names/units for native uploaded_asset runs;
+    # runner.py enforces exact (name, target, property, unit) approval and scales to SI.
+    if out.get("execution_mode") == "lumerical" and (out.get("project_source") or {}).get("mode") == "uploaded_asset":
+        return out
     renames = {}
     for p in out.get("parameters", []):
         old_name, old_unit = p["name"], p["unit"]

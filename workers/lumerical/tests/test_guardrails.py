@@ -245,6 +245,116 @@ class Guardrails(unittest.TestCase):
                 max_temps.append(hres["thermal_summary"]["max_k"])
         self.assertAlmostEqual(max_temps[0], max_temps[1], places=10)
 
+    def test_uploaded_asset_native_mapping_preserves_approved_unit_and_rejects_unapproved(self):
+        import os
+        from contextlib import contextmanager
+        from photonpilot_worker.engines import runner
+
+        base_spec = {
+            "version": "2.0",
+            "template": "universal-lumerical-v2",
+            "engine": "mode_fde",
+            "device_pack": "strip_waveguide",
+            "execution_mode": "lumerical",
+            "max_trials": 1,
+            "source_asset_id": "asset_fde_1",
+            "project_source": {
+                "mode": "uploaded_asset",
+                "asset_id": "asset_fde_1",
+                "stack_id": "soi_220nm",
+            },
+            "wavelength_nm": {"start": 1500.0, "stop": 1600.0, "points": 3},
+            "parameters": [{"name": "width", "target_object": "core", "property": "x span", "unit": "um"}],
+            "candidates": [{"id": "a", "values": {"width": 0.5}}],
+            "corners": [{"id": "nominal", "offsets": {}}],
+            "goals_v2": [{"id": "idx", "metric": "neff", "comparator": "gte", "threshold": 2.0}],
+        }
+        self.assertEqual(preflight_guardrails(base_spec)["status"], "ok")
+
+        setnamed_calls = []
+
+        class StubApp:
+            def __init__(self):
+                self.props = {}
+
+            def load(self, _path):
+                pass
+
+            def switchtolayout(self):
+                pass
+
+            def setnamed(self, target, prop, value):
+                setnamed_calls.append((target, prop, value))
+                self.props[(target, prop)] = value
+
+            def getnamed(self, target, prop):
+                return self.props[(target, prop)]
+
+            def save(self, _path):
+                pass
+
+            def findmodes(self):
+                return 1
+
+            def getdata(self, _region, name):
+                return {"neff": 2.44, "ng": 4.1, "overlap": 0.99, "TE polarization fraction": 0.98, "loss": 150.0}.get(name)
+
+        @contextmanager
+        def stub_session(*_args, **_kwargs):
+            yield StubApp()
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            src = root / "source.lms"
+            src.write_bytes(b"mock-lms")
+            mapping_file = root / "mapping.json"
+            mapping_file.write_text(
+                json.dumps({"approved_parameters": {"width": ["core", "x span", "um"]}}),
+                encoding="utf-8",
+            )
+            job = root / "job.json"
+            res_file = root / "result.json"
+
+            # Approved unit (um): preflight passes, mapping passes, solver stub receives 0.5e-6 m.
+            job.write_text(
+                json.dumps({"spec": base_spec, "execution_mode": "lumerical", "budget": {"max_trials": 2}}),
+                encoding="utf-8",
+            )
+            args = [
+                "execute", "--job-file", str(job), "--result-file", str(res_file),
+                "--work-dir", str(root), "--source-file", str(src),
+            ]
+            with (
+                patch.dict(os.environ, {"LUMERICAL_MAPPING_FILE": str(mapping_file)}),
+                patch.object(runner, "session", stub_session),
+                patch.object(sys, "argv", args),
+            ):
+                rc = execute.main()
+            self.assertEqual(rc, 0, res_file.read_text(encoding="utf-8"))
+            self.assertIn(("core", "x span", 5e-7), setnamed_calls)
+
+            # Unapproved unit (nm when mapping approves um): must still be rejected with SCHEMA_ERROR.
+            setnamed_calls.clear()
+            bad_spec = deepcopy(base_spec)
+            bad_spec["parameters"][0]["unit"] = "nm"
+            bad_spec["candidates"][0]["values"]["width"] = 500.0
+            job.write_text(
+                json.dumps({"spec": bad_spec, "execution_mode": "lumerical", "budget": {"max_trials": 2}}),
+                encoding="utf-8",
+            )
+            with (
+                patch.dict(os.environ, {"LUMERICAL_MAPPING_FILE": str(mapping_file)}),
+                patch.object(runner, "session", stub_session),
+                patch.object(sys, "argv", args),
+                patch("traceback.print_exc"),
+            ):
+                rc = execute.main()
+            self.assertEqual(rc, 1)
+            payload = json.loads(res_file.read_text(encoding="utf-8"))
+            self.assertIn("Unapproved or duplicate target", payload["error"])
+            self.assertEqual(payload["diagnostic"]["code"], "SCHEMA_ERROR")
+            self.assertEqual(setnamed_calls, [])
+
     def test_m3_tightened_max_delta_k_propagates_to_heat_and_fde(self):
         # M3(b): Tightened max_delta_k=100 (400 K cap) fails thermal_summary.domain_ok in HEAT and MODE FDE.
         heat_spec = {
