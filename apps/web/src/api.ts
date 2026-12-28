@@ -36,6 +36,7 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   return (await checkedFetch(path, options)).json() as Promise<T>;
 }
 export const post = <T>(path: string, body: unknown) => api<T>(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+export const put = <T>(path: string, body: unknown) => api<T>(path, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
 export async function download(path: string, filename: string) {
   const blob = await (await checkedFetch(path)).blob();

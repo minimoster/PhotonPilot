@@ -4,12 +4,22 @@ import type { Env, PlanRequest, PlannerAdapter, PlanResponse, RuntimeId, Runtime
 import { parseResponse } from './schema.js';
 import { DemoAdapter } from './adapters/demo.js';
 import { PiAdapter } from './adapters/pi.js';
+import { LLMConfigStore } from './llm-config.js';
+import type { LLMConfigSummary, LLMConfigTestResult } from './llm-config.js';
 
-export interface PlannerServiceOptions { adapters?: PlannerAdapter[]; timeoutMs?: number; maxConcurrent?: number; cacheEntries?: number }
+export interface PlannerServiceOptions {
+  adapters?: PlannerAdapter[];
+  timeoutMs?: number;
+  maxConcurrent?: number;
+  cacheEntries?: number;
+  llmConfigPath?: string;
+}
 
 /** Typed planning with explicit provider selection, bounded execution and duplicate suppression. */
 export class PlannerService {
   private adapters: Map<RuntimeId, PlannerAdapter>;
+  private piAdapter: PiAdapter;
+  readonly llmConfig: LLMConfigStore;
   private active = new Map<string, { hash: string; promise: Promise<PlanResponse> }>();
   // A timed-out provider can take time to acknowledge AbortSignal. Keep its slot
   // and run id reserved until it actually settles, even after the HTTP reply.
@@ -19,13 +29,21 @@ export class PlannerService {
   readonly maxConcurrent: number;
   private cacheEntries: number;
   constructor(env: Env = process.env, options: PlannerServiceOptions = {}) {
-    const adapters = options.adapters ?? [new DemoAdapter(), new PiAdapter(env)];
+    const providedPi = options.adapters?.find((a): a is PiAdapter => a instanceof PiAdapter);
+    this.llmConfig = providedPi?.configStore ?? new LLMConfigStore(env, options.llmConfigPath);
+    this.piAdapter = providedPi ?? new PiAdapter(env, this.llmConfig);
+    const adapters = options.adapters ?? [new DemoAdapter(), this.piAdapter];
     this.adapters = new Map(adapters.map(a => [a.id, a]));
     this.timeoutMs = options.timeoutMs ?? boundedInteger(env.HARNESS_TIMEOUT_MS, 120_000, 1000, 600_000);
     this.maxConcurrent = options.maxConcurrent ?? boundedInteger(env.HARNESS_MAX_CONCURRENT, 2, 1, 8);
     this.cacheEntries = options.cacheEntries ?? 128;
   }
   async runtimes(): Promise<RuntimeStatus[]> { return Promise.all([...this.adapters.values()].map(a => a.status())); }
+  getLLMConfig(): LLMConfigSummary { return this.llmConfig.summary(); }
+  async updateLLMConfig(raw: unknown): Promise<LLMConfigSummary> { return this.llmConfig.update(raw); }
+  async testLLMConfig(raw: unknown, signal?: AbortSignal): Promise<LLMConfigTestResult> {
+    return this.piAdapter.testConnection(raw, signal);
+  }
   async plan(request: PlanRequest, externalSignal?: AbortSignal): Promise<PlanResponse> {
     const hash = createHash('sha256').update(JSON.stringify(request)).digest('hex');
     const completed = this.completed.get(request.run_id);

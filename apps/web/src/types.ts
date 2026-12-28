@@ -225,7 +225,42 @@ export interface ParentEvidence {
 }
 
 export interface RunEvent { id: number; run_id: string; type: string; message: string; created_at: string; data?: unknown }
-export interface RuntimeStatus { id: RuntimeID; name: string; available: boolean; detail: string }
+export interface RuntimeStatus { id: RuntimeID; name: string; available: boolean; detail: string; model?: string; protocol?: string }
+export const LLM_PROTOCOLS = [
+  'openai-completions',
+  'openai-responses',
+  'anthropic-messages',
+  'google-generative-ai',
+] as const;
+export type LLMProtocol = typeof LLM_PROTOCOLS[number];
+export interface LLMConfigSummary {
+  configured: boolean;
+  source: 'file' | 'env' | 'none';
+  base_url: string;
+  protocol: LLMProtocol;
+  model: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+}
+export interface LLMConfigUpdate {
+  base_url: string;
+  protocol: LLMProtocol;
+  model: string;
+  api_key?: string;
+  clear_api_key?: boolean;
+}
+export interface LLMConfigTestInput {
+  base_url?: string;
+  protocol?: LLMProtocol;
+  model?: string;
+  api_key?: string;
+}
+export interface LLMConfigTestResult {
+  ok: boolean;
+  latency_ms: number;
+  model: string;
+  message: string;
+}
 export interface WorkerStatus { id: string; name: string; mode: ExecutionMode; status: string; last_seen: string; engines?: EngineID[] }
 export interface CreateRun {
   title: string;

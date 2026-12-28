@@ -24,6 +24,26 @@ export function createHarnessServer(service = new PlannerService(), token = proc
       if (req.headers.origin) throw new HarnessError('FORBIDDEN_ORIGIN', 'Call the harness through the control plane', 403);
       if (token && !constantTimeToken(req.headers.authorization ?? '', `Bearer ${token}`)) throw new HarnessError('UNAUTHORIZED', 'Valid harness service token required', 401);
       if (req.method === 'GET' && path === '/v1/runtimes') { reply(res, 200, await service.runtimes()); return; }
+      if (req.method === 'GET' && path === '/v1/status') {
+        reply(res, 200, { status: 'ok', runtimes: await service.runtimes(), llm_config: service.getLLMConfig() });
+        return;
+      }
+      if (req.method === 'GET' && path === '/v1/llm-config') { reply(res, 200, service.getLLMConfig()); return; }
+      if (req.method === 'PUT' && path === '/v1/llm-config') {
+        if (!(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) throw new HarnessError('CONTENT_TYPE', 'Content-Type application/json required', 415);
+        reply(res, 200, await service.updateLLMConfig(await readJSON(req)));
+        return;
+      }
+      if (req.method === 'POST' && path === '/v1/llm-config/test') {
+        if (!(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) throw new HarnessError('CONTENT_TYPE', 'Content-Type application/json required', 415);
+        const body = await readJSON(req);
+        const controller = new AbortController();
+        const disconnected = () => { if (!res.writableEnded) controller.abort(); };
+        res.on('close', disconnected);
+        try { reply(res, 200, await service.testLLMConfig(body, controller.signal)); }
+        finally { res.off('close', disconnected); }
+        return;
+      }
       if (req.method === 'POST' && path === '/v1/plan') {
         if (!(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) throw new HarnessError('CONTENT_TYPE', 'Content-Type application/json required', 415);
         const request = parseRequest(await readJSON(req));

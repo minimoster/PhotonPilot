@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
-import { BookOpen, Check, Cpu, Download, FileText, FlaskConical, GitCompareArrows, KeyRound, LoaderCircle, Plus, Upload, X } from 'lucide-react';
-import type { Asset, Run, RuntimeStatus, WorkerStatus } from '../types';
-import { asText, engineShortLabel, isSpecV2, isWorkerOnline, normalizedProvenance, stringItems } from '../types';
-import { getToken, setToken } from '../api';
+import { BookOpen, Check, Cpu, Download, FileText, FlaskConical, GitCompareArrows, KeyRound, LoaderCircle, Plus, PlugZap, Sparkles, Trash2, Upload, X } from 'lucide-react';
+import type { Asset, LLMConfigSummary, LLMConfigTestInput, LLMConfigTestResult, LLMConfigUpdate, LLMProtocol, Run, RuntimeStatus, WorkerStatus } from '../types';
+import { asText, engineShortLabel, isSpecV2, isWorkerOnline, LLM_PROTOCOLS, normalizedProvenance, stringItems } from '../types';
+import { api, getToken, post, put, setToken } from '../api';
 import { formatBytes, formatTime, StatusBadge } from './RunStatus';
 
 export const exampleRequest = '比较 1.35、1.5、1.75、2 μm 四种 MZI 干涉臂宽度。干涉臂长 200 μm，波段 1500–1600 nm，TE0 输入。分别计算名义和单臂 ±10 nm 工况，保持名义驱动不变。名义最低对比度目标 30 dB，最大对比度变化不超过 5 dB，名义插损不超过 1 dB。';
@@ -36,9 +36,300 @@ export function ProjectDialog({ onClose, onCreate }: { onClose: () => void; onCr
   return <Modal title="新建研究项目" subtitle="资料、实验与派生记录共享同一个项目。" onClose={onClose}><form onSubmit={submit}><label className="field">项目名称<input autoFocus required maxLength={120} value={name} onChange={e => setName(e.target.value)} placeholder="例如：SOI 220nm MMI 与热光移相器研究" /></label><label className="field">项目说明 <span>选填</span><textarea rows={3} maxLength={2000} value={description} onChange={e => setDescription(e.target.value)} placeholder="器件、研究目标与当前阶段" /></label>{error && <div className="form-error" role="alert">{error}</div>}<footer className="modal-actions"><button type="button" className="button" onClick={onClose}>取消</button><button className="button button-primary" disabled={busy || !name.trim()}>{busy ? <LoaderCircle size={14} className="spin" /> : <Plus size={14} />}创建项目</button></footer></form></Modal>;
 }
 
-export function TokenDialog({ onClose, onSaved }: { onClose: () => void; onSaved: () => void }) {
-  const [value, setValue] = useState(getToken());
-  return <Modal title="连接设置" subtitle="访问令牌只保存在当前浏览器会话。" onClose={onClose}><form onSubmit={event => { event.preventDefault(); setToken(value.trim()); onSaved(); onClose(); }}><label className="field">控制面 API 访问令牌<input autoFocus type="password" autoComplete="off" value={value} onChange={event => setValue(event.target.value)} placeholder="本机开发模式可留空" /></label><div className="notice"><KeyRound size={17} /><p>这里填写 API_TOKEN。模型密钥与执行器令牌在服务端配置。</p></div><footer className="modal-actions"><button type="button" className="button" onClick={onClose}>取消</button><button className="button button-primary"><Check size={14} />保存并重连</button></footer></form></Modal>;
+const LLM_PROTOCOL_LABELS: Record<LLMProtocol, string> = {
+  'openai-completions': 'OpenAI Chat Completions（默认）',
+  'openai-responses': 'OpenAI Responses',
+  'anthropic-messages': 'Anthropic Messages',
+  'google-generative-ai': 'Google Generative AI',
+};
+
+export function validateLLMForm(input: { baseUrl: string; protocol: string; model: string }): string | null {
+  const baseUrl = input.baseUrl.trim();
+  if (!baseUrl) return '请填写请求地址（Base URL）。';
+  if (/[\u0000-\u001f\u007f\s]/.test(baseUrl)) return '请求地址不能包含空格或控制字符。';
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    return '请求地址必须是合法的 http:// 或 https:// URL。';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '请求地址必须使用 http:// 或 https:// 协议。';
+  const schemeSep = baseUrl.indexOf('://');
+  const rest = baseUrl.slice(schemeSep + 3);
+  const authEnd = rest.search(/[/?#]/);
+  const authority = authEnd === -1 ? rest : rest.slice(0, authEnd);
+  if (!parsed.hostname || parsed.username || parsed.password || authority.includes('@')) {
+    return '请求地址不能包含内嵌凭据（username:password@）。';
+  }
+  if (!(LLM_PROTOCOLS as readonly string[]).includes(input.protocol)) return '不支持的协议类型。';
+  const model = input.model.trim();
+  if (!model || model.length > 256 || /[\u0000-\u001f\u007f]/.test(model)) return '请填写有效的模型名称（1–256 字符）。';
+  return null;
+}
+
+export function buildLLMUpdatePayload(input: {
+  baseUrl: string;
+  protocol: LLMProtocol;
+  model: string;
+  apiKey: string;
+  clearApiKey: boolean;
+}): LLMConfigUpdate {
+  const payload: LLMConfigUpdate = {
+    base_url: input.baseUrl.trim(),
+    protocol: input.protocol,
+    model: input.model.trim(),
+  };
+  const key = input.apiKey.trim();
+  if (input.clearApiKey) payload.clear_api_key = true;
+  else if (key) payload.api_key = key;
+  return payload;
+}
+
+export function buildLLMTestPayload(input: {
+  baseUrl: string;
+  protocol: LLMProtocol;
+  model: string;
+  apiKey: string;
+}): LLMConfigTestInput {
+  const payload: LLMConfigTestInput = {
+    base_url: input.baseUrl.trim(),
+    protocol: input.protocol,
+    model: input.model.trim(),
+  };
+  const key = input.apiKey.trim();
+  if (key) payload.api_key = key;
+  return payload;
+}
+
+export function TokenDialog({
+  onClose,
+  onSaved,
+  initialTab = 'token',
+}: {
+  onClose: () => void;
+  onSaved: () => void;
+  initialTab?: 'llm' | 'token';
+}) {
+  const [tab, setTab] = useState<'llm' | 'token'>(initialTab);
+  const [tokenValue, setTokenValue] = useState(getToken());
+
+  const [summary, setSummary] = useState<LLMConfigSummary | null>(null);
+  const [loadingConfig, setLoadingConfig] = useState(false);
+  const [baseUrl, setBaseUrl] = useState('');
+  const [protocol, setProtocol] = useState<LLMProtocol>('openai-completions');
+  const [model, setModel] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  const [clearApiKey, setClearApiKey] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [llmError, setLlmError] = useState('');
+  const [saveSuccess, setSaveSuccess] = useState('');
+  const [probeResult, setProbeResult] = useState<LLMConfigTestResult | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    setLoadingConfig(true);
+    setLlmError('');
+    void api<LLMConfigSummary>('/settings/llm')
+      .then(data => {
+        if (!active) return;
+        setSummary(data);
+        setBaseUrl(asText(data.base_url));
+        setProtocol((LLM_PROTOCOLS as readonly string[]).includes(data.protocol) ? data.protocol : 'openai-completions');
+        setModel(asText(data.model));
+      })
+      .catch(err => {
+        if (active) setLlmError(err instanceof Error ? err.message : '读取模型配置失败');
+      })
+      .finally(() => {
+        if (active) setLoadingConfig(false);
+      });
+    return () => {
+      active = false;
+      setApiKey('');
+    };
+  }, []);
+
+  const closeAndClear = () => {
+    setApiKey('');
+    onClose();
+  };
+
+  const handleSaveLLM = async (event: FormEvent) => {
+    event.preventDefault();
+    const errMsg = validateLLMForm({ baseUrl, protocol, model });
+    if (errMsg) { setLlmError(errMsg); return; }
+    setSaving(true); setLlmError(''); setSaveSuccess('');
+    try {
+      const updated = await put<LLMConfigSummary>(
+        '/settings/llm',
+        buildLLMUpdatePayload({ baseUrl, protocol, model, apiKey, clearApiKey }),
+      );
+      setSummary(updated);
+      setBaseUrl(updated.base_url);
+      setProtocol(updated.protocol);
+      setModel(updated.model);
+      setApiKey('');
+      setClearApiKey(false);
+      setSaveSuccess(updated.configured ? `已保存配置，当前模型：${updated.model}` : '配置已保存（未设置密钥，Pi 处于未就绪状态）');
+      onSaved();
+    } catch (err) {
+      setLlmError(err instanceof Error ? err.message : '保存模型配置失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleTestLLM = async () => {
+    const errMsg = validateLLMForm({ baseUrl, protocol, model });
+    if (errMsg) { setLlmError(errMsg); return; }
+    if (!apiKey.trim() && (!summary?.has_api_key || clearApiKey)) {
+      setLlmError('请填写 API Key 后再测试连接。');
+      return;
+    }
+    setTesting(true); setLlmError(''); setProbeResult(null);
+    try {
+      const result = await post<LLMConfigTestResult>(
+        '/settings/llm/test',
+        buildLLMTestPayload({ baseUrl, protocol, model, apiKey }),
+      );
+      setProbeResult(result);
+    } catch (err) {
+      setLlmError(err instanceof Error ? err.message : '测试连接请求失败');
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const sourceLabel = summary?.source === 'file' ? '本地受限机密文件' : summary?.source === 'env' ? '服务端环境变量' : '未配置';
+
+  return <Modal
+    title={tab === 'llm' ? '模型配置 / 自定义 LLM' : '连接设置'}
+    subtitle={tab === 'llm' ? '密钥仅保存在服务端受限文件中，浏览器本地存储绝不保留明文密钥。' : '访问令牌只保存在当前浏览器会话。'}
+    onClose={closeAndClear}
+  >
+    <div className="modal-tabs" role="tablist" aria-label="设置分类">
+      <button type="button" role="tab" aria-selected={tab === 'llm'} className={tab === 'llm' ? 'active' : ''} onClick={() => setTab('llm')}>
+        <Sparkles size={14} />模型配置
+      </button>
+      <button type="button" role="tab" aria-selected={tab === 'token'} className={tab === 'token' ? 'active' : ''} onClick={() => setTab('token')}>
+        <KeyRound size={14} />控制面令牌
+      </button>
+    </div>
+
+    {tab === 'llm' ? (
+      <form onSubmit={e => void handleSaveLLM(e)} className="llm-config-form">
+        <div className="llm-status-bar">
+          <span className={'connection-label' + (summary?.configured ? ' online' : '')}>
+            {loadingConfig ? '正在读取服务端配置…' : summary?.configured ? `已就绪 · ${summary.model}` : '未就绪'}
+          </span>
+          <small>来源：{sourceLabel}</small>
+        </div>
+
+        <label className="field">
+          请求地址（Base URL）
+          <input
+            type="url"
+            required
+            autoComplete="off"
+            value={baseUrl}
+            onChange={e => { setBaseUrl(e.target.value); setSaveSuccess(''); }}
+            placeholder="https://api.openai.com/v1"
+          />
+          <small>支持 OpenAI 官方、中转站或自建兼容地址（仅允许 http:// 或 https://，禁止内嵌凭据）。</small>
+        </label>
+
+        <label className="field">
+          协议类型
+          <select value={protocol} onChange={e => { setProtocol(e.target.value as LLMProtocol); setSaveSuccess(''); }}>
+            {LLM_PROTOCOLS.map(item => <option key={item} value={item}>{LLM_PROTOCOL_LABELS[item]}</option>)}
+          </select>
+        </label>
+
+        <label className="field">
+          模型名称（Model ID）
+          <input
+            type="text"
+            required
+            maxLength={256}
+            autoComplete="off"
+            value={model}
+            onChange={e => { setModel(e.target.value); setSaveSuccess(''); }}
+            placeholder="例如：gpt-4o-mini / claude-sonnet-4-5"
+          />
+        </label>
+
+        <label className="field">
+          API Key
+          <input
+            type="password"
+            autoComplete="new-password"
+            value={apiKey}
+            onChange={e => {
+              setApiKey(e.target.value);
+              if (e.target.value) setClearApiKey(false);
+              setSaveSuccess('');
+            }}
+            placeholder={summary?.has_api_key && !clearApiKey ? `已保存（${summary.api_key_masked}），留空保持不变` : '输入服务端模型 API Key'}
+          />
+          {summary?.has_api_key && (
+            <div className="llm-key-meta">
+              {clearApiKey ? (
+                <>
+                  <small className="llm-key-warn">保存后将清除已保存的密钥。</small>
+                  <button type="button" className="text-button" onClick={() => setClearApiKey(false)}>撤销清除</button>
+                </>
+              ) : (
+                <>
+                  <small>当前密钥：{summary.api_key_masked}（留空保持不变）</small>
+                  <button type="button" className="text-button" onClick={() => { setClearApiKey(true); setApiKey(''); }}>
+                    <Trash2 size={12} />清除密钥
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </label>
+
+        {llmError && <div className="form-error" role="alert">{llmError}</div>}
+        {saveSuccess && <div className="llm-probe-result ok" role="status"><Check size={14} /><span>{saveSuccess}</span></div>}
+        {probeResult && (
+          <div className={'llm-probe-result ' + (probeResult.ok ? 'ok' : 'err')} role="status">
+            <span>
+              <strong>{probeResult.ok ? '连接正常' : '连接失败'}</strong> · {probeResult.latency_ms} ms · {probeResult.model}
+              <br />
+              {probeResult.message}
+            </span>
+          </div>
+        )}
+
+        <footer className="modal-actions">
+          <button type="button" className="button" onClick={closeAndClear}>关闭</button>
+          <button type="button" className="button" disabled={testing || saving} onClick={() => void handleTestLLM()}>
+            {testing ? <LoaderCircle size={14} className="spin" /> : <PlugZap size={14} />}测试连接
+          </button>
+          <button type="submit" className="button button-primary" disabled={saving || testing}>
+            {saving ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />}保存配置
+          </button>
+        </footer>
+      </form>
+    ) : (
+      <form onSubmit={event => { event.preventDefault(); setToken(tokenValue.trim()); onSaved(); closeAndClear(); }}>
+        <label className="field">
+          控制面 API 访问令牌
+          <input autoFocus type="password" autoComplete="off" value={tokenValue} onChange={event => setTokenValue(event.target.value)} placeholder="本机开发模式可留空" />
+        </label>
+        <div className="notice">
+          <KeyRound size={17} />
+          <p>这里填写 API_TOKEN，仅保存在当前浏览器会话。自定义模型密钥请切换到上方「模型配置」在服务端保存。</p>
+        </div>
+        <footer className="modal-actions">
+          <button type="button" className="button" onClick={closeAndClear}>取消</button>
+          <button className="button button-primary"><Check size={14} />保存并重连</button>
+        </footer>
+      </form>
+    )}
+  </Modal>;
 }
 
 export function GuideDialog({ onClose }: { onClose: () => void }) {
@@ -100,7 +391,7 @@ export function AssetsDialog({ assets, canUpload, busy, onUpload, onDownload, on
   </Modal>;
 }
 
-export function EnvironmentDialog({ runtimes, workers, onRefresh, onToken, onClose }: { runtimes: RuntimeStatus[]; workers: WorkerStatus[]; onRefresh: () => void; onToken: () => void; onClose: () => void }) {
+export function EnvironmentDialog({ runtimes, workers, onRefresh, onToken, onLLMConfig, onClose }: { runtimes: RuntimeStatus[]; workers: WorkerStatus[]; onRefresh: () => void; onToken: () => void; onLLMConfig?: () => void; onClose: () => void }) {
   return <Modal title="执行环境" subtitle="规划能力与六大求解引擎执行器状态均来自控制面实时记录。" onClose={onClose} wide>
     <h3 className="dialog-section-label">规划</h3>
     <div className="environment-list">
@@ -108,7 +399,10 @@ export function EnvironmentDialog({ runtimes, workers, onRefresh, onToken, onClo
         const item = runtimes.find(runtime => runtime.id === id);
         return <div className="environment-row" key={id}>
           <FlaskConical size={18} />
-          <div><strong>{id === 'pi' ? 'Pi Agent' : '离线演示模板'}</strong><p>{asText(item?.detail) || '尚未收到服务状态'}</p></div>
+          <div>
+            <strong>{id === 'pi' ? 'Pi Agent' : '离线演示模板'}{item?.model ? ` · ${item.model}` : ''}</strong>
+            <p>{asText(item?.detail) || '尚未收到服务状态'}</p>
+          </div>
           <span className={'connection-label' + (item?.available ? ' online' : '')}>{item?.available ? '可用' : '未就绪'}</span>
         </div>;
       })}
@@ -128,6 +422,11 @@ export function EnvironmentDialog({ runtimes, workers, onRefresh, onToken, onClo
       </div>) : <p className="empty-copy">没有执行器记录。启动本地 Worker 后会自动显示其注册的引擎能力列表。</p>}
     </div>
     <p className="environment-footnote">CPU、内存与商业许可证占用尚未接入。真实 Lumerical 求解需在授权工作站完成 M6 基线核验。</p>
-    <footer className="modal-actions"><button className="button" onClick={onToken}><KeyRound size={14} />连接设置</button><button className="button" onClick={onRefresh}>刷新状态</button><button className="button button-primary" onClick={onClose}>完成</button></footer>
+    <footer className="modal-actions">
+      {onLLMConfig && <button className="button" onClick={onLLMConfig}><Sparkles size={14} />模型配置</button>}
+      <button className="button" onClick={onToken}><KeyRound size={14} />连接设置</button>
+      <button className="button" onClick={onRefresh}>刷新状态</button>
+      <button className="button button-primary" onClick={onClose}>完成</button>
+    </footer>
   </Modal>;
 }

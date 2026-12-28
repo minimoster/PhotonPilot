@@ -49,19 +49,26 @@ HTTP defaults to `127.0.0.1:8090`. The main repository launcher supplies matchin
 | `HARNESS_TOKEN` | Shared service credential; excluded from model inputs |
 | `HARNESS_TIMEOUT_MS` | Plan deadline, default 120000, range 1000–600000 |
 | `HARNESS_MAX_CONCURRENT` | Active plan limit, default 2, range 1–8 |
-| `ENABLE_PI=1` | Explicit opt-in to live Pi calls |
-| `PI_PROVIDER` | Provider ID in the pinned Pi model registry |
-| `PI_MODEL` | Explicit model ID available to your provider account |
-| `PI_API_KEY` | That provider's API key, injected into `ModelRuntime` only |
+| `ENABLE_PI=1` | Explicit opt-in to live Pi calls via environment variables |
+| `PI_PROVIDER` | Provider ID in the pinned Pi model registry (built-in catalog mode) |
+| `PI_BASE_URL` | Optional custom `http://` or `https://` endpoint URL (no embedded credentials) registered via `ModelRuntime.registerProvider` |
+| `PI_API_PROTOCOL` | Protocol for custom LLM: `openai-completions` (default), `openai-responses`, `anthropic-messages`, or `google-generative-ai` |
+| `PI_MODEL` | Explicit model ID available to your provider/custom endpoint |
+| `PI_API_KEY` | Provider or custom endpoint API key, injected into `ModelRuntime` only |
+| `PI_LLM_CONFIG_PATH` | Optional local restricted secret file path for runtime custom LLM settings (default `.data/llm-secret.json`, ignored by Git) |
 
 No live model is enabled merely because Pi is installed. Never place credentials in frontend `VITE_*` variables, uploaded documents, Git, or prompts. Changing the model provider within Pi does not change the Agent framework.
 
 ## API
 
 - `GET /health`: public process health, no configuration secrets.
-- `GET /v1/runtimes`: returns Pi configuration status and the offline fixture.
+- `GET /v1/runtimes`: returns Pi configuration status (including active custom/env model) and the offline fixture.
+- `GET /v1/status`: returns process status, live `runtimes`, and masked `llm_config`.
+- `GET /v1/llm-config`: returns masked LLM configuration summary (`configured`, `source`, `base_url`, `protocol`, `model`, `has_api_key`, `api_key_masked`); never returns plaintext keys.
+- `PUT /v1/llm-config`: validates and atomically persists custom LLM settings to the restricted local secret file (`0600` on POSIX, owner-only ACL on Windows) and updates in-memory Pi readiness immediately. Blank `api_key` preserves the stored key; `clear_api_key: true` clears it.
+- `POST /v1/llm-config/test`: sends a minimal probe request through Pi `ModelRuntime.registerProvider` and returns `{ ok, latency_ms, model, message }` with strict secret redaction.
 - `POST /v1/plan`: request contract in `../../docs/implementation-contract.md`.
-- Both `/v1` routes require `HARNESS_TOKEN` when configured; browser callers go through Go.
+- All `/v1` routes require `HARNESS_TOKEN` when configured; browser callers go through Go.
 
 Validation checks finite numbers, field names, fixed metric/mode/drive policy, authorized asset and three corners per width within the trial budget. Proposal schemas contain no executable code. Same-id/same-input retries share one active request or a bounded completed-result cache; different inputs with the same id return 409. A timed-out provider retains its concurrency slot until it acknowledges cancellation; retries cannot start another copy while it is stopping. This cache is not durable across restarts; Go owns durable run state.
 

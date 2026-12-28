@@ -1,25 +1,192 @@
 import { HarnessError } from '../types.js';
 import type { Env, PlannerAdapter, PlanRequest, RuntimeStatus } from '../types.js';
 import { SYSTEM_PROMPT, buildPrompt } from '../prompt.js';
-import { enabled, isolatedWorkspace, optionalImport, packageInstalled } from './common.js';
+import { isolatedWorkspace, optionalImport, packageInstalled } from './common.js';
 import { createDomainTools, createV2Tools } from '../domain-tools.js';
+import { CUSTOM_LLM_PROVIDER_ID, LLMConfigStore, sanitizeLLMError } from '../llm-config.js';
+import type { LLMConfigTestResult, LLMProtocol } from '../llm-config.js';
+
+function registerCustomProvider(
+  modelRuntime: any,
+  providerId: string,
+  baseUrl: string,
+  protocol: LLMProtocol,
+  modelId: string,
+): void {
+  modelRuntime.registerProvider(providerId, {
+    name: 'Custom LLM',
+    baseUrl,
+    api: protocol,
+    models: [
+      {
+        id: modelId,
+        name: modelId,
+        api: protocol,
+        baseUrl,
+        reasoning: false,
+        input: ['text'],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 128000,
+        maxTokens: 8192,
+      },
+    ],
+  });
+}
 
 export class PiAdapter implements PlannerAdapter {
   id = 'pi' as const;
-  constructor(private env: Env) {}
-  status(): RuntimeStatus {
-    const configured = enabled(this.env, 'ENABLE_PI') && Boolean(this.env.PI_PROVIDER && this.env.PI_MODEL && this.env.PI_API_KEY);
-    const installed = packageInstalled('@earendil-works/pi-coding-agent');
-    return { id: this.id, name: 'Pi Agent Harness', available: configured && installed, detail: !installed ? '未安装 Pi SDK；运行 npm install 安装 optionalDependencies。' : configured ? '已配置 Pi 实验规划，首次请求验证凭据。派生计划可读取父实验指标。' : '需要 ENABLE_PI=1、PI_PROVIDER、PI_MODEL、PI_API_KEY。' };
+  readonly configStore: LLMConfigStore;
+
+  constructor(private env: Env, configStore?: LLMConfigStore) {
+    this.configStore = configStore ?? new LLMConfigStore(env);
   }
+
+  status(): RuntimeStatus {
+    const resolved = this.configStore.resolve();
+    const installed = packageInstalled('@earendil-works/pi-coding-agent');
+    if (!installed) {
+      return {
+        id: this.id,
+        name: 'Pi Agent Harness',
+        available: false,
+        detail: '未安装 Pi SDK；运行 npm install 安装 optionalDependencies。',
+      };
+    }
+    if (resolved.mode === 'custom') {
+      return {
+        id: this.id,
+        name: 'Pi Agent Harness',
+        available: true,
+        model: resolved.model,
+        protocol: resolved.protocol,
+        detail: `已配置自定义 LLM（${resolved.model} · ${resolved.protocol}），首次请求或测试连接验证凭据。`,
+      };
+    }
+    if (resolved.mode === 'builtin') {
+      return {
+        id: this.id,
+        name: 'Pi Agent Harness',
+        available: true,
+        model: resolved.model,
+        detail: `已配置 Pi 实验规划（${resolved.provider}/${resolved.model}），首次请求验证凭据。派生计划可读取父实验指标。`,
+      };
+    }
+    return {
+      id: this.id,
+      name: 'Pi Agent Harness',
+      available: false,
+      detail: '未配置模型；可在设置中配置自定义 LLM，或设置 ENABLE_PI=1、PI_PROVIDER/PI_BASE_URL、PI_MODEL、PI_API_KEY。',
+    };
+  }
+
+  async testConnection(rawInput: unknown, signal?: AbortSignal): Promise<LLMConfigTestResult> {
+    const target = this.configStore.resolveTestTarget(rawInput);
+    if (!packageInstalled('@earendil-works/pi-coding-agent')) {
+      throw new HarnessError('RUNTIME_UNAVAILABLE', '未安装 Pi SDK；运行 npm install 安装 optionalDependencies。', 503);
+    }
+    const secrets = [target.apiKey, this.env.PI_API_KEY, this.env.HARNESS_TOKEN];
+    const started = performance.now();
+    const timeoutController = new AbortController();
+    const timer = setTimeout(() => timeoutController.abort(), 20_000);
+    const onExternalAbort = () => timeoutController.abort();
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
+    if (signal?.aborted) timeoutController.abort();
+    try {
+      return await isolatedWorkspace(async cwd => {
+        const sdk = await optionalImport('@earendil-works/pi-coding-agent');
+        timeoutController.signal.throwIfAborted();
+        const modelRuntime = await sdk.ModelRuntime.create({
+          authPath: `${cwd}/agent/auth.json`,
+          modelsPath: null,
+          allowModelNetwork: false,
+          refreshOnCreate: false,
+          signal: timeoutController.signal,
+        });
+        registerCustomProvider(modelRuntime, CUSTOM_LLM_PROVIDER_ID, target.baseUrl, target.protocol, target.model);
+        await modelRuntime.setRuntimeApiKey(CUSTOM_LLM_PROVIDER_ID, target.apiKey, { signal: timeoutController.signal });
+        const model = modelRuntime.getModel(CUSTOM_LLM_PROVIDER_ID, target.model);
+        if (!model) {
+          return {
+            ok: false,
+            latency_ms: Math.max(0, Math.round(performance.now() - started)),
+            model: target.model,
+            message: '无法注册自定义模型协议，请检查协议类型与模型名称。',
+          };
+        }
+        const reply = await modelRuntime.completeSimple(
+          model,
+          {
+            systemPrompt: 'Reply concisely.',
+            messages: [{ role: 'user', content: 'Reply with OK.', timestamp: Date.now() }],
+          },
+          {
+            signal: timeoutController.signal,
+            maxTokens: 16,
+            maxRetries: 0,
+            timeoutMs: 20_000,
+          },
+        );
+        const latency_ms = Math.max(0, Math.round(performance.now() - started));
+        if (reply?.stopReason === 'error' || reply?.stopReason === 'aborted') {
+          return {
+            ok: false,
+            latency_ms,
+            model: target.model,
+            message: sanitizeLLMError(reply.errorMessage || '模型探测请求失败', secrets),
+          };
+        }
+        return {
+          ok: true,
+          latency_ms,
+          model: target.model,
+          message: '连接成功，模型已响应',
+        };
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        latency_ms: Math.max(0, Math.round(performance.now() - started)),
+        model: target.model,
+        message: sanitizeLLMError(error, secrets),
+      };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
   async plan(request: PlanRequest, signal: AbortSignal): Promise<unknown> {
-    if (!this.status().available) throw new HarnessError('RUNTIME_UNAVAILABLE', this.status().detail, 503);
+    const status = this.status();
+    if (!status.available) throw new HarnessError('RUNTIME_UNAVAILABLE', status.detail, 503);
+    const resolved = this.configStore.resolve();
+    if (resolved.mode === 'none') throw new HarnessError('RUNTIME_UNAVAILABLE', status.detail, 503);
     return isolatedWorkspace(async cwd => {
       const sdk = await optionalImport('@earendil-works/pi-coding-agent');
       signal.throwIfAborted();
-      const modelRuntime = await sdk.ModelRuntime.create({ authPath: `${cwd}/agent/auth.json`, modelsPath: `${cwd}/agent/models.json`, allowModelNetwork: false, signal });
-      await modelRuntime.setRuntimeApiKey(this.env.PI_PROVIDER, this.env.PI_API_KEY, { signal });
-      const model = modelRuntime.getModel(this.env.PI_PROVIDER, this.env.PI_MODEL);
+      let modelRuntime: any;
+      let model: any;
+      if (resolved.mode === 'custom') {
+        // Custom LLM skips remote builtin catalog refresh; only the configured custom endpoint is contacted.
+        modelRuntime = await sdk.ModelRuntime.create({
+          authPath: `${cwd}/agent/auth.json`,
+          modelsPath: null,
+          allowModelNetwork: false,
+          refreshOnCreate: false,
+          signal,
+        });
+        registerCustomProvider(modelRuntime, resolved.provider, resolved.baseUrl, resolved.protocol, resolved.model);
+        await modelRuntime.setRuntimeApiKey(resolved.provider, resolved.apiKey, { signal });
+        model = modelRuntime.getModel(resolved.provider, resolved.model);
+      } else {
+        modelRuntime = await sdk.ModelRuntime.create({
+          authPath: `${cwd}/agent/auth.json`,
+          modelsPath: `${cwd}/agent/models.json`,
+          allowModelNetwork: false,
+          signal,
+        });
+        await modelRuntime.setRuntimeApiKey(resolved.provider, resolved.apiKey, { signal });
+        model = modelRuntime.getModel(resolved.provider, this.env.PI_MODEL?.trim() || resolved.model);
+      }
       if (!model) throw new HarnessError('MODEL_UNAVAILABLE', 'PI_PROVIDER / PI_MODEL is not in the pinned Pi model registry', 503);
       const settingsManager = sdk.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false, provider: { maxRetries: 0 } }, cacheWarming: 'off' });
       // Host-owned resources: absolutely no discovery of user/project extensions,
@@ -30,13 +197,16 @@ export class PiAdapter implements PlannerAdapter {
         getPrompts: () => ({ prompts: [], diagnostics: [] }),
         getThemes: () => ({ themes: [], diagnostics: [] }),
         getAgentsFiles: () => ({ agentsFiles: [] }),
-        getSystemPrompt: () => request.spec_version==="2.0"?buildPrompt(request):SYSTEM_PROMPT, getSystemPromptSource: () => undefined,
-        getAppendSystemPrompt: () => [], getAppendSystemPromptSources: () => [],
-        extendResources: () => {}, reload: async () => {},
+        getSystemPrompt: () => request.spec_version === '2.0' ? buildPrompt(request) : SYSTEM_PROMPT,
+        getSystemPromptSource: () => undefined,
+        getAppendSystemPrompt: () => [],
+        getAppendSystemPromptSources: () => [],
+        extendResources: () => {},
+        reload: async () => {},
       };
-      const domain = request.spec_version==="2.0"?await createV2Tools(request,signal):createDomainTools(request, signal);
+      const domain = request.spec_version === '2.0' ? await createV2Tools(request, signal) : createDomainTools(request, signal);
       const toolNames = domain.tools.map(tool => tool.name);
-      const stepLimit = request.spec_version==="2.0"?10:request.frozen_spec ? 9 : request.parent_evidence ? 6 : 5;
+      const stepLimit = request.spec_version === '2.0' ? 10 : request.frozen_spec ? 9 : request.parent_evidence ? 6 : 5;
       const { session, modelFallbackMessage } = await sdk.createAgentSession({
         cwd, agentDir: `${cwd}/agent`, model, modelRuntime,
         tools: toolNames, noTools: 'builtin',

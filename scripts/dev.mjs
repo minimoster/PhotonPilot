@@ -26,6 +26,7 @@ const env = {
   ...process.env,
   PHOTONPILOT_ADDR: process.env.PHOTONPILOT_ADDR || '127.0.0.1:8080',
   DATA_DIR: resolve(root, process.env.DATA_DIR || '.data/control-plane'),
+  PI_LLM_CONFIG_PATH: resolve(root, process.env.PI_LLM_CONFIG_PATH || '.data/llm-secret.json'),
   HARNESS_ADDR: process.env.HARNESS_ADDR || '127.0.0.1',
   HARNESS_PORT: process.env.HARNESS_PORT || '8090',
   HARNESS_URL: process.env.HARNESS_URL || 'http://127.0.0.1:8090',

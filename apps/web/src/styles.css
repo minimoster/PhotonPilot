@@ -402,7 +402,18 @@ kbd { display: inline-flex; align-items: center; justify-content: center; min-he
 .field textarea { resize: vertical; min-height: 70px; line-height: 1.7; }
 .field small { color: var(--subtle); font-size: 12px; line-height: 1.6; }
 input::placeholder, textarea::placeholder { color: var(--subtle); }
-.modal-actions { display: flex; justify-content: flex-end; align-items: center; gap: 9px; margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--line-soft); }
+.modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 9px; margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--line-soft); }
+.modal-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 18px; padding: 3px; border: 1px solid var(--line); border-radius: 6px; background: var(--input); }
+.modal-tabs > button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; padding: 5px 8px; border-radius: 4px; background: transparent; color: var(--muted); font-size: 12px; }
+.modal-tabs > button.active { background: var(--surface); color: var(--text); font-weight: 500; box-shadow: 0 1px 2px #0003; }
+.llm-status-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 5px; background: var(--input); }
+.llm-status-bar small { color: var(--subtle); font-size: 12px; }
+.llm-key-meta { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
+.llm-key-meta .text-button { display: inline-flex; align-items: center; gap: 4px; padding: 0; background: transparent; color: var(--accent); font-size: 12px; }
+.llm-key-warn { color: var(--warning); }
+.llm-probe-result { display: flex; align-items: flex-start; gap: 8px; margin: 10px 0; padding: 9px 11px; border: 1px solid var(--line); border-radius: 5px; font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.llm-probe-result.ok { border-color: color-mix(in srgb, var(--success) 40%, transparent); background: color-mix(in srgb, var(--success) 10%, transparent); color: var(--success); }
+.llm-probe-result.err { border-color: color-mix(in srgb, var(--danger) 40%, transparent); background: var(--danger-soft); color: var(--danger); }
 .notice { display: flex; align-items: flex-start; gap: 9px; padding: 12px; border: 1px solid var(--line); border-radius: 5px; color: var(--muted); background: var(--input); font-size: 12px; line-height: 1.8; }
 .notice > svg { margin-top: 2px; }
 .guide-content { color: var(--muted); font-size: 12px; line-height: 1.9; }
