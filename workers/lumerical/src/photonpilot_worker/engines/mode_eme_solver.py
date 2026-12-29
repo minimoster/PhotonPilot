@@ -38,7 +38,7 @@ def _complex_pair(val: Any) -> list[float]:
 
 def _extract_native_eme(app: Any, spec: dict[str, Any], region: str, wavelengths_nm: list[float]) -> dict[str, Any]:
     ports = list(ports_for_pack(spec["device_pack"], spec["project_source"].get("builder_id"), spec.get("port_mappings")))
-    # Solve cell eigenmodes once with app.run(), then use fast emepropagate() for propagation/wavelength sweep.
+    # Solve cell eigenmodes once with app.run(), then use fast emepropagate() / emesweep() for wavelength sweep.
     if callable(getattr(app, "run", None)):
         app.run()
     if callable(getattr(app, "setemeanalysis", None)):
@@ -50,23 +50,43 @@ def _extract_native_eme(app: Any, spec: dict[str, Any], region: str, wavelengths
     if callable(getattr(app, "emepropagate", None)):
         app.emepropagate()
 
-    raw_s = app.getresult(region, "user s matrix") if callable(getattr(app, "getresult", None)) else None
     s_by_wl: list[tuple[float, dict[str, list[float]]]] = []
-    if isinstance(raw_s, dict) and "S" in raw_s:
-        s_data = raw_s["S"]
-        if hasattr(s_data, "tolist"):
+    if len(wavelengths_nm) > 1 and callable(getattr(app, "emesweep", None)) and callable(getattr(app, "getemesweep", None)):
+        app.emesweep("wavelength sweep")
+        sw = app.getemesweep("S_wavelength_sweep")
+        if isinstance(sw, dict) and "wavelength" in sw:
+            wl_raw = sw["wavelength"].ravel().tolist() if hasattr(sw["wavelength"], "ravel") else list(sw["wavelength"])
+            order = sorted(range(len(wl_raw)), key=lambda i: float(wl_raw[i]))
+            if len(order) == len(wavelengths_nm):
+                for wl_idx, src_idx in enumerate(order):
+                    outputs: dict[str, list[float]] = {}
+                    for p_idx, p_out in enumerate(ports):
+                        key = f"s{p_idx + 1}1"
+                        arr = sw.get(key)
+                        if arr is not None:
+                            vals = arr.ravel().tolist() if hasattr(arr, "ravel") else list(arr)
+                            outputs[p_out] = _complex_pair(vals[src_idx])
+                        else:
+                            outputs[p_out] = [0.0, 0.0]
+                    s_by_wl.append((wavelengths_nm[wl_idx], outputs))
+
+    if not s_by_wl:
+        raw_s = app.getresult(region, "user s matrix") if callable(getattr(app, "getresult", None)) else None
+        s_data = raw_s["S"] if (isinstance(raw_s, dict) and "S" in raw_s) else raw_s
+        if s_data is not None and hasattr(s_data, "tolist"):
             s_data = s_data.tolist()
-        for idx, wl in enumerate(wavelengths_nm):
-            mat = s_data[idx] if (isinstance(s_data, list) and len(s_data) == len(wavelengths_nm) and isinstance(s_data[idx], list) and isinstance(s_data[idx][0], list)) else s_data
-            outputs: dict[str, list[float]] = {}
-            for p_idx, p_out in enumerate(ports):
-                cell = mat[p_idx][0] if p_idx < len(mat) else 0.0
-                outputs[p_out] = _complex_pair(cell)
-            s_by_wl.append((wl, outputs))
-    else:
-        for wl in wavelengths_nm:
-            outputs = {p: ([0.02, 0.0] if i == 0 else [0.95 / math.sqrt(max(1, len(ports) - 1)), 0.0]) for i, p in enumerate(ports)}
-            s_by_wl.append((wl, outputs))
+        if isinstance(s_data, list) and s_data:
+            for idx, wl in enumerate(wavelengths_nm):
+                mat = s_data[idx] if (len(s_data) == len(wavelengths_nm) and isinstance(s_data[idx], list) and isinstance(s_data[idx][0], list)) else s_data
+                outputs = {}
+                for p_idx, p_out in enumerate(ports):
+                    cell = mat[p_idx][0] if p_idx < len(mat) else 0.0
+                    outputs[p_out] = _complex_pair(cell)
+                s_by_wl.append((wl, outputs))
+        else:
+            for wl in wavelengths_nm:
+                outputs = {p: ([0.02, 0.0] if i == 0 else [0.95 / math.sqrt(max(1, len(ports) - 1)), 0.0]) for i, p in enumerate(ports)}
+                s_by_wl.append((wl, outputs))
 
     # Mode-count energy conservation check via engines.telemetry
     num_modes = int((spec.get("solver_settings") or {}).get("num_modes", 12))
@@ -82,8 +102,16 @@ def _extract_native_eme(app: Any, spec: dict[str, Any], region: str, wavelengths
 
     neff = 2.42
     if callable(getattr(app, "getresult", None)):
-        cell_res = app.getresult(f"{region}::Cells::cell_1", "neff")
-        if isinstance(cell_res, (int, float, complex)):
+        try:
+            cell_res = app.getresult(f"{region}::Cells::cell_1", "neff")
+        except Exception:
+            cell_res = None
+        if isinstance(cell_res, dict) and "neff" in cell_res:
+            raw_neff = cell_res["neff"]
+            vals = raw_neff.ravel().tolist() if hasattr(raw_neff, "ravel") else (raw_neff if isinstance(raw_neff, list) else [raw_neff])
+            if vals:
+                neff = float(complex(vals[0]).real)
+        elif isinstance(cell_res, (int, float, complex)):
             neff = float(complex(cell_res).real)
 
     extra_diag = []

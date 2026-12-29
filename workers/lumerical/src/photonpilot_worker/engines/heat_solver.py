@@ -306,12 +306,77 @@ def _to_1d_list(raw: Any, fallback_len: int, lo: float, hi: float) -> list[float
     return [lo + (hi - lo) * i / (fallback_len - 1) for i in range(fallback_len)]
 
 
+def _resample_fem_thermal(
+    thermal_res: dict[str, Any],
+    pitch_um: float,
+) -> dict[str, Any] | None:
+    """Resample unstructured DEVICE HEAT 2D FEM (x, z, T) mesh onto a regular Cartesian grid."""
+    if "connectivity" not in thermal_res or "T" not in thermal_res or "x" not in thermal_res or "z" not in thermal_res:
+        return None
+    import numpy as np
+    from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
+
+    xs = np.asarray(thermal_res["x"], dtype=float).ravel()
+    zs = np.asarray(thermal_res["z"], dtype=float).ravel()
+    ts = np.asarray(thermal_res["T"], dtype=float).ravel()
+    if xs.size < 3 or xs.size != zs.size or xs.size != ts.size:
+        return None
+    pts = np.column_stack([xs, zs])
+    lin = LinearNDInterpolator(pts, ts)
+    near = NearestNDInterpolator(pts, ts)
+
+    def sample(px: float, pz: float) -> float:
+        val = float(lin(px, pz))
+        if not math.isfinite(val):
+            val = float(near(px, pz))
+        return val
+
+    x_lo, x_hi = float(xs.min()), float(xs.max())
+    z_lo, z_hi = float(zs.min()), float(zs.max())
+    nx, ny = 41, 21
+    x_grid = np.linspace(x_lo, x_hi, nx)
+    z_grid = np.linspace(z_lo, z_hi, ny)
+    XX, ZZ = np.meshgrid(x_grid, z_grid)
+    TT = lin(XX, ZZ)
+    nan_mask = ~np.isfinite(TT)
+    if np.any(nan_mask):
+        TT[nan_mask] = near(XX[nan_mask], ZZ[nan_mask])
+
+    min_t = float(np.min(ts))
+    max_t = float(np.max(ts))
+    peak_idx = int(np.argmax(ts))
+    # Preserve exact FEM extrema on the regular .mat grid without introducing out-of-range spikes.
+    px_i = int(np.argmin(np.abs(x_grid - float(xs[peak_idx]))))
+    pz_j = int(np.argmin(np.abs(z_grid - float(zs[peak_idx]))))
+    TT = np.clip(TT, min_t, max_t)
+    TT[pz_j, px_i] = max_t
+
+    t_core = sample(0.5 * pitch_um * 1e-6, 0.0)
+    t_adj = sample(-0.5 * pitch_um * 1e-6, 0.0)
+    edge_tol = max(1e-8, 0.01 * (x_hi - x_lo))
+    edge_mask = (xs <= x_lo + edge_tol) | (xs >= x_hi - edge_tol)
+    edge_max = float(np.max(ts[edge_mask])) if np.any(edge_mask) else min_t
+
+    return {
+        "x_m": x_grid.tolist(),
+        "y_m": z_grid.tolist(),
+        "T_K": TT.tolist(),
+        "min_t_k": min_t,
+        "max_t_k": max_t,
+        "t_core_k": t_core,
+        "t_adj_k": t_adj,
+        "edge_max_k": edge_max,
+    }
+
+
 def _extract_native_heat(
     app: Any,
     spec: dict[str, Any],
     region: str,
     trial_values: dict[str, float],
     defaults: dict[str, float],
+    *,
+    project_path: Path | None = None,
 ) -> dict[str, Any]:
     if callable(getattr(app, "run", None)):
         app.run()
@@ -328,39 +393,71 @@ def _extract_native_heat(
     thermal_res: dict[str, Any] = {}
     status_res: dict[str, Any] = {}
     if callable(getattr(app, "getresult", None)):
-        raw = app.getresult(region, "thermal") or app.getresult("thermal_monitor", "temperature")
-        if isinstance(raw, dict):
-            thermal_res = raw
-        st = app.getresult(region, "status")
-        if isinstance(st, dict):
-            status_res = st
+        for obj_name, ds_name in ((f"{region}::thermal_monitor", "temperature"), (region, "thermal"), ("thermal_monitor", "temperature")):
+            try:
+                raw = app.getresult(obj_name, ds_name)
+            except Exception:
+                raw = None
+            if isinstance(raw, dict):
+                thermal_res = raw
+                break
+        try:
+            st = app.getresult(region, "status")
+            if isinstance(st, dict):
+                status_res = st
+        except Exception:
+            status_res = {}
 
-    t_k = _to_2d_list(thermal_res.get("T") or thermal_res.get("T_K"))
-    ny, nx = len(t_k), len(t_k[0])
-    x_m = _to_1d_list(thermal_res.get("x"), nx, -12e-6, 12e-6)
-    y_m = _to_1d_list(thermal_res.get("z") or thermal_res.get("y"), ny, -4e-6, 2e-6)
-
-    flat_t = [v for row in t_k for v in row]
-    tel = telemetry(
-        str(status_res.get("log", "")),
-        heat_residual=float(status_res.get("heat_residual", 1e-7)),
-        temperature_K=flat_t,
-    )
-    residual = float(tel.get("heat_residual", 1e-7))
+    log_text = str(status_res.get("log", ""))
     diverged = bool(status_res.get("diverged", False))
-    min_t_k = float(min(flat_t))
-    max_t_k = float(tel.get("peak_temperature_K", max(flat_t)))
-    ambient_k = float(thermal_res.get("ambient_k", min_t_k))
+    if not log_text and project_path is not None:
+        lp = project_path.parent / f"{project_path.stem}_p0.log"
+        if lp.is_file():
+            log_text = lp.read_text(encoding="utf-8", errors="ignore")
+            if "failed to converge" in log_text.lower():
+                diverged = True
 
-    # Allow native mock/extract hooks to supply explicit core temperatures or derive from grid.
-    if "delta_t_core_k" in thermal_res:
-        delta_t_core = float(thermal_res["delta_t_core_k"])
+    fem = _resample_fem_thermal(thermal_res, pitch)
+    if fem is not None:
+        t_k = fem["T_K"]
+        x_m = fem["x_m"]
+        y_m = fem["y_m"]
+        ny, nx = len(t_k), len(t_k[0])
+        min_t_k = fem["min_t_k"]
+        max_t_k = fem["max_t_k"]
+        ambient_k = float(thermal_res.get("ambient_k", min_t_k))
+        delta_t_core = max(0.0, fem["t_core_k"] - ambient_k)
+        delta_t_adj = max(0.0, fem["t_adj_k"] - ambient_k)
+        edge_rise = max(0.0, fem["edge_max_k"] - ambient_k)
+        tel = telemetry(log_text, heat_residual=float(status_res.get("heat_residual", 1e-7)), temperature_K=[min_t_k, max_t_k])
+        residual = float(tel.get("heat_residual", 1e-7))
     else:
-        delta_t_core = max(0.0, float(thermal_res.get("T_core_k", ambient_k + 0.55 * (max_t_k - ambient_k))) - ambient_k)
-    if "delta_t_adjacent_k" in thermal_res:
-        delta_t_adj = float(thermal_res["delta_t_adjacent_k"])
-    else:
-        delta_t_adj = max(0.0, float(thermal_res.get("T_adjacent_k", ambient_k + 0.02 * delta_t_core)) - ambient_k)
+        t_k = _to_2d_list(thermal_res.get("T") or thermal_res.get("T_K"))
+        ny, nx = len(t_k), len(t_k[0])
+        x_m = _to_1d_list(thermal_res.get("x"), nx, -12e-6, 12e-6)
+        y_m = _to_1d_list(thermal_res.get("z") or thermal_res.get("y"), ny, -4e-6, 2e-6)
+
+        flat_t = [v for row in t_k for v in row]
+        tel = telemetry(
+            log_text,
+            heat_residual=float(status_res.get("heat_residual", 1e-7)),
+            temperature_K=flat_t,
+        )
+        residual = float(tel.get("heat_residual", 1e-7))
+        min_t_k = float(min(flat_t))
+        max_t_k = float(tel.get("peak_temperature_K", max(flat_t)))
+        ambient_k = float(thermal_res.get("ambient_k", min_t_k))
+
+        # Allow native mock/extract hooks to supply explicit core temperatures or derive from grid.
+        if "delta_t_core_k" in thermal_res:
+            delta_t_core = float(thermal_res["delta_t_core_k"])
+        else:
+            delta_t_core = max(0.0, float(thermal_res.get("T_core_k", ambient_k + 0.55 * (max_t_k - ambient_k))) - ambient_k)
+        if "delta_t_adjacent_k" in thermal_res:
+            delta_t_adj = float(thermal_res["delta_t_adjacent_k"])
+        else:
+            delta_t_adj = max(0.0, float(thermal_res.get("T_adjacent_k", ambient_k + 0.02 * delta_t_core)) - ambient_k)
+        edge_rise = max(max(t_k[j][0] - ambient_k, t_k[j][-1] - ambient_k) for j in range(ny))
 
     r_th = float(thermal_res.get("r_th_k_per_mw", delta_t_core / max(power_mw, 1e-12)))
     diff_dt = delta_t_core - delta_t_adj
@@ -373,7 +470,6 @@ def _extract_native_heat(
         p_pi_mw = -1.0
 
     crosstalk_ratio = float(thermal_res.get("crosstalk_ratio", delta_t_adj / max(delta_t_core, 1e-12)))
-    edge_rise = max(max(t_k[j][0] - ambient_k, t_k[j][-1] - ambient_k) for j in range(ny))
     boundary_flux_ratio = float(
         thermal_res.get("boundary_flux_ratio", max(0.0, edge_rise) / max(max_t_k - ambient_k, 1e-12))
     )
@@ -575,7 +671,7 @@ class HeatSolverAdapter(RegisteredAdapter):
 
             def solve_one(app: Any, cid: str, kid: str) -> dict[str, Any]:
                 progress(f"Native DEVICE HEAT solve: {cid} ({kid})")
-                return _extract_native_heat(app, spec, region, vals_by_key[(cid, kid)], defaults)
+                return _extract_native_heat(app, spec, region, vals_by_key[(cid, kid)], defaults, project_path=project_path)
 
             raw = run_trials(
                 spec,

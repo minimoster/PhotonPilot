@@ -513,6 +513,27 @@ def _scalar(val: Any, default: float) -> float:
     return float(val)
 
 
+def _safe_getresult(app: Any, obj: str, dataset: str) -> Any:
+    if not callable(getattr(app, "getresult", None)):
+        return None
+    try:
+        return app.getresult(obj, dataset)
+    except Exception:
+        return None
+
+
+def _dataset_attr(res: Any, *preferred: str) -> Any:
+    if not isinstance(res, dict):
+        return res
+    for key in preferred:
+        if key in res:
+            return res[key]
+    attrs = (res.get("Lumerical_dataset") or {}).get("attributes") or []
+    if attrs and attrs[0] in res:
+        return res[attrs[0]]
+    return None
+
+
 def _extract_native_interconnect(
     app: Any,
     spec: dict[str, Any],
@@ -534,31 +555,40 @@ def _extract_native_interconnect(
     diverged = False
 
     if callable(getattr(app, "getresult", None)):
-        tr = app.getresult(region, "input 1/mode 1/transmission") or app.getresult(region, "S")
-        gd = app.getresult(region, "input 1/mode 1/group delay")
-        fsr_r = app.getresult(region, "input 1/mode 1/free spectral range")
-        q_r = app.getresult(region, "input 1/mode 1/quality factor")
-        bw_r = app.getresult(region, "input 1/mode 1/3dB bandwidth")
-        st = app.getresult(region, "status")
+        tr = _safe_getresult(app, region, "input 1/mode 1/transmission") or _safe_getresult(app, region, "S")
+        gd = _safe_getresult(app, region, "input 1/mode 1/group delay")
+        fsr_r = _safe_getresult(app, region, "input 1/mode 1/free spectral range") or _safe_getresult(app, region, "input 1/mode 1/peak/free spectral range")
+        q_r = _safe_getresult(app, region, "input 1/mode 1/quality factor") or _safe_getresult(app, region, "input 1/mode 1/peak/quality factor")
+        bw_r = _safe_getresult(app, region, "input 1/mode 1/3dB bandwidth") or _safe_getresult(app, region, "input 1/mode 1/peak/bandwidth")
+        st = _safe_getresult(app, region, "status")
         if isinstance(st, dict):
             residual = float(st.get("residual", residual))
             diverged = bool(st.get("diverged", False))
         if fsr_r is not None:
-            raw_fsr = _scalar(fsr_r.get("free spectral range") if isinstance(fsr_r, dict) else fsr_r, fsr_nm * 1e-9)
-            fsr_nm = raw_fsr * 1e9 if raw_fsr < 1e-3 else raw_fsr
+            raw_fsr = _scalar(_dataset_attr(fsr_r, "free spectral range"), fsr_nm * 1e-9)
+            if math.isfinite(raw_fsr) and raw_fsr > 0:
+                fsr_nm = raw_fsr * 1e9 if raw_fsr < 1e-3 else raw_fsr
         if q_r is not None:
-            q_factor = _scalar(q_r.get("quality factor") if isinstance(q_r, dict) else q_r, q_factor)
+            raw_q = _scalar(_dataset_attr(q_r, "quality factor"), q_factor)
+            if math.isfinite(raw_q) and raw_q > 0:
+                q_factor = raw_q
         if bw_r is not None:
-            raw_bw = _scalar(bw_r.get("3dB bandwidth") if isinstance(bw_r, dict) else bw_r, bw_3db_nm * 1e-9)
-            bw_3db_nm = raw_bw * 1e9 if raw_bw < 1e-3 else raw_bw
+            raw_bw = _scalar(_dataset_attr(bw_r, "3dB bandwidth", "bandwidth"), bw_3db_nm * 1e-9)
+            if math.isfinite(raw_bw) and raw_bw > 0:
+                bw_3db_nm = raw_bw * 1e9 if raw_bw < 1e-3 else raw_bw
         if gd is not None:
-            raw_gd = _scalar(gd.get("group delay") if isinstance(gd, dict) else gd, gd_ps * 1e-12)
-            gd_ps = abs(raw_gd) * 1e12 if abs(raw_gd) < 1e-6 else abs(raw_gd)
+            raw_gd = _scalar(_dataset_attr(gd, "group delay", "TE group delay (s)", "TE0 group delay (s)"), gd_ps * 1e-12)
+            if math.isfinite(raw_gd):
+                gd_ps = abs(raw_gd) * 1e12 if abs(raw_gd) < 1e-6 else abs(raw_gd)
 
-        if isinstance(tr, dict) and "transmission" in tr:
-            arr = tr["transmission"]
-            if hasattr(arr, "tolist"):
-                arr = arr.tolist()
+        tr_arr = _dataset_attr(tr, "transmission", "TE0 transmission", "TE transmission")
+        if tr_arr is not None:
+            arr = tr_arr.ravel().tolist() if hasattr(tr_arr, "ravel") else (tr_arr.tolist() if hasattr(tr_arr, "tolist") else list(tr_arr))
+            if isinstance(tr, dict) and "wavelength" in tr:
+                wls_raw = tr["wavelength"].ravel().tolist() if hasattr(tr["wavelength"], "ravel") else list(tr["wavelength"])
+                if len(wls_raw) == len(arr) and len(wls_raw) > 1 and float(wls_raw[0]) > float(wls_raw[-1]):
+                    order = sorted(range(len(wls_raw)), key=lambda i: float(wls_raw[i]))
+                    arr = [arr[i] for i in order]
             pows: list[float] = []
             for idx, wl in enumerate(wavelengths_nm):
                 val = complex(arr[idx] if idx < len(arr) else arr[-1])

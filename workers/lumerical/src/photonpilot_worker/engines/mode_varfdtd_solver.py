@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +41,29 @@ def _complex_pair(val: Any) -> list[float]:
     return [float(c.real), float(c.imag)]
 
 
-def _extract_native_varfdtd(app: Any, spec: dict[str, Any], region: str, wavelengths_nm: list[float]) -> dict[str, Any]:
+def _read_solver_log(project_path: Path | None) -> tuple[str, float | None, float | None]:
+    """Read Lumerical *_p0.log next to project_path for real auto-shutoff and elapsed simulation time."""
+    if project_path is None:
+        return "", None, None
+    log_path = project_path.parent / f"{project_path.stem}_p0.log"
+    if not log_path.is_file():
+        return "", None, None
+    text = log_path.read_text(encoding="utf-8", errors="ignore")
+    shutoffs = re.findall(r"Auto Shutoff:\s*([0-9eE.+\-]+)", text)
+    shutoff = float(shutoffs[-1]) if shutoffs else None
+    m_time = re.search(r"Completed\s+\d+\s+iterations,\s+or\s+([0-9eE.+\-]+)s\s+of\s+Simulation\s+Time", text)
+    elapsed_fs = float(m_time.group(1)) * 1e15 if m_time else None
+    return text, shutoff, elapsed_fs
+
+
+def _extract_native_varfdtd(
+    app: Any,
+    spec: dict[str, Any],
+    region: str,
+    wavelengths_nm: list[float],
+    *,
+    project_path: Path | None = None,
+) -> dict[str, Any]:
     ports = list(ports_for_pack(spec["device_pack"], spec["project_source"].get("builder_id"), spec.get("port_mappings")))
     if callable(getattr(app, "run", None)):
         app.run()
@@ -48,16 +71,38 @@ def _extract_native_varfdtd(app: Any, spec: dict[str, Any], region: str, wavelen
     settings = spec.get("solver_settings") or {}
     shutoff_min = float(settings.get("auto_shutoff_min", 1e-5))
     sim_time_fs = float(settings.get("simulation_time_fs", 1000.0))
+    if "simulation_time_fs" not in settings and callable(getattr(app, "getnamed", None)):
+        try:
+            actual_t = float(app.getnamed(region, "simulation time")) * 1e15
+            if math.isfinite(actual_t) and actual_t > 0:
+                sim_time_fs = actual_t
+        except Exception:
+            pass
 
     shutoff_level = shutoff_min * 0.5
     elapsed_fs = sim_time_fs * 0.4
+    diverged = False
     log_text = ""
     if callable(getattr(app, "getresult", None)):
-        st = app.getresult(region, "status")
+        try:
+            st = app.getresult(region, "status")
+        except Exception:
+            st = None
         if isinstance(st, dict):
             shutoff_level = float(st.get("auto_shutoff_level", shutoff_level))
             elapsed_fs = float(st.get("elapsed_simulation_time_fs", elapsed_fs))
+            diverged = bool(st.get("diverged", False))
             log_text = str(st.get("log", ""))
+        elif isinstance(st, (int, float)):
+            if int(st) == 3:
+                diverged = True
+            ltext, lshut, lelapsed = _read_solver_log(project_path)
+            if ltext:
+                log_text = ltext
+            if lshut is not None:
+                shutoff_level = lshut
+            if lelapsed is not None:
+                elapsed_fs = lelapsed
 
     tel = telemetry(
         log_text,
@@ -69,16 +114,33 @@ def _extract_native_varfdtd(app: Any, spec: dict[str, Any], region: str, wavelen
     truncated = bool(tel.get("truncated", False))
     actual_shutoff = float(tel.get("auto_shutoff_level", shutoff_level))
 
-    # Extract complex spectral S-parameters per port
+    # Extract complex spectral S-parameters per port (ports group on mock or exp_<p> expansion monitors on real varFDTD).
     port_s: dict[str, list[list[float]]] = {}
     if callable(getattr(app, "getresult", None)):
-        for p in ports:
-            res = app.getresult(f"{region}::ports::{p}", "S")
+        for idx_p, p in enumerate(ports):
+            res = None
+            try:
+                res = app.getresult(f"{region}::ports::{p}", "S")
+            except Exception:
+                res = None
             if isinstance(res, dict) and "S" in res:
                 arr = res["S"]
                 if hasattr(arr, "tolist"):
                     arr = arr.tolist()
                 port_s[p] = [_complex_pair(arr[i] if i < len(arr) else arr[-1]) for i in range(len(wavelengths_nm))]
+                continue
+            try:
+                exp = app.getresult(f"exp_{p}", "expansion for port")
+            except Exception:
+                exp = None
+            if isinstance(exp, dict) and ("a" in exp or "b" in exp):
+                field = "b" if idx_p == 0 else "a"
+                raw_vals = exp[field].ravel().tolist() if hasattr(exp[field], "ravel") else list(exp[field])
+                if "lambda" in exp:
+                    lam = exp["lambda"].ravel().tolist() if hasattr(exp["lambda"], "ravel") else list(exp["lambda"])
+                    order = sorted(range(len(lam)), key=lambda i: float(lam[i]))
+                    raw_vals = [raw_vals[i] for i in order]
+                port_s[p] = [_complex_pair(raw_vals[i] if i < len(raw_vals) else raw_vals[-1]) for i in range(len(wavelengths_nm))]
 
     s_by_wl: list[tuple[float, dict[str, list[float]]]] = []
     for idx, wl in enumerate(wavelengths_nm):
@@ -114,9 +176,9 @@ def _extract_native_varfdtd(app: Any, spec: dict[str, Any], region: str, wavelen
         },
         "fde_metrics": {"neff": 2.42},
         "solver_telemetry": {
-            "status": "not_converged" if truncated else ("converged" if actual_shutoff <= THERMAL["residual_limit"] else "not_converged"),
+            "status": "diverged" if diverged else ("not_converged" if truncated else ("converged" if actual_shutoff <= THERMAL["residual_limit"] else "not_converged")),
             "residual": actual_shutoff,
-            "diverged": False,
+            "diverged": diverged,
         },
         "extra_diagnosis": extra_diag,
     }
@@ -170,7 +232,7 @@ class ModeVarFDTDSolverAdapter(RegisteredAdapter):
 
             def solve_one(app: Any, cid: str, kid: str) -> dict[str, Any]:
                 progress(f"Native MODE varFDTD solve: {cid} ({kid})")
-                return _extract_native_varfdtd(app, spec, region, wls)
+                return _extract_native_varfdtd(app, spec, region, wls, project_path=project_path)
 
             raw = run_trials(
                 spec,

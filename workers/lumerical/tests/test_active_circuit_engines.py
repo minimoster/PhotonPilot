@@ -203,7 +203,7 @@ def _heat_spec(
     if heater_power_mw is not None:
         params.append({
             "name": "heater_power_mw",
-            "target_object": "HEAT::boundary_conditions::heater_power",
+            "target_object": "HEAT::heater_power",
             "property": "total power",
             "unit": "mW",
             "bounds": [0.5, 200.0],
