@@ -1303,6 +1303,87 @@ class PairingContractAndStatsTest(unittest.TestCase):
                     nat_spec, work_dir=self.root / f"r3_h1_{tag}", upstream_files={"mmi_1x2_mode_eme": sp}
                 )
 
+    def test_r4_h1_native_ona_checks_consistency_across_coexisting_transmission_attrs(self):
+        from photonpilot_worker.engines import InterconnectSolverAdapter, write_sparam
+        from test_v261_native_regressions import _make_api
+
+        wls = (1545.0, 1550.0, 1555.0)
+        sp = self.root / "r4_h1.sparam"
+        write_sparam(
+            sp,
+            [
+                {
+                    "candidate_id": "baseline",
+                    "corner_id": "nominal",
+                    "wavelength_nm": wl,
+                    "port_in": "p1",
+                    "outputs": {"p1": [0.01, 0.0], "p2": [0.68, 0.0], "p3": [0.68, 0.0]},
+                }
+                for wl in wls
+            ],
+            ports=["p1", "p2", "p3"],
+        )
+        sp_sha = sha256(sp.read_bytes()).hexdigest()
+
+        def _circuit_spec(band_nm=None):
+            spec = case_spec(next(c for c in SUITE if c.name == "circuit"), licensed=True)
+            spec["wavelength_nm"] = dict(start=1545.0, stop=1555.0, points=3)
+            spec["upstream_artifacts"] = [dict(role="sparam_compact_model", asset_id="mmi_1x2_mode_eme", sha256=sp_sha)]
+            goal = dict(id="il_goal", metric="IL_max_db", threshold=3.0, comparator="lte")
+            if band_nm is not None:
+                goal["band_nm"] = list(band_nm)
+            spec["goals_v2"] = [goal]
+            return spec
+
+        # 1) Consistent TE0 transmission and generic transmission coexist -> passes with 20 dB IL.
+        consistent_tr = {
+            "wavelength_nm": list(wls),
+            "TE0 transmission": [0.95 + 0j, 0.1 + 0j, 0.1 + 0j],
+            "transmission": [0.95 + 0j, 0.1 + 0j, 0.1 + 0j],
+            "Lumerical_dataset": {"attributes": ["transmission", "TE0 transmission"]},
+        }
+        res_full = InterconnectSolverAdapter(api=_make_api(icp_tr=consistent_tr)).run(
+            _circuit_spec(), work_dir=self.root / "r4_h1_ok_full", upstream_files={"mmi_1x2_mode_eme": sp}
+        )
+        self.assertAlmostEqual(res_full["candidate_results"][0]["metrics_map"]["IL_max_db"], 20.0, places=5)
+        self.assertFalse(res_full["candidate_results"][0]["goal_verdicts"]["il_goal"])
+        res_band = InterconnectSolverAdapter(api=_make_api(icp_tr=consistent_tr)).run(
+            _circuit_spec(band_nm=[1550.0, 1555.0]),
+            work_dir=self.root / "r4_h1_ok_band",
+            upstream_files={"mmi_1x2_mode_eme": sp},
+        )
+        self.assertAlmostEqual(res_band["candidate_results"][0]["metrics_map"]["IL_max_db"], 20.0, places=5)
+        self.assertFalse(res_band["candidate_results"][0]["goal_verdicts"]["il_goal"])
+
+        # 2) Conflicting TE0 transmission (20 dB) vs generic transmission (0.45 dB) -> fails closed full-band and sub-band.
+        conflict_generic = {
+            "wavelength_nm": list(wls),
+            "TE0 transmission": [0.95 + 0j, 0.1 + 0j, 0.1 + 0j],
+            "transmission": [0.95 + 0j, 0.95 + 0j, 0.95 + 0j],
+            "Lumerical_dataset": {"attributes": ["transmission", "TE0 transmission"]},
+        }
+        for tag, band in (("full", None), ("subband", [1550.0, 1555.0])):
+            with self.subTest(case=f"conflict_generic_{tag}"), self.assertRaisesRegex(
+                ValueError, "Conflicting INTERCONNECT ONA transmission attributes"
+            ):
+                InterconnectSolverAdapter(api=_make_api(icp_tr=conflict_generic)).run(
+                    _circuit_spec(band_nm=band),
+                    work_dir=self.root / f"r4_h1_cg_{tag}",
+                    upstream_files={"mmi_1x2_mode_eme": sp},
+                )
+
+        # 3) Conflicting TE0 transmission vs TE transmission -> fails closed.
+        conflict_te = {
+            "wavelength_nm": list(wls),
+            "TE0 transmission": [0.95 + 0j, 0.1 + 0j, 0.1 + 0j],
+            "TE transmission": [0.95 + 0j, 0.95 + 0j, 0.95 + 0j],
+            "Lumerical_dataset": {"attributes": ["TE0 transmission", "TE transmission"]},
+        }
+        with self.assertRaisesRegex(ValueError, "Conflicting INTERCONNECT ONA transmission attributes"):
+            InterconnectSolverAdapter(api=_make_api(icp_tr=conflict_te)).run(
+                _circuit_spec(), work_dir=self.root / "r4_h1_cte", upstream_files={"mmi_1x2_mode_eme": sp}
+            )
+
     def test_r3_h2_require_open_source_rejects_candidate_commercial_markers(self):
         try:
             deps()

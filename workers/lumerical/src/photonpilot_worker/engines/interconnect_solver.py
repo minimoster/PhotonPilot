@@ -727,6 +727,9 @@ def _safe_getresult(app: Any, obj: str, dataset: str) -> Any:
         return None
 
 
+_ONA_TRANSMISSION_ATTRS = ("transmission", "TE0 transmission", "TE transmission")
+
+
 def _dataset_attr(res: Any, *preferred: str) -> Any:
     if not isinstance(res, dict):
         return res
@@ -734,6 +737,33 @@ def _dataset_attr(res: Any, *preferred: str) -> Any:
         if key in res:
             return res[key]
     return None
+
+
+def _parse_ona_transmission(raw_val: Any, expected_len: int, attr_name: str) -> list[complex]:
+    if raw_val is None or isinstance(raw_val, (str, bytes, dict, bool)):
+        raise ValueError(f"INTERCONNECT ONA invalid transmission attribute '{attr_name}'")
+    try:
+        arr = raw_val.ravel().tolist() if hasattr(raw_val, "ravel") else (
+            raw_val.tolist() if hasattr(raw_val, "tolist") else list(raw_val)
+        )
+    except TypeError as exc:
+        raise ValueError(f"INTERCONNECT ONA invalid transmission attribute '{attr_name}'") from exc
+    if len(arr) != expected_len:
+        raise ValueError(
+            f"INTERCONNECT ONA transmission length mismatch for '{attr_name}' ({len(arr)} != {expected_len})"
+        )
+    parsed: list[complex] = []
+    for item in arr:
+        if isinstance(item, bool):
+            raise ValueError(f"INTERCONNECT ONA invalid boolean value in '{attr_name}'")
+        try:
+            val = complex(item)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"INTERCONNECT ONA invalid complex amplitude in '{attr_name}'") from exc
+        if not (math.isfinite(val.real) and math.isfinite(val.imag)):
+            raise ValueError(f"INTERCONNECT ONA returned non-finite transmission amplitude in '{attr_name}'")
+        parsed.append(val)
+    return parsed
 
 
 def _extract_native_interconnect(
@@ -790,19 +820,27 @@ def _extract_native_interconnect(
 
     if isinstance(tr, dict):
         # Fail closed if ONA dataset declares a conflicting non-TE0 mode attribute (e.g. TM1 transmission).
-        declared_attrs = (tr.get("Lumerical_dataset") or {}).get("attributes") or ()
+        ds_meta = tr.get("Lumerical_dataset")
+        declared_attrs = (ds_meta.get("attributes") or ()) if isinstance(ds_meta, dict) else ()
         for attr_name in (*declared_attrs, *(k for k in tr if isinstance(k, str) and "transmission" in k.lower())):
             if isinstance(attr_name, str) and re.search(r"(?<![A-Za-z0-9])(TM\d*|TE[1-9]\d*)(?![A-Za-z0-9])", attr_name, re.I):
                 raise ValueError(
                     f"INTERCONNECT ONA returned unsupported non-TE0 mode attribute '{attr_name}'; expected fundamental TE0 transmission"
                 )
-    tr_arr = _dataset_attr(tr, "transmission", "TE0 transmission", "TE transmission")
-    if tr_arr is None:
-        raise ValueError("Incomplete INTERCONNECT ONA transmission evidence: missing verified TE0/TE transmission attribute")
-    arr = tr_arr.ravel().tolist() if hasattr(tr_arr, "ravel") else (tr_arr.tolist() if hasattr(tr_arr, "tolist") else list(tr_arr))
-    if len(arr) != len(wavelengths_nm):
-        raise ValueError(f"INTERCONNECT ONA transmission length mismatch ({len(arr)} != {len(wavelengths_nm)})")
-    if isinstance(tr, dict):
+        present = [(k, tr[k]) for k in _ONA_TRANSMISSION_ATTRS if k in tr]
+        if not present:
+            raise ValueError("Incomplete INTERCONNECT ONA transmission evidence: missing verified TE0/TE transmission attribute")
+        parsed = [(k, _parse_ona_transmission(v, len(wavelengths_nm), k)) for k, v in present]
+        for i in range(len(parsed)):
+            name_a, vals_a = parsed[i]
+            for j in range(i + 1, len(parsed)):
+                name_b, vals_b = parsed[j]
+                for idx, (a, b) in enumerate(zip(vals_a, vals_b)):
+                    if abs(a - b) > 1e-9 + 1e-6 * max(abs(a), abs(b)):
+                        raise ValueError(
+                            f"Conflicting INTERCONNECT ONA transmission attributes '{name_a}' vs '{name_b}' at index {idx}"
+                        )
+        arr = parsed[0][1]
         order = validate_wavelength_axis(
             tr,
             wavelengths_nm,
@@ -811,16 +849,18 @@ def _extract_native_interconnect(
         )
         if order is not None:
             arr = [arr[i] for i in order]
-    elif len(wavelengths_nm) > 1:
-        raise ValueError("INTERCONNECT ONA: missing wavelength axis")
+    else:
+        if tr is None:
+            raise ValueError("Incomplete INTERCONNECT ONA transmission evidence: missing verified TE0/TE transmission attribute")
+        arr = _parse_ona_transmission(tr, len(wavelengths_nm), "transmission")
+        if len(wavelengths_nm) > 1:
+            raise ValueError("INTERCONNECT ONA: missing wavelength axis")
 
     # Record only the observed ONA channel without fabricating unobserved ports or normalizing away passivity violations.
     out_port = ports[1] if len(ports) >= 2 else ports[0]
     pows: list[float] = []
     for idx, wl in enumerate(wavelengths_nm):
-        val = complex(arr[idx])
-        if not (math.isfinite(val.real) and math.isfinite(val.imag)):
-            raise ValueError("INTERCONNECT ONA returned non-finite transmission amplitude")
+        val = arr[idx]
         s_by_wl.append((wl, {out_port: [float(val.real), float(val.imag)]}))
         pows.append(max(1e-12, val.real * val.real + val.imag * val.imag))
     il_db = -10.0 * math.log10(min(pows))
