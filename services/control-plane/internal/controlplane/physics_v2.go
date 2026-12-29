@@ -324,13 +324,15 @@ func ValidateResultV2(r Result, s Spec) error {
 		return fmt.Errorf("invalid universal result envelope")
 	}
 	tier := effectiveTier(s)
-	provenance, status := "analytic-demo", "demo_only"
-	if s.ExecutionMode == "lumerical" {
-		provenance, status = "lumerical", "needs_review"
-	} else if tier == "L1_fast_physics" {
-		provenance, status = "open-numerical", "needs_review"
+	id, err := resolveBackend(s)
+	if err != nil {
+		return err
 	}
-	if r.Provenance != provenance || r.ValidationStatus != status || r.FidelityTier != "" && r.FidelityTier != tier || r.EstimatedUnitCost != 0 && r.EstimatedUnitCost != tierCost(tier) {
+	cap := pdk.Backends[id]
+	if (r.BackendID != "" || s.SolverBackend != "") && (r.BackendID != id || r.FidelityTier != tier) {
+		return fmt.Errorf("invalid result backend or tier")
+	}
+	if r.Provenance != cap.Provenance || r.ValidationStatus != cap.Status || r.FidelityTier != "" && r.FidelityTier != tier || r.EstimatedUnitCost != 0 && r.EstimatedUnitCost != tierCost(tier) {
 		return fmt.Errorf("invalid result provenance or cost")
 	}
 	type trial struct{ candidate, corner string }

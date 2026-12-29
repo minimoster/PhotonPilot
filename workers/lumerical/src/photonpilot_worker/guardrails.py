@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 import math
+import re
 from pathlib import Path
 from time import monotonic
 
@@ -161,6 +162,30 @@ def diagnosis(code, message, *, attempt=1, violations=None, elapsed_s=0):
                                 recommended_action=action, violations=clipped_violations))
 
 
+class UnsupportedBackend(ValueError):
+    pass
+
+
+def backend_key(spec):
+    """Resolve without importing any plugin, probing a license or rewriting the spec."""
+    engine = spec["engine"]
+    native = spec["execution_mode"] == "lumerical"
+    tier = spec.get("fidelity_tier", "L2_high_fidelity_lumerical" if native else "L0_analytic")
+    source = spec.get("project_source") or {}
+    stack = source.get("stack_id", "soi_220nm")
+    matches = [
+        key for key, cap in CATALOG["solver_backends"].items()
+        if (key == spec["solver_backend"] if "solver_backend" in spec else cap["default"])
+        and cap["enabled"] and tier == cap["tier"]
+        and engine in cap["engines"] and stack in cap["stacks"]
+        and (stack not in cap.get("uploaded_only_stacks", ()) or source.get("mode") == "uploaded_asset")
+    ]
+    if (len(matches) != 1 or spec["execution_mode"] not in ("demo", "lumerical")
+            or native != (tier == "L2_high_fidelity_lumerical")):
+        raise UnsupportedBackend("GUARDRAIL_REJECTED: unsupported solver_backend, engine, tier, mode or stack")
+    return engine, tier, matches[0]
+
+
 def violation(spec):
     source = spec["project_source"]
     stack_id = source.get("stack_id") or "soi_220nm"
@@ -195,8 +220,14 @@ def violation(spec):
         value = limits[key]
         if (value > base if key.startswith("max_") else value < base):
             return "PDK relaxation"
-    if spec.get("fidelity_tier") == "L1_fast_physics" and stack_id != "soi_220nm":
-        return "L1_fast_physics supports only soi_220nm stack"
+    try:
+        backend_key(spec)
+    except UnsupportedBackend as exc:
+        return str(exc)
+    if "fidelity_tier" in spec:
+        from .solvers.base import TIERS
+        if spec["max_trials"] * TIERS[spec["fidelity_tier"]] > spec["max_cost_units"]:
+            return "Insufficient max_cost_units"
     if limits["min_wavelength_nm"] > limits["max_wavelength_nm"]:
         return "PDK band"
     band = spec.get("wavelength_nm")
@@ -255,7 +286,8 @@ def preflight_guardrails(spec):
     start = monotonic()
     try:
         validator = Draft202012Validator(contract("experiment.v2.schema.json"))
-        if not validator.is_valid(spec):
+        if not validator.is_valid(spec) or ("solver_backend" in spec and not re.fullmatch(
+                validator.schema["properties"]["solver_backend"]["pattern"], spec["solver_backend"])):
             raise ValueError("Invalid schema")
         json.dumps(spec, allow_nan=False)
         band = spec.get("wavelength_nm")
@@ -289,4 +321,5 @@ def preflight_guardrails(spec):
                         raise ValueError("Trial outside declared bounds")
     except (ValueError, KeyError, TypeError, OverflowError):
         return diagnosis("SCHEMA_ERROR", "Invalid experiment or PDK", elapsed_s=monotonic() - start)
-    return dict(status="ok", elapsed_s=monotonic() - start)
+    _, tier, backend_id = backend_key(spec)
+    return dict(status="ok", elapsed_s=monotonic() - start, backend_id=backend_id, fidelity_tier=tier)

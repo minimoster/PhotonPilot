@@ -90,6 +90,28 @@ function mergeAndValidateCustomStack(base, cs) {
   return { material: merged };
 }
 
+export function resolveBackend(s) {
+  const native = s.execution_mode === 'lumerical';
+  const tier = s.fidelity_tier === undefined ? (native ? 'L2_high_fidelity_lumerical' : 'L0_analytic') : s.fidelity_tier;
+  if (!experiment.properties.execution_mode.enum.includes(s.execution_mode) ||
+      !experiment.properties.fidelity_tier.enum.includes(tier) ||
+      !experiment.properties.engine.enum.includes(s.engine)) return schema;
+  const id = s.solver_backend;
+  if (id !== undefined &&
+      (typeof id !== 'string' || !/^[a-z][a-z0-9_]{0,63}$/.test(id))) return schema;
+  const source = s.project_source ?? {};
+  const stack = source.stack_id === undefined ? 'soi_220nm' : source.stack_id;
+  if (!experiment.properties.project_source.properties.stack_id.enum.includes(stack)) return schema;
+  const matches = Object.entries(catalog.solver_backends).filter(([key, entry]) =>
+    (id === undefined ? entry.default : key === id) && entry.enabled &&
+    entry.tier === tier && entry.engines.includes(s.engine) && entry.stacks.includes(stack) &&
+    (!entry.uploaded_only_stacks?.includes(stack) || source.mode === 'uploaded_asset'));
+  if (matches.length !== 1 || native !== (tier === 'L2_high_fidelity_lumerical')) {
+    return reject('Unsupported solver_backend, engine, tier, mode or stack');
+  }
+  return { backend_id: matches[0][0], fidelity_tier: tier };
+}
+
 // Shared browser and harness rules. Structural errors are handled by each caller too.
 export function preflight(s) {
   const source = s?.project_source;
@@ -123,8 +145,14 @@ export function preflight(s) {
     l = pdk;
   }
 
-  if (s.fidelity_tier === 'L1_fast_physics' && stackId !== 'soi_220nm') {
-    return reject('L1_fast_physics supports only soi_220nm stack');
+  if ((s.fidelity_tier === undefined) !== (s.max_cost_units === undefined)) return schema;
+  const issue = resolveBackend(s);
+  if (issue.code) return issue;
+  const cap = s.max_cost_units;
+  if (cap !== undefined) {
+    if (!Number.isInteger(cap) || cap < 1 || cap > 1000000) return schema;
+    const rate = { L0_analytic: 1, L1_fast_physics: 10, L2_high_fidelity_lumerical: 100 }[issue.fidelity_tier];
+    if (s.max_trials * rate > cap) return reject('Insufficient max_cost_units for fidelity tier');
   }
 
   const w = s.wavelength_nm;

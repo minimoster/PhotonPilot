@@ -7,7 +7,7 @@ from typing import Any
 
 from ..device_packs import evaluate_surrogate, ports_for_pack
 from ..guardrails import THERMAL
-from ..physics_gates_v2 import effective_tier, tier_cost
+from ..solvers.registry import RegisteredAdapter
 from .passive_common import (
     build_v2_result,
     prepare_native_project,
@@ -232,22 +232,16 @@ def _extract_native_fdtd(app: Any, spec: dict[str, Any], region: str, wavelength
     }
 
 
-class FDTDSolverAdapter:
+class FDTDSolverAdapter(RegisteredAdapter):
     """Universal v2 2D/3D FDTD adapter with S-matrix extraction, loss budget, and .sparam export."""
 
     engine = "fdtd"
 
-    def __init__(self, spec: dict[str, Any] | None = None, *, api: Any = None, approved: dict[str, tuple[str, str, str]] | None = None):
-        self.api = api
-        self.approved = approved
-        tier = effective_tier(spec) if spec else "L2_high_fidelity_lumerical"
-        self.fidelity_tier = tier
-        self.estimated_unit_cost = tier_cost(tier)
-
-    def run(
+    def _solve(
         self,
         spec: dict[str, Any],
         *,
+        dispatch,
         progress=lambda _msg: None,
         delay: float = 0.0,
         source: Path | None = None,
@@ -257,15 +251,9 @@ class FDTDSolverAdapter:
         cancelled=lambda: False,
         emit_sparam: bool = True,
     ) -> dict[str, Any]:
-        if spec.get("engine") != self.engine:
-            raise ValueError(f"FDTDSolverAdapter cannot run engine '{spec.get('engine')}'")
         wls = wavelength_grid(spec)
-        tier = effective_tier(spec)
-        self.fidelity_tier = tier
-        self.estimated_unit_cost = tier_cost(tier)
 
-        if spec["execution_mode"] == "demo":
-            use_l1 = tier == "L1_fast_physics"
+        def offline(use_l1: bool):
             tuples, nominals = resolve_trial_tuples(spec)
             trial_outputs = []
             for idx, (cid, kid, vals) in enumerate(tuples, 1):
@@ -287,33 +275,36 @@ class FDTDSolverAdapter:
                 emit_sparam=emit_sparam,
             )
 
-        if work_dir is None:
-            raise ValueError("work_dir is required for native fdtd execution")
-        use_api = api if api is not None else self.api
-        mapping = resolve_approved_mapping(spec, approved if approved is not None else self.approved)
-        project_path, region = prepare_native_project(spec, source, Path(work_dir), api=use_api)
+        def native():
+            if work_dir is None:
+                raise ValueError("work_dir is required for native fdtd execution")
+            use_api = api if api is not None else self.api
+            mapping = resolve_approved_mapping(spec, approved if approved is not None else self.approved)
+            project_path, region = prepare_native_project(spec, source, Path(work_dir), api=use_api)
 
-        def solve_one(app: Any, cid: str, kid: str) -> dict[str, Any]:
-            progress(f"Native FDTD solve: {cid} ({kid})")
-            return _extract_native_fdtd(app, spec, region, wls)
+            def solve_one(app: Any, cid: str, kid: str) -> dict[str, Any]:
+                progress(f"Native FDTD solve: {cid} ({kid})")
+                return _extract_native_fdtd(app, spec, region, wls)
 
-        raw = run_trials(
-            spec,
-            project_path,
-            Path(work_dir),
-            approved=mapping,
-            region=region,
-            solve=solve_one,
-            api=use_api,
-            cancelled=cancelled,
-        )
-        tuples, _ = resolve_trial_tuples(spec)
-        trial_outputs = [(cid, kid, data) for (cid, kid, _), data in zip(tuples, raw)]
-        return build_v2_result(
-            spec,
-            solver_adapter="fdtd_lumerical",
-            trial_outputs=trial_outputs,
-            assumptions=_NATIVE_ASSUMPTIONS,
-            work_dir=work_dir,
-            emit_sparam=emit_sparam,
-        )
+            raw = run_trials(
+                spec,
+                project_path,
+                Path(work_dir),
+                approved=mapping,
+                region=region,
+                solve=solve_one,
+                api=use_api,
+                cancelled=cancelled,
+            )
+            tuples, _ = resolve_trial_tuples(spec)
+            trial_outputs = [(cid, kid, data) for (cid, kid, _), data in zip(tuples, raw)]
+            return build_v2_result(
+                spec,
+                solver_adapter="fdtd_lumerical",
+                trial_outputs=trial_outputs,
+                assumptions=_NATIVE_ASSUMPTIONS,
+                work_dir=work_dir,
+                emit_sparam=emit_sparam,
+            )
+
+        return dispatch(offline, native)

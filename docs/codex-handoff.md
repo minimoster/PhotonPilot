@@ -162,3 +162,12 @@ Upgraded `apps/web` to full `Spec v2.0` / `Result v2.0` support while preserving
 ### 2×2 MMI archive replay
 
 Offline C1 readback used stored source settings and mode labels. The 77 and 86 replays selected TE0 columns by archive convention. Direct source readback and the inferred normalization factor remain unverified for those columns. The P2 replay has no paired native T evidence. Live API readback, solver execution and physical convergence remain unverified. Existing historical metrics have not been rewritten.
+
+### P2a-1 offline backend and calibration handoff
+
+See [the backend and M6 contract](implementation-contract.md#p2a-1--universal-v2-backend-contract).
+The offline suite exercises the six engine paths and both artifact chains.
+The mock MODE comparison and Job Object callbacks provide software coverage only.
+P2a-2 still needs authorized isolated workstation execution, versioned raw
+evidence, actual mesh readback, physical convergence review and independent
+process-tree and license observations. Keep the resulting private files outside Git.

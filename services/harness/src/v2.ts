@@ -129,7 +129,7 @@ export async function createV2Tools(r: PlanRequest, signal: AbortSignal) {
         }));
     }
     else
-        tools.push(tool('propose_experiment', 'Submit complete v2 proposal as {summary: string, spec: SpecV2}; validated strictly against contract and PDK guardrails', Type.Object({ summary: text, spec: Type.Unsafe(v2Schema) }, closed), a => submit(a.spec, a.summary)));
+        tools.push(tool('propose_experiment', 'Submit {summary: string, spec: SpecV2}. Choose an enabled pdk.solver_backends entry matching engine, tier and stack or omit solver_backend for its default.', Type.Object({ summary: text, spec: Type.Unsafe(v2Schema) }, closed), a => submit(a.spec, a.summary)));
     return { tools, corrections, result: () => {
         if (corrections.terminal) throw corrections.terminal;
         return accepted ?? reject('No accepted v2 proposal');

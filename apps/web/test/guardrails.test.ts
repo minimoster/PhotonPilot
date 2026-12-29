@@ -102,3 +102,35 @@ test('draft uses the Class C fixtures and the same PDK limits',()=>{
   thin.project_source.pdk.stack.core_material='   ';
   assert.match(validate(thin).errors.join(' '),/SCHEMA_ERROR/);
 });
+
+test('solver_backend is optional, stack-aware and never silently replaced', () => {
+  const cases = JSON.parse(readFileSync(new URL('../../../benchmarks/photonbench_mini/class_c.json',import.meta.url),'utf8'));
+  const spec = structuredClone(cases.pml);
+  delete spec.solver_settings;
+  const validate = () => validateSpecV2Draft(spec, spec, {max_trials: 1, timeout_seconds: 300, max_cost_units: 100});
+  const rejects = (pattern: RegExp) => assert.match(validate().errors.join(' '), pattern);
+  spec.solver_backend = undefined;
+  assert.deepEqual(validate().errors, []);
+  spec.solver_backend = 'l0_analytic\n';
+  rejects(/SCHEMA_ERROR/);
+  spec.solver_backend = 'l1_scipy_fdms';
+  spec.fidelity_tier = 'L1_fast_physics';
+  delete spec.max_cost_units;
+  rejects(/SCHEMA_ERROR/);
+  spec.max_cost_units = 9;
+  rejects(/GUARDRAIL_REJECTED/);
+  spec.max_cost_units = 10;
+  spec.solver_backend = 'l1_scipy_fdms';
+  assert.deepEqual(validate().errors, []);
+  spec.project_source.stack_id = 'sin_400nm';
+  rejects(/GUARDRAIL_REJECTED/);
+  spec.project_source.stack_id = 'soi_220nm';
+  for (const id of ['l1_femwell', 'l1_scipy_fvm', 'l2_lumerical_native', 'unknown', 'l0_analytic']) {
+    spec.solver_backend = id;
+    rejects(/GUARDRAIL_REJECTED/);
+  }
+  for (const id of [null, '', 0, 'BAD']) {
+    spec.solver_backend = id;
+    rejects(/SCHEMA_ERROR/);
+  }
+});

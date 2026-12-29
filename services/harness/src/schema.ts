@@ -170,6 +170,7 @@ export function validateV2(value:unknown,r:PlanRequest,parent=false):SpecV2{
  const s=value as SpecV2 & {wavelength_nm?:{start:number;stop:number;points:number}};
  function invalid():never{throw new HarnessError('INVALID_PLAN','Invalid v2 schema, bounds, budget or asset scope')}
  if(!Check(v2Schema,value))throw new PlanningFailure(report('SCHEMA_ERROR','Invalid v2 schema'));
+ // Shared preflight also checks the spec cost cap before applying the run budget.
  const issue=preflight(s);
  if(issue)throw new PlanningFailure(report(issue.code,issue.message));
  const w=s.wavelength_nm;

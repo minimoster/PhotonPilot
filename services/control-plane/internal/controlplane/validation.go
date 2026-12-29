@@ -47,7 +47,7 @@ func ValidateSpec(s Spec, b Budget) error {
 	if err := validateCost(s, b); err != nil {
 		return err
 	}
-	if s.Engine != "" || s.ProjectSource != nil || s.DevicePack != "" || s.Parameters != nil || s.Candidates != nil || s.Corners != nil || s.GoalsV2 != nil || s.UpstreamArtifacts != nil || s.PortMappings != nil || s.SolverSettings != nil {
+	if s.SolverBackend != "" || s.Engine != "" || s.ProjectSource != nil || s.DevicePack != "" || s.Parameters != nil || s.Candidates != nil || s.Corners != nil || s.GoalsV2 != nil || s.UpstreamArtifacts != nil || s.PortMappings != nil || s.SolverSettings != nil {
 		return fmt.Errorf("v2 fields on v1 plan")
 	}
 	if s.Version != "1.0" || s.Template != "mzi-width-sweep" {

@@ -48,6 +48,11 @@
       "minItems": 0,
       "maxItems": 32
     },
+    "solver_backend": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$",
+      "maxLength": 64
+    },
     "fidelity_tier": {
       "enum": [
         "L0_analytic",
@@ -617,6 +622,10 @@
       "minItems": 1,
       "maxItems": 16
     }
+  },
+  "dependentRequired": {
+    "fidelity_tier": ["max_cost_units"],
+    "max_cost_units": ["fidelity_tier"]
   },
   "allOf": [
     {

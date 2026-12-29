@@ -181,6 +181,7 @@ type Spec struct {
 	SourceAssetID     string          `json:"source_asset_id,omitempty"`
 	Assumptions       []string        `json:"assumptions,omitempty"`
 	FidelityTier      string          `json:"fidelity_tier,omitempty"`
+	SolverBackend     BackendID       `json:"solver_backend,omitempty"`
 	MaxCostUnits      int             `json:"max_cost_units,omitempty"`
 }
 type Point struct {
@@ -231,6 +232,7 @@ type Result struct {
 	Diagnosis         []string          `json:"diagnosis,omitempty"`
 	ModeData          []ModeEvidence    `json:"mode_data,omitempty"`
 	FidelityTier      string            `json:"fidelity_tier,omitempty"`
+	BackendID         BackendID         `json:"backend_id,omitempty"`
 	EstimatedUnitCost int               `json:"estimated_unit_cost,omitempty"`
 	SolverAdapter     string            `json:"solver_adapter,omitempty"`
 	Assumptions       []string          `json:"model_assumptions,omitempty"`

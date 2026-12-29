@@ -113,6 +113,7 @@
         "dispersion",
         "corners",
         "l1",
+        "solver_backends",
         "packs",
         "param_aliases",
         "pack_param_aliases",
@@ -125,6 +126,86 @@
       "properties": {
         "version": {
           "const": "1"
+        },
+        "solver_backends": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "required": [
+              "tier",
+              "engines",
+              "stacks",
+              "enabled",
+              "default",
+              "provenance",
+              "validation_status"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "uploaded_only_stacks": {
+                "type": "array",
+                "uniqueItems": true,
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "tier": {
+                "enum": [
+                  "L0_analytic",
+                  "L1_fast_physics",
+                  "L2_high_fidelity_lumerical"
+                ]
+              },
+              "engines": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "enum": [
+                    "fdtd",
+                    "mode_fde",
+                    "mode_eme",
+                    "mode_varfdtd",
+                    "interconnect",
+                    "heat"
+                  ]
+                }
+              },
+              "stacks": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "enum": [
+                    "soi_220nm",
+                    "sin_400nm",
+                    "custom"
+                  ]
+                }
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "default": {
+                "type": "boolean"
+              },
+              "provenance": {
+                "enum": [
+                  "analytic-demo",
+                  "open-numerical",
+                  "lumerical"
+                ]
+              },
+              "validation_status": {
+                "enum": [
+                  "demo_only",
+                  "needs_review"
+                ]
+              }
+            }
+          }
         },
         "stacks": {
           "type": "object",

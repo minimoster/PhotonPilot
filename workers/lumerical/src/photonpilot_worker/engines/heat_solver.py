@@ -19,7 +19,8 @@ from ..device_packs import (
     get_pack,
 )
 from ..device_packs.builders_active import build_heat_project
-from ..physics_gates_v2 import effective_tier, expected_provenance_status, tier_cost
+from ..solvers.registry import RegisteredAdapter
+from ..physics_gates_v2 import expected_provenance_status
 from .passive_common import resolve_approved_mapping, resolve_trial_tuples
 from .runner import run_trials
 from .session import ENGINES, session
@@ -77,6 +78,7 @@ def _solve_2d_fvm_demo(
     stack_id: str,
     dn_dt_override: float | None = None,
     ambient_k: float = AMBIENT_K,
+    thermal_margin_um: float = 0.0,
 ) -> dict[str, Any]:
     """Deterministic 2D cell-centred FVM steady-state thermal solve (NumPy direct or pure-Python SOR fallback).
 
@@ -104,7 +106,7 @@ def _solve_2d_fvm_demo(
     eff_heater_w = min(heater_width_um, waveguide_width_um + 1.2) if is_doped else heater_width_um
     dn_dt = float(dn_dt_override) if dn_dt_override is not None else DN_DT_BY_STACK.get(stack_id, DN_DT_BY_STACK["custom"])
 
-    margin = THERMAL["demo_margin_um"] + trench_width_um
+    margin = max(THERMAL["demo_margin_um"], thermal_margin_um) + trench_width_um
     if eff_heater_w / 2 > min(margin, pitch_um - waveguide_width_um / 2):
         raise ValueError("heater_width_um extends outside the domain or into the adjacent waveguide")
     clearance = max(0.5 * waveguide_width_um, 0.5 * eff_heater_w) + 0.45
@@ -456,22 +458,16 @@ _HEAT_METRIC_ALIASES = {
 }
 
 
-class HeatSolverAdapter:
+class HeatSolverAdapter(RegisteredAdapter):
     """Universal v2 HEAT adapter supporting native DEVICE (.ldev), L1 SciPy FVM, and offline demo FVM."""
 
     engine = "heat"
 
-    def __init__(self, spec: dict[str, Any] | None = None, *, api: Any = None, approved: dict[str, tuple[str, str, str]] | None = None):
-        self.api = api
-        self.approved = approved
-        tier = effective_tier(spec) if spec else "L2_high_fidelity_lumerical"
-        self.fidelity_tier = tier
-        self.estimated_unit_cost = tier_cost(tier)
-
-    def run(
+    def _solve(
         self,
         spec: dict[str, Any],
         *,
+        dispatch,
         progress=lambda _msg: None,
         delay: float = 0.0,
         source: Path | None = None,
@@ -481,11 +477,6 @@ class HeatSolverAdapter:
         cancelled=lambda: False,
         emit_mat: bool = True,
     ) -> dict[str, Any]:
-        if spec.get("engine") != self.engine:
-            raise ValueError(f"HeatSolverAdapter cannot run engine '{spec.get('engine')}'")
-        tier = effective_tier(spec)
-        self.fidelity_tier = tier
-        self.estimated_unit_cost = tier_cost(tier)
         provenance, validation_status = expected_provenance_status(spec)
         pack_id = spec["device_pack"]
         pack = get_pack(pack_id)
@@ -504,13 +495,11 @@ class HeatSolverAdapter:
             defaults["trench_width_um"] = 2.5
 
         tuples, _ = resolve_trial_tuples(spec)
-        trial_outputs: list[tuple[str, str, dict[str, Any]]] = []
 
-        if spec["execution_mode"] == "demo":
-            use_l1 = tier == "L1_fast_physics"
+        def offline(use_l1: bool):
+            trial_outputs = []
+            margin = spec.get("solver_settings", {}).get("thermal_margin_um", 0.0)
             if use_l1:
-                if stack_id != "soi_220nm":
-                    raise ValueError("GUARDRAIL_REJECTED: L1_fast_physics supports only soi_220nm stack")
                 from ..solvers.l1_fdms import thermal as l1_thermal
                 solver_adapter = "l1-fdms-tmm"
                 assumptions = _L1_ASSUMPTIONS
@@ -542,6 +531,7 @@ class HeatSolverAdapter:
                             heater_power_mw=power_mw,
                             dn_dt=float(stack["dn_dt"]),
                             return_field=True,
+                            thermal_margin_um=margin,
                         )
                     )
                     data["crosstalk_pct"] = 100.0 * data["crosstalk_ratio"]
@@ -562,9 +552,12 @@ class HeatSolverAdapter:
                         builder_id=builder_id,
                         stack_id=stack_id,
                         dn_dt_override=float(stack["dn_dt"]),
+                        thermal_margin_um=margin,
                     )
                 trial_outputs.append((cid, kid, data))
-        else:
+            return trial_outputs, solver_adapter, assumptions
+
+        def native():
             if work_dir is None:
                 raise ValueError("work_dir is required for native heat execution")
             use_api = api if api is not None else self.api
@@ -597,6 +590,9 @@ class HeatSolverAdapter:
             trial_outputs = [(cid, kid, data) for (cid, kid, _), data in zip(tuples, raw)]
             solver_adapter = "heat_lumerical"
             assumptions = _NATIVE_ASSUMPTIONS
+            return trial_outputs, solver_adapter, assumptions
+
+        trial_outputs, solver_adapter, assumptions = dispatch(offline, native)
 
         candidate_results: list[dict[str, Any]] = []
         diagnosis: list[str] = []
@@ -689,10 +685,13 @@ class HeatSolverAdapter:
                     "orientation": "2D_y_normal_cross_section",
                     "length_unit": "m",
                     "temperature_unit": "K",
+                    "domain_ok": all_domain_ok,
                     "fixed_drive_mw": float(mdata["heater_power_mw"]),
                     "candidate_id": mcid,
                     "corner_id": mkid,
                     "provenance": provenance,
+                    "backend_id": self.backend_id,
+                    "fidelity_tier": self.fidelity_tier,
                     "validation_status": validation_status,
                     "engine": "heat",
                     "device_pack": pack_id,
@@ -723,7 +722,7 @@ class HeatSolverAdapter:
             "schema_version": "2.0",
             "provenance": provenance,
             "validation_status": validation_status,
-            "fidelity_tier": tier,
+            "fidelity_tier": self.fidelity_tier,
             "estimated_unit_cost": self.estimated_unit_cost,
             "solver_adapter": solver_adapter,
             "summary": f"heat ({pack_id}): {passing}/{len(candidate_results)} trials pass numeric goals. {label}",

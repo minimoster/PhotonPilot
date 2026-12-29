@@ -1,12 +1,13 @@
 """Universal v2 physics gate evaluator with exact parity to Go reviewPhysicsV2."""
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import json
 import math
 import re
 from typing import Any
-from .guardrails import THERMAL, max_temp_cap_k
+from .guardrails import THERMAL, backend_key, max_temp_cap_k
 
 RUBRIC_V2 = "universal-gates-v2"
 GATE_IDS_V2 = (
@@ -163,7 +164,11 @@ def validate_result_v2(result: dict[str, Any], spec: dict[str, Any]) -> None:
 
     tier = effective_tier(spec)
     provenance, status = expected_provenance_status(spec)
+    backend_id = backend_key(spec)[2]
     rep_tier = result.get("fidelity_tier") or ""
+    if ("solver_backend" in spec or "backend_id" in result) and (
+            result.get("backend_id") != backend_id or rep_tier != tier):
+        raise ValueError("invalid result backend or tier")
     rep_cost = result.get("estimated_unit_cost") or 0
     if (
         result.get("provenance") != provenance
@@ -419,3 +424,14 @@ def attach_evidence_v2(
         "verdict": verdict,
     }
     return result
+
+
+def verify_execution_evidence(spec: dict, result: dict, *, source_sha256: str = "") -> dict:
+    """Check the original worker digest before using any recalculated gate status."""
+    original = result.get("evidence_bundle") or {}
+    if original.get("rubric_version") != RUBRIC_V2 or not original.get("artifact_sha256"):
+        raise ValueError("Missing worker execution evidence")
+    verified = attach_evidence_v2(spec, deepcopy(result), source_sha256)
+    if original["artifact_sha256"] != verified["evidence_bundle"]["artifact_sha256"]:
+        raise ValueError("Spec or result differs from worker execution evidence")
+    return verified

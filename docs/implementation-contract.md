@@ -252,9 +252,12 @@ index and slope. Group index is the local linear estimate n - lambda dn/dlambda.
 Corner arrays describe reference offsets, never additional automatic trials.
 These are engineering defaults, not calibrated foundry rules.
 
-New optional `solver_settings` fields are declarations for preflight only:
+These optional `solver_settings` fields are checked at preflight:
 `mesh_nm`, `ppw`, `pml_um`, `boundary_um`, `thermal_margin_um`, `delta_k`.
-They do not set native properties or prove actual solver resolution. For a
+The offline HEAT kernels also use `thermal_margin_um` as a lower bound on the
+lateral domain margin before adding trench width. Omission preserves each
+kernel's default. These fields do not set native properties or prove actual
+solver resolution. For a
 declared optical mesh, step times reference core index times requested (or
 minimum) points per wavelength must fit the shortest wavelength. Check
 mesh_accuracy independently. Enforce passive fraction and loss goal feasibility
@@ -285,3 +288,116 @@ within a planning session, including malformed submissions. The third failure
 latches human_review, stops further proposals and yields no queued plan.
 No retry loop launches a solver. Run `photonpilot-cli bench --suite class_c`
 for the separate REJECT_AND_REPLAN fixtures shared by all four layers.
+
+## P2a-1 · Universal v2 backend contract
+
+`solver_backend` is an optional lowercase ID matching `^[a-z][a-z0-9_]{0,63}$`.
+Omission keeps the original spec unchanged. Resolve the tier first (demo defaults
+to L0, lumerical to L2), then require exactly one enabled default in
+`pdk-guardrails.v1.json#solver_backends` matching engine, tier and stack. Explicit
+IDs must match the same constraints. A backend never changes the authorized mode,
+trial count or tier budget. Explicit `fidelity_tier` and `max_cost_units` must
+be supplied together. A missing companion field returns SCHEMA_ERROR. Allow
+at least 1, 10 or 100 units per trial for L0, L1 or L2 respectively, within
+the authorized run budget. Empty strings and null are invalid dispatch IDs,
+tiers and stack IDs. JavaScript undefined is treated as omission for the backend.
+
+| ID | Mode and tier | Engines | Stacks | Provenance and validation |
+| --- | --- | --- | --- | --- |
+| `l0_analytic` | demo, L0_analytic | all six | SOI, SiN, custom | analytic-demo / demo_only |
+| `l1_scipy_fdms` | demo, L1_fast_physics | fdtd, mode_fde, mode_eme, mode_varfdtd, interconnect | soi_220nm | open-numerical / needs_review |
+| `l1_scipy_fvm` | demo, L1_fast_physics | heat | soi_220nm | open-numerical / needs_review |
+| `l2_lumerical_native` | lumerical, L2_high_fidelity_lumerical | all six | SOI, SiN, custom only for approved uploads | lumerical / needs_review |
+
+L1 uses scalar modal or thermal kernels within the existing engine models.
+Selecting the fdtd engine at L1 does not perform a full-wave FDTD solve.
+Native uploads retain the approved mapping and units. The isolated worker
+normalizes other aliases and units on a copy. Result v2 now records
+`backend_id` and `fidelity_tier` alongside `solver_adapter`, `provenance` and
+`validation_status`. The worker writes backend and tier into .mat and .sparam
+metadata. Go and Python reject conflicting evidence and require the ID and tier
+for explicit selections. Historical implicit results may omit the ID.
+
+Malformed IDs return SCHEMA_ERROR. Unknown, disabled or incompatible choices
+return GUARDRAIL_REJECTED. CLI and MCP `preflight_guardrails` resolve capabilities
+without opening a host. Runtime availability is checked separately. An enabled
+but unregistered backend, missing SciPy or unavailable native Python API raises
+DependencyMissing. No other backend is attempted. L1 reservations
+`l1_sax_jax`, `l1_femwell`, and `l1_pymeep` are disabled.
+
+To add a plugin, declare the reviewed capability in the catalog with
+`default: false`, enable it in a coordinated deployment and call
+`solvers.registry.register(id, runner)` from trusted worker code. The runner
+accepts `(adapter, spec, **options)`, checks dependencies before solving and
+returns a v2 result matching the declared tier and trust labels. Registration
+creates one (engine, tier, id) entry per supported engine. No spec selects a
+module or executable. Native builder approval remains a separate check.
+
+## PhotonBench reference pairing and M6 rehearsal
+
+In an editable checkout with the worker physics extras, use new directories
+outside the checkout. These commands never start a commercial solver.
+
+```sh
+python -m photonpilot_worker.cli bench --suite m6_offline --out-dir /external/m6-demo
+python -m photonpilot_worker.cli bench --suite paired --reference /external/m6-demo/reference.json --out-dir /external/m6-pairs
+```
+
+`benchmarks/photonbench_mini/m6_workstation.py` schedules both MMI variants
+(EME and FDTD), strip FDE, HEAT → FDE via .mat, 1×2 EME → INTERCONNECT via
+.sparam and planar varFDTD. Each FDTD case runs at mesh_accuracy 2 and 3.
+The table stores absolute differences. Offline models ignore the mesh setting,
+so equal values establish no convergence. The offline archive is
+`offline_reference`, analytic-demo / demo_only. Each upstream artifact is
+stored beside reference.json as `<sha256>.mat` or `<sha256>.sparam`.
+M6 requests a 16 µm lateral HEAT margin. The suite checks the worker gates,
+the exported domain flag and the map's peak before handing off the field.
+FDE requires a positive upstream `domain_ok` and compliance with the receiving
+temperature cap. A failed or missing upstream flag cannot become a pass.
+
+The external JSON interchange format is `photonbench-reference-v1`. Required
+fields are `format`, `reference_source`, `provenance`, `validation_status` and
+a nonempty `cases` object keyed by case name. Each value carries the full
+`spec`, v2 `result` with backend and tier, finite nonnegative `elapsed_s` and
+optional `actual_cost` with numeric `amount` and `unit`. Offline references use
+L0 or an L2 adapter fixture explicitly marked `mock_session: true` on the case.
+Mock evidence remains analytic-demo / demo_only in comparisons. Only a
+`licensed_lumerical_l2` archive may supply commercial references. It requires
+`workstation_run_id`, `solver_version`, lumerical / needs_review and matching
+L2 records with the engine's exact `<engine>_lumerical` adapter, no mock flag
+and no synthetic declarations. These are operator declarations. Independent
+verification of the workstation evidence is still required.
+
+`l2_reference.paired_report(path, backends=...)` accepts optional L1 IDs by
+engine. Only the L1 side executes. The comparator binds candidate and corner IDs
+and hashes every spec field except execution_mode, fidelity_tier, solver_backend
+and max_cost_units. It verifies artifact digests and recomputes v2 gates.
+Each record requires the original Python worker `evidence_bundle.artifact_sha256`
+binding the complete execution spec and result. Include the record's
+`source_sha256` if used when attaching evidence. The Go report digest uses a
+different encoding. Regenerate older offline fixtures that lack the worker
+bundle. The digest detects inconsistent records and does not authenticate the
+operator. Calibration rejects physically invalid records and missing or
+contradictory raw evidence. Fundamental mode index and peak temperature use
+the single-trial mode table and thermal extrema. MMI loss and MZI switch
+insertion loss are recomputed from the corresponding S columns on the approved
+wavelength grid, sorting descending acquisitions first. Other goals require
+their own evidence verifiers before inclusion.
+`photonbench-pairs-v1` includes reference file and spec hashes, elapsed seconds,
+estimated tier units, separately reported actual costs (null when absent),
+both solver adapter IDs, physics status, absolute errors and relative errors divided by absolute reference
+(null at zero). MMI metrics use matched P1 modal samples, summing P2/P3 for 1×2
+or P3/P4 for 2×2 before taking the minimum and −10 log10 of that power.
+Peak ΔT uses the catalog ambient. No interpolation or native-T substitution.
+
+P2a-2 integration uses `run_suite(output, licensed=True, authorized=True,
+runner=..., workstation_run_id=..., solver_version=..., hooks=...)` in trusted
+workstation code. Missing authorization or runner raises DependencyMissing.
+The injected runner receives the spec and keyword arguments `work_dir` and
+`upstream_files`, writes artifacts to work_dir/artifacts and returns the case
+record above. Licensed output is refused inside Git worktrees.
+`JobHooks` binds an owned Windows Job Object ID to independent process-count,
+license-in-use and terminate-job callbacks. Observe an active job holding a
+license first, terminate once, then require two zero-process and released-license
+observations. Missing hooks record `not_run`. Offline hooks have scope `stub`.
+There is no native launcher, license client or process-kill CLI in P2a-1.

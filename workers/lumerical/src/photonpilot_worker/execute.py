@@ -56,6 +56,8 @@ def main() -> int:
             run_kwargs["emit_sparam"] = True
         exec_spec = normalize_spec_for_execution(spec) if v2 else spec
         result = adapter.run(exec_spec, **run_kwargs)
+        if v2 and result.get("backend_id") != report["backend_id"]:
+            raise ValueError("Executed backend differs from preflight")
         result["fidelity_tier"] = adapter.fidelity_tier
         result["estimated_unit_cost"] = adapter.estimated_unit_cost
         source_sha = ""

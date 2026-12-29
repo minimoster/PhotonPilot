@@ -79,6 +79,7 @@ def thermal(
     heater_power_mw=None,
     dn_dt=SOI["dn_dt"],
     return_field=False,
+    thermal_margin_um=0.,
 ):
     np,sp,sl=deps()
     if not L1["eim_min_width_um"]<=width<=L1["eim_max_width_um"] or not 1<=length<=10000 or not pitch>max(width,3):raise ValueError("invalid thermal geometry")
@@ -87,9 +88,11 @@ def thermal(
         raise ValueError("invalid heater or trench geometry")
     # Cell-centred finite volume: bottom y=-4 um at T=0, top/side
     # adiabatic (no face flux). Source integrates to 1 W/m of heater.
-    margin=LIMITS["min_thermal_margin_um"]+max(0.,trench_width)
+    margin=max(LIMITS["min_thermal_margin_um"],thermal_margin_um)+max(0.,trench_width)
     y_top=max(2.,cladding_thickness+1.)
     nx=math.ceil((pitch+2*margin)/step);ny=math.ceil((y_top+L1["thermal_bottom_um"])/step)
+    # Guard the sparse solve before allocating a user-declared domain.
+    if nx*ny > 1000000:raise ValueError("Thermal mesh exceeds cell budget")
     dx=(pitch+2*margin)/nx;dy=(y_top+L1["thermal_bottom_um"])/ny
     xs=-pitch/2-margin+(np.arange(nx)+.5)*dx
     ys=-L1["thermal_bottom_um"]+(np.arange(ny)+.5)*dy

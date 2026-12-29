@@ -63,8 +63,13 @@ def dispatch(name,args,root):
         validate_result_v2(args["result"],args["spec"])
         return {"gates":evaluate_v2(**args)}
     if name=="read_simulation_contract":
-        return {"template":"mzi-width-sweep","drive_policy":"fixed_nominal","desired_port":"P3","input_mode":"TE0","gates":list(IDS),"solver_launch":False}
+        from .guardrails import CATALOG
+        return {"solver_backends": CATALOG["solver_backends"], "template":"mzi-width-sweep","drive_policy":"fixed_nominal","desired_port":"P3","input_mode":"TE0","gates":list(IDS),"solver_launch":False}
     if name=="suggest_next_candidates":return suggest(**args)
+    if name == "preflight_check" and isinstance(args["spec"], dict) and args["spec"].get("version") == "2.0":
+        if set(args) != {"spec"}:
+            raise ValueError("v2 preflight accepts only the declared spec")
+        return preflight(args["spec"])
     spec=strict_spec(args["spec"])
     if name=="preflight_check":
         if spec["execution_mode"]=="demo":return preflight(spec,args.get("mapping"),args.get("source"))
