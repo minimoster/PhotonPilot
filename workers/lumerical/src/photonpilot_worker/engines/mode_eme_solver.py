@@ -6,12 +6,15 @@ from pathlib import Path
 from typing import Any
 
 from ..device_packs import evaluate_surrogate, ports_for_pack
+from ..device_packs.builders_passive import sync_passive_mmi_geometry
+from ..guardrails import THERMAL
 from ..solvers.registry import RegisteredAdapter
 from .passive_common import (
     build_v2_result,
     prepare_native_project,
     resolve_approved_mapping,
     resolve_trial_tuples,
+    validate_wavelength_axis,
     wavelength_grid,
 )
 from .runner import run_trials
@@ -26,6 +29,7 @@ _L1_ASSUMPTIONS = [
 ]
 _NATIVE_ASSUMPTIONS = [
     "Lumerical MODE EME eigenmode expansion with fast emepropagate() sweep; requires cell/mode-count convergence review.",
+    "Parameterized EME sets energy conservation to 'make passive'; inspect eme_energy_deficit and verify mode-count convergence before sign-off.",
 ]
 
 
@@ -38,7 +42,7 @@ def _complex_pair(val: Any) -> list[float]:
 
 def _extract_native_eme(app: Any, spec: dict[str, Any], region: str, wavelengths_nm: list[float]) -> dict[str, Any]:
     ports = list(ports_for_pack(spec["device_pack"], spec["project_source"].get("builder_id"), spec.get("port_mappings")))
-    # Solve cell eigenmodes once with app.run(), then use fast emepropagate() for propagation/wavelength sweep.
+    # Solve cell eigenmodes once with app.run(), then use fast emepropagate() / emesweep() for wavelength sweep.
     if callable(getattr(app, "run", None)):
         app.run()
     if callable(getattr(app, "setemeanalysis", None)):
@@ -50,23 +54,75 @@ def _extract_native_eme(app: Any, spec: dict[str, Any], region: str, wavelengths
     if callable(getattr(app, "emepropagate", None)):
         app.emepropagate()
 
-    raw_s = app.getresult(region, "user s matrix") if callable(getattr(app, "getresult", None)) else None
     s_by_wl: list[tuple[float, dict[str, list[float]]]] = []
-    if isinstance(raw_s, dict) and "S" in raw_s:
-        s_data = raw_s["S"]
-        if hasattr(s_data, "tolist"):
-            s_data = s_data.tolist()
-        for idx, wl in enumerate(wavelengths_nm):
-            mat = s_data[idx] if (isinstance(s_data, list) and len(s_data) == len(wavelengths_nm) and isinstance(s_data[idx], list) and isinstance(s_data[idx][0], list)) else s_data
-            outputs: dict[str, list[float]] = {}
-            for p_idx, p_out in enumerate(ports):
-                cell = mat[p_idx][0] if p_idx < len(mat) else 0.0
-                outputs[p_out] = _complex_pair(cell)
-            s_by_wl.append((wl, outputs))
+    if len(wavelengths_nm) > 1 and callable(getattr(app, "emesweep", None)) and callable(getattr(app, "getemesweep", None)):
+        app.emesweep("wavelength sweep")
+        sw = app.getemesweep("S_wavelength_sweep")
+        if not isinstance(sw, dict):
+            raise ValueError("Incomplete EME wavelength sweep evidence")
+        order = validate_wavelength_axis(sw, wavelengths_nm, "EME wavelength sweep", require_axis=True)
+        assert order is not None
+        port_series: dict[str, list[Any]] = {}
+        for p_idx, p_out in enumerate(ports):
+            key = f"s{p_idx + 1}1"
+            arr = sw.get(key)
+            if arr is None:
+                raise ValueError(f"Incomplete EME port evidence: missing {key}")
+            vals = arr.ravel().tolist() if hasattr(arr, "ravel") else list(arr)
+            if len(vals) != len(wavelengths_nm):
+                raise ValueError(f"Incomplete EME port evidence: {key} length mismatch")
+            port_series[p_out] = vals
+        for wl_idx, src_idx in enumerate(order):
+            s_by_wl.append((wavelengths_nm[wl_idx], {p_out: _complex_pair(port_series[p_out][src_idx]) for p_out in ports}))
     else:
-        for wl in wavelengths_nm:
-            outputs = {p: ([0.02, 0.0] if i == 0 else [0.95 / math.sqrt(max(1, len(ports) - 1)), 0.0]) for i, p in enumerate(ports)}
-            s_by_wl.append((wl, outputs))
+        raw_s = app.getresult(region, "user s matrix") if callable(getattr(app, "getresult", None)) else None
+        order: list[int] | None = None
+        if isinstance(raw_s, dict):
+            order = validate_wavelength_axis(
+                raw_s,
+                wavelengths_nm,
+                "EME user s matrix",
+                require_axis=len(wavelengths_nm) > 1,
+            )
+            s_data = raw_s.get("S")
+        else:
+            if len(wavelengths_nm) > 1:
+                raise ValueError("EME multi-point wavelength request requires verified wavelength axis")
+            s_data = raw_s
+        if s_data is not None and hasattr(s_data, "tolist"):
+            s_data = s_data.tolist()
+        if not isinstance(s_data, list) or not s_data:
+            raise ValueError("Incomplete EME user s matrix evidence")
+        if len(wavelengths_nm) > 1:
+            is_3d = (
+                len(s_data) == len(wavelengths_nm)
+                and all(isinstance(mat, list) and mat and isinstance(mat[0], list) for mat in s_data)
+            )
+            if not is_3d:
+                raise ValueError("EME multi-point wavelength request requires per-wavelength S matrices")
+            src_indices = order if order is not None else list(range(len(wavelengths_nm)))
+            for wl_idx, src_idx in enumerate(src_indices):
+                mat = s_data[src_idx]
+                if not isinstance(mat, list) or len(mat) < len(ports):
+                    raise ValueError("Incomplete EME user s matrix evidence")
+                outputs: dict[str, list[float]] = {}
+                for p_idx, p_out in enumerate(ports):
+                    row = mat[p_idx]
+                    if not isinstance(row, list) or not row:
+                        raise ValueError(f"Incomplete EME port evidence for {p_out}")
+                    outputs[p_out] = _complex_pair(row[0])
+                s_by_wl.append((wavelengths_nm[wl_idx], outputs))
+        else:
+            mat = s_data[0] if (len(s_data) == 1 and isinstance(s_data[0], list) and s_data[0] and isinstance(s_data[0][0], list)) else s_data
+            if not isinstance(mat, list) or len(mat) < len(ports):
+                raise ValueError("Incomplete EME user s matrix evidence")
+            outputs = {}
+            for p_idx, p_out in enumerate(ports):
+                row = mat[p_idx]
+                if not isinstance(row, list) or not row:
+                    raise ValueError(f"Incomplete EME port evidence for {p_out}")
+                outputs[p_out] = _complex_pair(row[0])
+            s_by_wl.append((wavelengths_nm[0], outputs))
 
     # Mode-count energy conservation check via engines.telemetry
     num_modes = int((spec.get("solver_settings") or {}).get("num_modes", 12))
@@ -82,9 +138,42 @@ def _extract_native_eme(app: Any, spec: dict[str, Any], region: str, wavelengths
 
     neff = 2.42
     if callable(getattr(app, "getresult", None)):
-        cell_res = app.getresult(f"{region}::Cells::cell_1", "neff")
-        if isinstance(cell_res, (int, float, complex)):
+        try:
+            cell_res = app.getresult(f"{region}::Cells::cell_1", "neff")
+        except Exception:
+            cell_res = None
+        if isinstance(cell_res, dict) and "neff" in cell_res:
+            raw_neff = cell_res["neff"]
+            vals = raw_neff.ravel().tolist() if hasattr(raw_neff, "ravel") else (raw_neff if isinstance(raw_neff, list) else [raw_neff])
+            if vals:
+                neff = float(complex(vals[0]).real)
+        elif isinstance(cell_res, (int, float, complex)):
             neff = float(complex(cell_res).real)
+
+    actual_res: float | None = None
+    diverged = False
+    if callable(getattr(app, "getresult", None)):
+        try:
+            st = app.getresult(region, "status")
+        except Exception:
+            st = None
+        if isinstance(st, dict):
+            for rk in ("residual", "eigen_residual"):
+                if rk in st and st[rk] is not None:
+                    rv = float(st[rk])
+                    if math.isfinite(rv) and rv >= 0.0:
+                        actual_res = rv
+                        break
+            diverged = bool(st.get("diverged", False))
+    tel_status = (
+        "diverged"
+        if diverged
+        else (
+            "converged"
+            if (actual_res is not None and actual_res <= THERMAL["residual_limit"])
+            else "not_converged"
+        )
+    )
 
     extra_diag = []
     if energy_deficit > 0.05:
@@ -103,9 +192,9 @@ def _extract_native_eme(app: Any, spec: dict[str, Any], region: str, wavelengths
         },
         "fde_metrics": {"neff": round(max(1.0, neff), 6)},
         "solver_telemetry": {
-            "status": "converged",
-            "residual": 1e-6,
-            "diverged": False,
+            "status": tel_status,
+            "residual": actual_res,
+            "diverged": diverged,
         },
         "extra_diagnosis": extra_diag,
     }
@@ -157,8 +246,19 @@ class ModeEMESolverAdapter(RegisteredAdapter):
             mapping = resolve_approved_mapping(spec, approved if approved is not None else self.approved)
             project_path, region = prepare_native_project(spec, source, Path(work_dir), api=use_api)
 
+            tuples, _ = resolve_trial_tuples(spec)
+            vals_by_key = {(cid, kid): vals for cid, kid, vals in tuples}
+
             def solve_one(app: Any, cid: str, kid: str) -> dict[str, Any]:
                 progress(f"Native MODE EME solve + emepropagate: {cid} ({kid})")
+                # Synchronize EME group spans and access waveguide endpoints when sweeping mmi_length.
+                vals = vals_by_key[(cid, kid)]
+                if (
+                    spec["project_source"].get("mode") == "parameterized_builder"
+                    and spec["device_pack"] == "mmi_splitter"
+                    and "mmi_length" in vals
+                ):
+                    sync_passive_mmi_geometry(app, spec, "mode_eme", region, float(vals["mmi_length"]) * 1e-6)
                 return _extract_native_eme(app, spec, region, wls)
 
             raw = run_trials(
@@ -171,7 +271,6 @@ class ModeEMESolverAdapter(RegisteredAdapter):
                 api=use_api,
                 cancelled=cancelled,
             )
-            tuples, _ = resolve_trial_tuples(spec)
             trial_outputs = [(cid, kid, data) for (cid, kid, _), data in zip(tuples, raw)]
             return build_v2_result(
                 spec,

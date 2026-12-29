@@ -16,7 +16,14 @@ def _add_if_present(app: Any, method: str, name: str, props: dict[str, Any]) -> 
     if callable(fn):
         fn()
         if callable(getattr(app, "set", None)):
-            app.set("name", name)
+            current_name = None
+            if callable(getattr(app, "get", None)):
+                try:
+                    current_name = app.get("name")
+                except Exception:
+                    current_name = None
+            if current_name != name:
+                app.set("name", name)
             for k, v in props.items():
                 app.set(k, v)
             return
@@ -64,7 +71,33 @@ def build_heat_project(app: Any, spec: dict[str, Any], work_dir: str | Path) -> 
     has_trench = builder_id == "air_trench_shifter"
     trench_w = 2.0e-6 if has_trench else 0.0
     heater_z = core_z * 0.5 if is_doped else 1.0e-6
-    heater_mat = "Si (Silicon)" if is_doped else "TiN (Titanium Nitride)"
+    is_real_device = callable(getattr(app, "addmodelmaterial", None))
+    margin_m = float((spec.get("solver_settings") or {}).get("thermal_margin_um", 16.0)) * 1e-6
+    sim_x_span = max(30e-6, 10e-6 + 2.0 * margin_m)
+
+    if is_real_device:
+        for mat in ("Si (Silicon)", "SiO2 (Glass) - Sze", "Air", "Al (Aluminium) - CRC"):
+            app.addmodelmaterial()
+            app.set("name", mat)
+            app.addmaterialproperties("HT", mat)
+        heater_mat = "Si (Silicon)" if is_doped else "Al (Aluminium) - CRC"
+        _add_if_present(
+            app,
+            "addrect",
+            "si_substrate",
+            {
+                "material": "Si (Silicon)",
+                "x": 0.0,
+                "x span": sim_x_span + 8e-6,
+                "y": 0.0,
+                "y span": 220e-6,
+                "z min": -box_z - 2e-6,
+                "z max": -box_z,
+                "mesh order": 2,
+            },
+        )
+    else:
+        heater_mat = "Si (Silicon)" if is_doped else "TiN (Titanium Nitride)"
 
     _add_if_present(
         app,
@@ -73,11 +106,12 @@ def build_heat_project(app: Any, spec: dict[str, Any], work_dir: str | Path) -> 
         {
             "material": "SiO2 (Glass) - Sze",
             "x": 0.0,
-            "x span": 30e-6,
+            "x span": sim_x_span + 8e-6 if is_real_device else 30e-6,
             "y": 0.0,
             "y span": 220e-6,
-            "z min": -box_z - 2e-6,
+            "z min": -box_z if is_real_device else (-box_z - 2e-6),
             "z max": clad_z,
+            **({"mesh order": 3} if is_real_device else {}),
         },
     )
     _add_if_present(
@@ -92,6 +126,7 @@ def build_heat_project(app: Any, spec: dict[str, Any], work_dir: str | Path) -> 
             "y span": 200e-6,
             "z": 0.0,
             "z span": core_z,
+            **({"mesh order": 1} if is_real_device else {}),
         },
     )
     _add_if_present(
@@ -106,6 +141,7 @@ def build_heat_project(app: Any, spec: dict[str, Any], work_dir: str | Path) -> 
             "y span": 200e-6,
             "z": 0.0,
             "z span": core_z,
+            **({"mesh order": 1} if is_real_device else {}),
         },
     )
     _add_if_present(
@@ -120,6 +156,7 @@ def build_heat_project(app: Any, spec: dict[str, Any], work_dir: str | Path) -> 
             "y span": 200e-6,
             "z": heater_z,
             "z span": 0.25e-6,
+            **({"mesh order": 1} if is_real_device else {}),
         },
     )
     _add_if_present(
@@ -152,35 +189,73 @@ def build_heat_project(app: Any, spec: dict[str, Any], work_dir: str | Path) -> 
             "enabled": has_trench,
         },
     )
-    _add_if_present(
-        app,
-        "addheatsolver",
-        SOLVER_REGIONS["heat"],
-        {
-            "solver geometry": "2D y-normal",
-            "solver mode": "steady state",
-            "solver physics": "thermal only",
-            "norm length": 200e-6,
-        },
-    )
-    _add_if_present(
-        app,
-        "addtemperaturebc",
-        "HEAT::boundary_conditions::bottom_sink",
-        {"surface type": "simulation region", "z min": True, "steady state temperature": 300.0},
-    )
-    _add_if_present(
-        app,
-        "adduniformheat",
-        "HEAT::boundary_conditions::heater_power",
-        {"geometry": "heater", "total power": 15e-3},
-    )
-    _add_if_present(
-        app,
-        "addtemperaturemonitor",
-        "thermal_monitor",
-        {"monitor type": "2D y-normal", "x": 0.0, "x span": 26e-6, "z min": -4e-6, "z max": 2e-6},
-    )
+    if is_real_device and callable(getattr(app, "setnamed", None)):
+        app.setnamed("simulation region", "dimension", "2D Y-normal")
+        app.setnamed("simulation region", "x", 0.0)
+        app.setnamed("simulation region", "x span", sim_x_span)
+        app.setnamed("simulation region", "y", 0.0)
+        app.setnamed("simulation region", "z min", -box_z - 2e-6)
+        app.setnamed("simulation region", "z max", clad_z)
+        _add_if_present(
+            app,
+            "addheatsolver",
+            SOLVER_REGIONS["heat"],
+            {"solver mode": "steady state", "solver physics": "thermal only", "norm length": 200e-6},
+        )
+        _add_if_present(
+            app,
+            "addtemperaturebc",
+            "bottom_sink",
+            {"surface type": "simulation region", "z min": True, "temperature": 300.0},
+        )
+        _add_if_present(
+            app,
+            "adduniformheat",
+            "heater_power",
+            {
+                "geometry type": "volume",
+                "volume type": "solid",
+                "volume solid": "heater",
+                "use solver norm length": True,
+                "total power": 15e-3,
+            },
+        )
+        _add_if_present(
+            app,
+            "addtemperaturemonitor",
+            "thermal_monitor",
+            {"monitor type": "2D y-normal", "x": 0.0, "x span": sim_x_span, "z min": -box_z - 2e-6, "z max": clad_z},
+        )
+    else:
+        _add_if_present(
+            app,
+            "addheatsolver",
+            SOLVER_REGIONS["heat"],
+            {
+                "solver geometry": "2D y-normal",
+                "solver mode": "steady state",
+                "solver physics": "thermal only",
+                "norm length": 200e-6,
+            },
+        )
+        _add_if_present(
+            app,
+            "addtemperaturebc",
+            "HEAT::bottom_sink",
+            {"surface type": "simulation region", "z min": True, "steady state temperature": 300.0},
+        )
+        _add_if_present(
+            app,
+            "adduniformheat",
+            "HEAT::heater_power",
+            {"geometry": "heater", "total power": 15e-3},
+        )
+        _add_if_present(
+            app,
+            "addtemperaturemonitor",
+            "thermal_monitor",
+            {"monitor type": "2D y-normal", "x": 0.0, "x span": 26e-6, "z min": -4e-6, "z max": 2e-6},
+        )
 
     out_dir = Path(work_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -221,18 +296,19 @@ def build_interconnect_project(
     f_stop = c_m_s / (float(wl["start"]) * 1e-9)
     ports = ports_for_pack(pack_id, builder_id, spec.get("port_mappings"))
 
-    _add_icp_element(
-        app,
-        "Optical Network Analyzer",
-        SOLVER_REGIONS["interconnect"],
-        {
-            "analysis type": "scattering data",
-            "start frequency": f_start,
-            "stop frequency": f_stop,
-            "number of points": int(wl["points"]),
-            "number of input ports": max(1, len(ports) - 1),
-        },
-    )
+    is_real_icp = callable(getattr(app, "get", None))
+    ona_props: dict[str, Any] = {}
+    if is_real_icp:
+        # Must set input parameter BEFORE start/stop frequency (otherwise start/stop are inactive in ONA).
+        ona_props["input parameter"] = "start and stop"
+    ona_props.update({
+        "analysis type": "scattering data",
+        "start frequency": f_start,
+        "stop frequency": f_stop,
+        "number of points": int(wl["points"]),
+        "number of input ports": 1 if (is_real_icp and builder_id == "thermo_optic_mzi_switch") else max(1, len(ports) - 1),
+    })
+    _add_icp_element(app, "Optical Network Analyzer", SOLVER_REGIONS["interconnect"], ona_props)
 
     if pack_id == "microring_resonator":
         if sparam_path is not None:
@@ -240,40 +316,50 @@ def build_interconnect_project(
                 app,
                 "Optical N Port S-Parameter",
                 "coupler_1",
-                {"s parameters filename": str(sparam_path), "coupling coefficient 1": 0.25, "gap": 200e-9, "coupling length": 4e-6},
+                ({"load from file": True, "s parameters filename": str(sparam_path)} if is_real_icp else {"s parameters filename": str(sparam_path), "coupling coefficient 1": 0.25, "gap": 200e-9, "coupling length": 4e-6}),
             )
         else:
             _add_icp_element(
                 app,
                 "Waveguide Coupler",
                 "coupler_1",
-                {"coupling coefficient 1": 0.25, "gap": 200e-9, "coupling length": 4e-6},
+                {"coupling coefficient 1": 0.25} if is_real_icp else {"coupling coefficient 1": 0.25, "gap": 200e-9, "coupling length": 4e-6},
             )
-        _add_icp_element(
-            app,
-            "Straight Waveguide",
-            "ring_wg",
-            {
-                "radius": 15e-6,
-                "length": 2.0 * 3.141592653589793 * 15e-6,
-                "effective index 1": stack["n_core_1550"] * 0.70,
-                "group index 1": stack["n_core_1550"] * 1.20,
-                "loss 1": stack["base_loss_db_cm"],
-            },
-        )
-        _add_icp_element(app, "Optical Phase Shifter", "ring_shifter", {"power": 0.0})
+        wg_props = {
+            "length": 2.0 * 3.141592653589793 * 15e-6,
+            "effective index 1": stack["n_core_1550"] * 0.70,
+            "group index 1": stack["n_core_1550"] * 1.20,
+            "loss 1": stack["base_loss_db_cm"] * (100.0 if is_real_icp else 1.0),
+        }
+        if not is_real_icp:
+            wg_props["radius"] = 15e-6
+        _add_icp_element(app, "Straight Waveguide", "ring_wg", wg_props)
+        if is_real_icp:
+            _add_icp_element(app, "Optical Phase Shift", "ring_shifter", {"phase shift": 0.0})
+        else:
+            _add_icp_element(app, "Optical Phase Shifter", "ring_shifter", {"power": 0.0})
         if builder_id == "add_drop_ring":
             _add_icp_element(app, "Waveguide Coupler", "coupler_2", {"coupling coefficient 1": 0.25})
     elif pack_id in ("interconnect_circuit", "mzi_interferometer"):
         if builder_id == "wdm_ring_bank":
-            _add_icp_element(app, "Optical N Port S-Parameter", "wdm_bank", {"channels": 4.0, "channel spacing": 1.6e-9})
-            _add_icp_element(app, "Straight Waveguide", "wdm_ring_1", {"radius": 12e-6, "loss 1": stack["base_loss_db_cm"]})
+            _add_icp_element(app, "Optical N Port S-Parameter", "wdm_bank", {} if is_real_icp else {"channels": 4.0, "channel spacing": 1.6e-9})
+            _add_icp_element(app, "Straight Waveguide", "wdm_ring_1", {"loss 1": stack["base_loss_db_cm"] * (100.0 if is_real_icp else 1.0)} if is_real_icp else {"radius": 12e-6, "loss 1": stack["base_loss_db_cm"]})
             _add_icp_element(
                 app,
                 "Optical N Port S-Parameter" if sparam_path else "Waveguide Coupler",
                 "wdm_coupler_1",
-                {"coupling coefficient 1": 0.22, **({"s parameters filename": str(sparam_path)} if sparam_path else {})},
+                ({"load from file": True, "s parameters filename": str(sparam_path)} if (is_real_icp and sparam_path) else {"coupling coefficient 1": 0.22, **({"s parameters filename": str(sparam_path)} if sparam_path else {})}),
             )
+        elif is_real_icp:
+            loss_db_m = stack["base_loss_db_cm"] * 100.0
+            if sparam_path:
+                _add_icp_element(app, "Optical N Port S-Parameter", "mmi_splitter", {"load from file": True, "s parameters filename": str(sparam_path)})
+            else:
+                _add_icp_element(app, "Waveguide Y Branch", "mmi_splitter", {})
+            _add_icp_element(app, "Straight Waveguide", "wg_arm_1", {"length": 200e-6, "effective index 1": 2.44, "group index 1": 4.2, "loss 1": loss_db_m})
+            _add_icp_element(app, "Straight Waveguide", "wg_arm_2", {"length": 200e-6, "effective index 1": 2.44, "group index 1": 4.2, "loss 1": loss_db_m})
+            _add_icp_element(app, "Optical Phase Shift", "phase_shifter_1", {"phase shift": 0.0})
+            _add_icp_element(app, "Waveguide Y Branch", "mmi_combiner", {})
         else:
             _add_icp_element(
                 app,
@@ -295,6 +381,14 @@ def build_interconnect_project(
             app.connect("coupler_1", "port 4", "ring_wg", "port 1")
             app.connect("ring_wg", "port 2", "ring_shifter", "port 1")
             app.connect("ring_shifter", "port 2", "coupler_1", "port 3")
+        elif is_real_icp and pack_id in ("interconnect_circuit", "mzi_interferometer") and builder_id != "wdm_ring_bank":
+            app.connect("ONA_1", "output", "mmi_splitter", "port 1")
+            app.connect("mmi_splitter", "port 2", "wg_arm_1", "port 1")
+            app.connect("wg_arm_1", "port 2", "phase_shifter_1", "port 1")
+            app.connect("phase_shifter_1", "port 2", "mmi_combiner", "port 2")
+            app.connect("mmi_splitter", "port 3", "wg_arm_2", "port 1")
+            app.connect("wg_arm_2", "port 2", "mmi_combiner", "port 3")
+            app.connect("mmi_combiner", "port 1", "ONA_1", "input 1")
 
     out_dir = Path(work_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

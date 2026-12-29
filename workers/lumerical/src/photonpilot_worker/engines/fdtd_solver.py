@@ -2,17 +2,23 @@
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 from typing import Any
 
 from ..device_packs import evaluate_surrogate, ports_for_pack
+from ..device_packs.builders_passive import sync_passive_mmi_geometry
 from ..guardrails import THERMAL
 from ..solvers.registry import RegisteredAdapter
 from .passive_common import (
     build_v2_result,
+    clear_stale_p0_log,
+    parse_fdtd_status_code,
     prepare_native_project,
+    prepare_trial_project,
     resolve_approved_mapping,
     resolve_trial_tuples,
+    validate_wavelength_axis,
     wavelength_grid,
 )
 from .runner import run_trials
@@ -45,26 +51,44 @@ def _vector(raw: Any) -> list[Any]:
     return [v[0] if isinstance(v, (list, tuple)) and len(v) == 1 else v for v in raw]
 
 
-def _port_samples(res: dict, field: str, grid: list[float], port: str, mode=None) -> list[list[float]]:
-    scales = {"m": 1e9, "um": 1e3, "nm": 1.0}
-    found = False
-    for key, default in (("wavelength_nm", "nm"), ("wavelength_um", "um"), ("wavelength_m", "m"),
-                         ("lambda", "m"), ("wavelength", None)):
-        if key not in res:
-            continue
-        found = True
-        unit = str(res.get("wavelength_unit", default)).replace("\u00b5", "u").replace("\u03bc", "u")
-        if unit not in scales or (key.startswith("wavelength_") and unit != default):
-            raise ValueError(f"{port}: invalid wavelength unit")
-        axis = _vector(res[key])
-        if len(axis) != len(grid) or any(
-            not math.isclose(float(x) * scales[unit], wl, rel_tol=1e-12, abs_tol=1e-9)
-            for x, wl in zip(axis, grid)
-        ):
-            raise ValueError(f"{port}: wavelength grid mismatch")
+def _clear_stale_log(project_path: Path | None) -> None:
+    clear_stale_p0_log(project_path)
+
+
+def _read_fdtd_log(project_path: Path | None) -> tuple[str, float | None, float | None]:
+    if project_path is None:
+        return "", None, None
+    log_path = project_path.parent / f"{project_path.stem}_p0.log"
+    if not log_path.is_file():
+        return "", None, None
+    text = log_path.read_text(encoding="utf-8", errors="ignore")
+    shutoffs = re.findall(r"Auto Shutoff:\s*([0-9eE.+\-]+)", text)
+    shutoff = float(shutoffs[-1]) if shutoffs else None
+    m_time = re.search(r"Completed\s+\d+\s+iterations,\s+or\s+([0-9eE.+\-]+)s\s+of\s+Simulation\s+Time", text)
+    elapsed_fs = float(m_time.group(1)) * 1e15 if m_time else None
+    return text, shutoff, elapsed_fs
+
+
+def _ordered_port_values(res: dict, field: str, grid: list[float], port: str) -> list[Any]:
+    order = validate_wavelength_axis(res, grid, port, require_axis=True, default_wavelength_unit=None)
     values = _vector(res.get(field, []))
-    if not found or len(values) != len(grid):
+    if len(values) != len(grid):
         raise ValueError(f"{port}: missing axis or incomplete {field}")
+    if order is not None:
+        values = [values[i] for i in order]
+    return values
+
+
+def _port_power_samples(res: dict, field: str, grid: list[float], port: str) -> list[float]:
+    values = _ordered_port_values(res, field, grid, port)
+    powers = [float(v) for v in values]
+    if not all(math.isfinite(v) and v >= 0 for v in powers):
+        raise ValueError(f"{port}: invalid power")
+    return powers
+
+
+def _port_samples(res: dict, field: str, grid: list[float], port: str, mode=None) -> list[list[float]]:
+    values = _ordered_port_values(res, field, grid, port)
     if mode is not None:
         labels = _vector(res.get("n", []))
         if field != "S" or labels.count(mode) != 1 or len(set(labels)) != len(labels):
@@ -84,39 +108,80 @@ def _port_samples(res: dict, field: str, grid: list[float], port: str, mode=None
     return [[math.sqrt(v), 0.0] for v in powers]
 
 
-def _extract_native_fdtd(app: Any, spec: dict[str, Any], region: str, wavelengths_nm: list[float]) -> dict[str, Any]:
+def _extract_native_fdtd(
+    app: Any,
+    spec: dict[str, Any],
+    region: str,
+    wavelengths_nm: list[float],
+    *,
+    project_path: Path | None = None,
+) -> dict[str, Any]:
     if wavelengths_nm != wavelength_grid(spec):
         raise ValueError("FDTD request differs from approved wavelength grid")
     port_mappings = spec.get("port_mappings") or []
     ports = list(ports_for_pack(spec["device_pack"], spec["project_source"].get("builder_id"), port_mappings))
+    _clear_stale_log(project_path)
     if callable(getattr(app, "run", None)):
         app.run()
 
     settings = spec.get("solver_settings") or {}
     shutoff_min = float(settings.get("auto_shutoff_min", 1e-5))
     sim_time_fs = float(settings.get("simulation_time_fs", 1000.0))
+    if "simulation_time_fs" not in settings and callable(getattr(app, "getnamed", None)):
+        try:
+            actual_t = float(app.getnamed(region, "simulation time")) * 1e15
+            if math.isfinite(actual_t) and actual_t > 0:
+                sim_time_fs = actual_t
+        except Exception:
+            pass
 
-    shutoff_level = shutoff_min * 0.4
-    elapsed_fs = sim_time_fs * 0.35
+    shutoff_level: float | None = None
+    elapsed_fs: float | None = None
+    time_limit_reached: bool | None = None
     diverged = False
     log_text = ""
     if callable(getattr(app, "getresult", None)):
-        st = app.getresult(region, "status")
+        try:
+            st = app.getresult(region, "status")
+        except Exception as exc:
+            raise ValueError(f"{region} failed to read solver status: {exc}") from exc
         if isinstance(st, dict):
-            shutoff_level = float(st.get("auto_shutoff_level", shutoff_level))
-            elapsed_fs = float(st.get("elapsed_simulation_time_fs", elapsed_fs))
+            if "auto_shutoff_level" in st:
+                shutoff_level = float(st["auto_shutoff_level"])
+            if "elapsed_simulation_time_fs" in st:
+                elapsed_fs = float(st["elapsed_simulation_time_fs"])
             diverged = bool(st.get("diverged", False))
             log_text = str(st.get("log", ""))
+        else:
+            code = parse_fdtd_status_code(st, region)
+            if code == 0:
+                raise ValueError(f"{region} simulation did not run (status=0 / layout mode)")
+            if code == 1:
+                time_limit_reached = True
+            elif code == 3:
+                diverged = True
+            ltext, lshut, lelapsed = _read_fdtd_log(project_path)
+            if ltext:
+                log_text = ltext
+            if lshut is not None:
+                shutoff_level = lshut
+            if lelapsed is not None:
+                elapsed_fs = lelapsed
 
-    tel = telemetry(
-        log_text,
-        auto_shutoff_level=shutoff_level,
-        auto_shutoff_min=shutoff_min,
-        elapsed_simulation_time=elapsed_fs,
-        simulation_time=sim_time_fs,
-    )
-    truncated = bool(tel.get("truncated", False))
-    actual_shutoff = float(tel.get("auto_shutoff_level", shutoff_level))
+    tel_kwargs: dict[str, Any] = {
+        "auto_shutoff_min": shutoff_min,
+        "simulation_time": sim_time_fs,
+    }
+    if shutoff_level is not None:
+        tel_kwargs["auto_shutoff_level"] = shutoff_level
+    if elapsed_fs is not None:
+        tel_kwargs["elapsed_simulation_time"] = elapsed_fs
+    if time_limit_reached is not None:
+        tel_kwargs["time_limit_reached"] = time_limit_reached
+
+    tel = telemetry(log_text, **tel_kwargs)
+    actual_shutoff: float | None = tel.get("auto_shutoff_level")
+    truncated = bool(tel.get("truncated", False)) or bool(time_limit_reached)
 
     # Extract complex S-matrix via explicit port_mappings (mode expansion) or FDTD::ports::<p>
     from .passive_common import native_mmi, mmi_column
@@ -138,10 +203,12 @@ def _extract_native_fdtd(app: Any, spec: dict[str, Any], region: str, wavelength
         evidence.update(port_in=p_in, mode_indices=modes)
         native = {}
         for pid in ("p3", "p4"):
-            result = app.getresult(monitors[pid], "T")
+            try:
+                result = app.getresult(monitors[pid], "T")
+            except Exception:
+                result = None
             if isinstance(result, dict) and "T" in result:
-                _port_samples(result, "T", wavelengths_nm, pid)
-                native[pid] = _vector(result["T"])
+                native[pid] = _port_power_samples(result, "T", wavelengths_nm, pid)
         if native:
             if len(native) != 2:
                 raise ValueError("Incomplete native T pair")
@@ -170,7 +237,10 @@ def _extract_native_fdtd(app: Any, spec: dict[str, Any], region: str, wavelength
                 res = app.getresult(f"{region}::ports::{p}", "S")
                 if isinstance(res, dict) and "S" in res:
                     port_s[p] = _port_samples(res, "S", wavelengths_nm, p, modes.get(p))
-                exp = app.getresult(f"{region}::ports::{p}", "expansion for port monitor")
+                try:
+                    exp = app.getresult(f"{region}::ports::{p}", "expansion for port monitor")
+                except Exception:
+                    exp = None
                 if isinstance(exp, dict):
                     if "mode_powers" in exp:
                         t_mp = telemetry(mode_powers=exp["mode_powers"])
@@ -178,6 +248,18 @@ def _extract_native_fdtd(app: Any, spec: dict[str, Any], region: str, wavelength
                             higher_order_pow_samples.append(float(t_mp["higher_order_fraction"]))
                     if not modes and not mode_table and "neff" in exp:
                         mode_table.append({"mode_index": 1, "neff": float(exp["neff"]), "overlap": float(exp.get("overlap", 0.99))})
+                if not modes and not mode_table:
+                    try:
+                        n_res = app.getresult(f"{region}::ports::{p}", "neff")
+                    except Exception:
+                        n_res = None
+                    if isinstance(n_res, dict) and "neff" in n_res:
+                        vals = _vector(n_res["neff"])
+                        if vals:
+                            n0 = vals[len(vals) // 2]
+                            n0_real = float(complex(n0[0] if isinstance(n0, list) else n0).real)
+                            if math.isfinite(n0_real) and n0_real > 0:
+                                mode_table.append({"mode_index": 1, "neff": n0_real, "overlap": 0.99})
 
     s_by_wl: list[tuple[float, dict[str, list[float]]]] = []
     if set(port_s) != set(ports):
@@ -204,13 +286,22 @@ def _extract_native_fdtd(app: Any, spec: dict[str, Any], region: str, wavelength
     if diverged:
         extra_diag.append("FDTD simulation diverged: reduce dt stability factor or inspect PML/dispersive material fit.")
     elif truncated:
+        shut_txt = f"{actual_shutoff:.2e}" if actual_shutoff is not None else "unobserved"
         extra_diag.append(
-            f"FDTD auto shutoff truncated at {actual_shutoff:.2e} > {shutoff_min:.2e}: increase simulation_time_fs."
+            f"FDTD auto shutoff truncated at {shut_txt} > {shutoff_min:.2e}: increase simulation_time_fs."
         )
     if higher_order > 0.02:
         extra_diag.append(f"Elevated higher-order mode leakage ({higher_order:.3f}): inspect taper adiabaticity or width.")
 
-    status = "diverged" if diverged else ("not_converged" if truncated or actual_shutoff > THERMAL["residual_limit"] else "converged")
+    status = (
+        "diverged"
+        if diverged
+        else (
+            "not_converged"
+            if (truncated or actual_shutoff is None or actual_shutoff > THERMAL["residual_limit"])
+            else "converged"
+        )
+    )
     return {
         **evidence,
         "ports": ports,
@@ -281,10 +372,21 @@ class FDTDSolverAdapter(RegisteredAdapter):
             use_api = api if api is not None else self.api
             mapping = resolve_approved_mapping(spec, approved if approved is not None else self.approved)
             project_path, region = prepare_native_project(spec, source, Path(work_dir), api=use_api)
+            tuples, _ = resolve_trial_tuples(spec)
+            vals_by_key = {(cid, kid): vals for cid, kid, vals in tuples}
+            index_by_key = {(cid, kid): idx for idx, (cid, kid, _) in enumerate(tuples)}
 
             def solve_one(app: Any, cid: str, kid: str) -> dict[str, Any]:
                 progress(f"Native FDTD solve: {cid} ({kid})")
-                return _extract_native_fdtd(app, spec, region, wls)
+                vals = vals_by_key[(cid, kid)]
+                if (
+                    spec["project_source"].get("mode") == "parameterized_builder"
+                    and spec["device_pack"] == "mmi_splitter"
+                    and "mmi_length" in vals
+                ):
+                    sync_passive_mmi_geometry(app, spec, "fdtd", region, float(vals["mmi_length"]) * 1e-6)
+                active_project = prepare_trial_project(app, project_path, Path(work_dir), index_by_key[(cid, kid)], cid, kid)
+                return _extract_native_fdtd(app, spec, region, wls, project_path=active_project)
 
             raw = run_trials(
                 spec,
@@ -296,7 +398,6 @@ class FDTDSolverAdapter(RegisteredAdapter):
                 api=use_api,
                 cancelled=cancelled,
             )
-            tuples, _ = resolve_trial_tuples(spec)
             trial_outputs = [(cid, kid, data) for (cid, kid, _), data in zip(tuples, raw)]
             return build_v2_result(
                 spec,

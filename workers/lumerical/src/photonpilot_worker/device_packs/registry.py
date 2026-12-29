@@ -344,7 +344,7 @@ DEVICE_PACKS: dict[str, DevicePackSpec] = {
             ParamDef("trench_width_um", "air_trench_left", "x span", "um", 2.0, limits("thermal_phase_shifter", "trench_width_um")),
             ParamDef("cladding_thickness_um", "heater", "z", "um", 1.0, limits("thermal_phase_shifter", "cladding_thickness_um")),
             ParamDef("heater_length_um", "heater", "y span", "um", 200.0, limits("thermal_phase_shifter", "heater_length_um")),
-            ParamDef("heater_power_mw", "HEAT::boundary_conditions::heater_power", "total power", "mW", 15.0, limits("thermal_phase_shifter", "heater_power_mw")),
+            ParamDef("heater_power_mw", "HEAT::heater_power", "total power", "mW", 15.0, limits("thermal_phase_shifter", "heater_power_mw")),
         ),
         playbooks=(
             PlaybookRule("max_t_heater_k", "gt", CATALOG["thermal"]["ambient_k"] + CATALOG["limits"]["max_delta_k"], "Heater peak temperature exceeds 750 K reliability/melting cap", "Lengthen heater_length_um, widen heater_width_um, or lower heater_power_mw"),

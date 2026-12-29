@@ -130,6 +130,137 @@ def prepare_native_project(spec: dict[str, Any], source: Path | None, work_dir: 
     return Path(source), region
 
 
+def prepare_trial_project(
+    app: Any,
+    project_path: Path | None,
+    work_dir: Path | None,
+    trial_index: int,
+    cid: str,
+    kid: str,
+) -> Path | None:
+    """Save an isolated per-trial project file so each trial writes its own *_p0.log."""
+    if project_path is None or work_dir is None:
+        return project_path
+    trials_dir = Path(work_dir) / "trials"
+    trials_dir.mkdir(parents=True, exist_ok=True)
+    trial_tag = hashlib.sha256(json.dumps([cid, kid], separators=(",", ":")).encode("utf-8")).hexdigest()[:12]
+    trial_path = trials_dir / f"{project_path.stem}_t{trial_index:03d}_{trial_tag}{project_path.suffix}"
+    if callable(getattr(app, "save", None)):
+        app.save(str(trial_path))
+        return trial_path
+    return project_path
+
+
+def clear_stale_p0_log(project_path: Path | None) -> Path | None:
+    """Remove any existing *_p0.log before run(); fail closed on PermissionError/OSError."""
+    if project_path is None:
+        return None
+    log_path = project_path.parent / f"{project_path.stem}_p0.log"
+    if log_path.exists():
+        log_path.unlink()
+    return log_path
+
+
+def parse_fdtd_status_code(raw: Any, region: str) -> int:
+    """Strictly parse a Lumerical FDTD/varFDTD scalar integer status code in {0, 1, 2, 3}."""
+    val = raw
+    if hasattr(val, "tolist"):
+        val = val.tolist()
+    while isinstance(val, (list, tuple)):
+        if len(val) != 1:
+            raise ValueError(f"{region} returned invalid non-scalar solver status {raw!r}")
+        val = val[0]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{region} returned invalid solver status {raw!r}")
+    fval = float(val)
+    if not math.isfinite(fval) or not fval.is_integer():
+        raise ValueError(f"{region} returned non-integer solver status {raw!r}")
+    code = int(fval)
+    if code not in (0, 1, 2, 3):
+        raise ValueError(f"{region} returned unexpected solver status code {code}")
+    return code
+
+
+def _flatten_axis(raw: Any) -> list[Any]:
+    if hasattr(raw, "ravel"):
+        return raw.ravel().tolist()
+    if hasattr(raw, "tolist"):
+        raw = raw.tolist()
+    if not isinstance(raw, (list, tuple)):
+        return [raw]
+    return [v[0] if isinstance(v, (list, tuple)) and len(v) == 1 else v for v in raw]
+
+
+def validate_wavelength_axis(
+    dataset: dict[str, Any],
+    wavelengths_nm: list[float],
+    label: str,
+    *,
+    require_axis: bool,
+    default_wavelength_unit: str | None = "m",
+) -> list[int] | None:
+    """Validate wavelength/frequency axis units, cross-axis consistency, and grid match.
+
+    Returns index order sorting samples into ascending wavelengths_nm.
+    """
+    scales = {"m": 1e9, "um": 1e3, "nm": 1.0}
+    c_m_s = 299792458.0
+    axes_nm: list[list[float]] = []
+    keys = (
+        ("wavelength_nm", "nm"),
+        ("wavelength_um", "um"),
+        ("wavelength_m", "m"),
+        ("lambda", "m"),
+        ("wavelength", default_wavelength_unit),
+    )
+    for key, default in keys:
+        if key not in dataset:
+            continue
+        unit_raw = dataset.get("wavelength_unit", default)
+        if unit_raw is None:
+            raise ValueError(f"{label}: invalid wavelength unit")
+        unit = str(unit_raw).replace("\u00b5", "u").replace("\u03bc", "u")
+        if unit not in scales or (key.startswith("wavelength_") and unit != default):
+            raise ValueError(f"{label}: invalid wavelength unit")
+        axis = _flatten_axis(dataset[key])
+        if len(axis) != len(wavelengths_nm):
+            raise ValueError(f"{label}: wavelength grid mismatch")
+        axis_nm = [float(x) * scales[unit] for x in axis]
+        if not all(math.isfinite(x) and x > 0.0 for x in axis_nm):
+            raise ValueError(f"{label}: wavelength grid mismatch")
+        axes_nm.append(axis_nm)
+
+    if "f" in dataset:
+        freq_axis = _flatten_axis(dataset["f"])
+        if len(freq_axis) != len(wavelengths_nm):
+            raise ValueError(f"{label}: wavelength grid mismatch")
+        freq_vals = [float(x) for x in freq_axis]
+        if not all(math.isfinite(x) and x > 0.0 for x in freq_vals):
+            raise ValueError(f"{label}: invalid frequency axis")
+        axes_nm.append([(c_m_s / x) * 1e9 for x in freq_vals])
+
+    if not axes_nm:
+        if require_axis:
+            raise ValueError(f"{label}: missing wavelength axis")
+        return None
+
+    # Every wavelength/frequency axis present in the same dataset must agree index-for-index before sorting.
+    ref_nm = axes_nm[0]
+    for other_nm in axes_nm[1:]:
+        if any(not math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-6) for a, b in zip(ref_nm, other_nm)):
+            raise ValueError(f"{label}: contradictory wavelength axes")
+
+    if len(ref_nm) > 1 and ref_nm[0] > ref_nm[-1]:
+        order = sorted(range(len(ref_nm)), key=lambda i: ref_nm[i])
+        sorted_nm = [ref_nm[i] for i in order]
+    else:
+        order = list(range(len(ref_nm)))
+        sorted_nm = ref_nm
+    if any(not math.isclose(obs, req, rel_tol=1e-9, abs_tol=1e-6) for obs, req in zip(sorted_nm, wavelengths_nm)):
+        raise ValueError(f"{label}: wavelength grid mismatch")
+    return order
+
+
 def load_upstream_artifacts(
     spec: dict[str, Any],
     work_dir: Path | None = None,
@@ -555,7 +686,8 @@ def build_v2_result(
     diagnosis: list[str] = []
     seen_diag: set[str] = set()
 
-    worst_residual = 0.0
+    worst_residual: float | None = None
+    any_missing_residual = False
     any_diverged = False
     conv_status = "converged"
     all_ports: list[str] = []
@@ -599,8 +731,10 @@ def build_v2_result(
         elif tel.get("status") != "converged" and conv_status == "converged":
             conv_status = tel.get("status") or "not_converged"
         res = tel.get("residual")
-        if isinstance(res, (int, float)) and math.isfinite(res):
-            worst_residual = max(worst_residual, float(res))
+        if isinstance(res, (int, float)) and not isinstance(res, bool) and math.isfinite(res):
+            worst_residual = float(res) if worst_residual is None else max(worst_residual, float(res))
+        else:
+            any_missing_residual = True
 
         if kid == "nominal":
             for note in diagnose_metrics(pack_id, metrics_map):
@@ -611,6 +745,9 @@ def build_v2_result(
                 if note not in seen_diag:
                     seen_diag.add(note)
                     diagnosis.append(note)
+
+    if any_missing_residual and conv_status == "converged":
+        conv_status = "not_converged"
 
     passing = sum(1 for row in candidate_results if row["numeric_passes"])
     label = (

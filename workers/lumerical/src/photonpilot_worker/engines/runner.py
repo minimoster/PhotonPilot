@@ -66,6 +66,8 @@ def trials(spec, approved, region):
         else:
             if not 0 < number(value) <= limit or (key in ("mesh_accuracy", "num_modes") and type(value) != int):
                 raise ValueError("Invalid solver setting")
+            if key == "num_modes" and spec.get("engine") == "mode_eme":
+                prop = "number of modes for all cell groups"
             settings[region, prop] = value * scale
     for candidate, corner in product(candidates, corners):
         values, offsets = candidate["values"], corner["offsets"]

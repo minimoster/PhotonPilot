@@ -25,13 +25,14 @@ from ..device_packs import (
 )
 from ..device_packs.builders_active import build_interconnect_project
 from ..device_packs.surrogates import _effective_index_analytic
-from ..guardrails import resolve_stack
+from ..guardrails import THERMAL, resolve_stack
 from ..solvers.registry import RegisteredAdapter
 from ..physics_gates_v2 import expected_provenance_status
 from .passive_common import (
     load_upstream_artifacts,
     resolve_approved_mapping,
     resolve_trial_tuples,
+    validate_wavelength_axis,
     wavelength_grid,
 )
 from .runner import run_trials
@@ -501,16 +502,45 @@ def _evaluate_circuit_trial(
     }
 
 
-def _scalar(val: Any, default: float) -> float:
+def _optional_scalar(val: Any) -> float | None:
     if val is None:
-        return default
+        return None
     if hasattr(val, "tolist"):
         val = val.tolist()
-    while isinstance(val, (list, tuple)) and val:
+    while isinstance(val, (list, tuple)):
+        if not val:
+            return None
         val = val[0]
+    if isinstance(val, bool):
+        return None
     if isinstance(val, complex):
-        return float(val.real)
-    return float(val)
+        out = float(val.real)
+    elif isinstance(val, (int, float)):
+        out = float(val)
+    else:
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _safe_getresult(app: Any, obj: str, dataset: str) -> Any:
+    if not callable(getattr(app, "getresult", None)):
+        return None
+    try:
+        return app.getresult(obj, dataset)
+    except Exception:
+        return None
+
+
+def _dataset_attr(res: Any, *preferred: str) -> Any:
+    if not isinstance(res, dict):
+        return res
+    for key in preferred:
+        if key in res:
+            return res[key]
+    attrs = (res.get("Lumerical_dataset") or {}).get("attributes") or []
+    if attrs and attrs[0] in res:
+        return res[attrs[0]]
+    return None
 
 
 def _extract_native_interconnect(
@@ -524,80 +554,107 @@ def _extract_native_interconnect(
         app.run()
 
     s_by_wl: list[tuple[float, dict[str, list[float]]]] = []
-    fsr_nm = 5.0
-    q_factor = 3000.0
-    bw_3db_nm = 0.5
-    gd_ps = 2.0
-    er_db = 22.0
-    il_db = 0.8
-    residual = 1e-7
+    fsr_nm: float | None = None
+    q_factor: float | None = None
+    bw_3db_nm: float | None = None
+    gd_ps: float | None = None
+    residual: float | None = None
     diverged = False
 
-    if callable(getattr(app, "getresult", None)):
-        tr = app.getresult(region, "input 1/mode 1/transmission") or app.getresult(region, "S")
-        gd = app.getresult(region, "input 1/mode 1/group delay")
-        fsr_r = app.getresult(region, "input 1/mode 1/free spectral range")
-        q_r = app.getresult(region, "input 1/mode 1/quality factor")
-        bw_r = app.getresult(region, "input 1/mode 1/3dB bandwidth")
-        st = app.getresult(region, "status")
-        if isinstance(st, dict):
-            residual = float(st.get("residual", residual))
-            diverged = bool(st.get("diverged", False))
-        if fsr_r is not None:
-            raw_fsr = _scalar(fsr_r.get("free spectral range") if isinstance(fsr_r, dict) else fsr_r, fsr_nm * 1e-9)
+    if not callable(getattr(app, "getresult", None)):
+        raise ValueError("Incomplete INTERCONNECT ONA transmission evidence")
+
+    tr = _safe_getresult(app, region, "input 1/mode 1/transmission")
+    if tr is None:
+        tr = _safe_getresult(app, region, "S")
+    gd = _safe_getresult(app, region, "input 1/mode 1/group delay")
+    fsr_r = _safe_getresult(app, region, "input 1/mode 1/free spectral range") or _safe_getresult(app, region, "input 1/mode 1/peak/free spectral range")
+    q_r = _safe_getresult(app, region, "input 1/mode 1/quality factor") or _safe_getresult(app, region, "input 1/mode 1/peak/quality factor")
+    bw_r = _safe_getresult(app, region, "input 1/mode 1/3dB bandwidth") or _safe_getresult(app, region, "input 1/mode 1/peak/bandwidth")
+    st = _safe_getresult(app, region, "status")
+    if isinstance(st, dict):
+        if "residual" in st and st["residual"] is not None:
+            rv = float(st["residual"])
+            if math.isfinite(rv) and rv >= 0.0:
+                residual = rv
+        diverged = bool(st.get("diverged", False))
+    if fsr_r is not None:
+        raw_fsr = _optional_scalar(_dataset_attr(fsr_r, "free spectral range"))
+        if raw_fsr is not None and raw_fsr > 0:
             fsr_nm = raw_fsr * 1e9 if raw_fsr < 1e-3 else raw_fsr
-        if q_r is not None:
-            q_factor = _scalar(q_r.get("quality factor") if isinstance(q_r, dict) else q_r, q_factor)
-        if bw_r is not None:
-            raw_bw = _scalar(bw_r.get("3dB bandwidth") if isinstance(bw_r, dict) else bw_r, bw_3db_nm * 1e-9)
+    if q_r is not None:
+        raw_q = _optional_scalar(_dataset_attr(q_r, "quality factor"))
+        if raw_q is not None and raw_q > 0:
+            q_factor = raw_q
+    if bw_r is not None:
+        raw_bw = _optional_scalar(_dataset_attr(bw_r, "3dB bandwidth", "bandwidth"))
+        if raw_bw is not None and raw_bw > 0:
             bw_3db_nm = raw_bw * 1e9 if raw_bw < 1e-3 else raw_bw
-        if gd is not None:
-            raw_gd = _scalar(gd.get("group delay") if isinstance(gd, dict) else gd, gd_ps * 1e-12)
+    if gd is not None:
+        raw_gd = _optional_scalar(_dataset_attr(gd, "group delay", "TE group delay (s)", "TE0 group delay (s)"))
+        if raw_gd is not None:
             gd_ps = abs(raw_gd) * 1e12 if abs(raw_gd) < 1e-6 else abs(raw_gd)
 
-        if isinstance(tr, dict) and "transmission" in tr:
-            arr = tr["transmission"]
-            if hasattr(arr, "tolist"):
-                arr = arr.tolist()
-            pows: list[float] = []
-            for idx, wl in enumerate(wavelengths_nm):
-                val = complex(arr[idx] if idx < len(arr) else arr[-1])
-                outputs: dict[str, complex] = {ports[0]: complex(0.01, 0.0)}
-                if len(ports) >= 2:
-                    outputs[ports[1]] = val
-                for extra in ports[2:]:
-                    outputs[extra] = complex(0.01, 0.0)
-                norm = _normalize_passive_outputs(outputs)
-                s_by_wl.append((wl, norm))
-                pows.append(max(1e-12, norm[ports[1]][0] ** 2 + norm[ports[1]][1] ** 2))
-            if pows:
-                il_db = -10.0 * math.log10(max(pows))
-                er_db = 10.0 * math.log10(max(pows) / min(pows))
+    tr_arr = _dataset_attr(tr, "transmission", "TE0 transmission", "TE transmission")
+    if tr_arr is None:
+        raise ValueError("Incomplete INTERCONNECT ONA transmission evidence")
+    arr = tr_arr.ravel().tolist() if hasattr(tr_arr, "ravel") else (tr_arr.tolist() if hasattr(tr_arr, "tolist") else list(tr_arr))
+    if len(arr) != len(wavelengths_nm):
+        raise ValueError(f"INTERCONNECT ONA transmission length mismatch ({len(arr)} != {len(wavelengths_nm)})")
+    if isinstance(tr, dict):
+        order = validate_wavelength_axis(
+            tr,
+            wavelengths_nm,
+            "INTERCONNECT ONA",
+            require_axis=len(wavelengths_nm) > 1,
+        )
+        if order is not None:
+            arr = [arr[i] for i in order]
+    elif len(wavelengths_nm) > 1:
+        raise ValueError("INTERCONNECT ONA: missing wavelength axis")
 
-    if not s_by_wl:
-        for wl in wavelengths_nm:
-            outputs = {ports[0]: complex(0.01, 0.0)}
-            for i, p in enumerate(ports[1:], 1):
-                outputs[p] = complex(0.92 if i == 1 else 0.05, 0.0)
-            s_by_wl.append((wl, _normalize_passive_outputs(outputs)))
+    # Record only the observed ONA channel without fabricating unobserved ports or normalizing away passivity violations.
+    out_port = ports[1] if len(ports) >= 2 else ports[0]
+    pows: list[float] = []
+    for idx, wl in enumerate(wavelengths_nm):
+        val = complex(arr[idx])
+        if not (math.isfinite(val.real) and math.isfinite(val.imag)):
+            raise ValueError("INTERCONNECT ONA returned non-finite transmission amplitude")
+        s_by_wl.append((wl, {out_port: [float(val.real), float(val.imag)]}))
+        pows.append(max(1e-12, val.real * val.real + val.imag * val.imag))
+    il_db = -10.0 * math.log10(min(pows))
+    er_db = 10.0 * math.log10(max(pows) / min(pows))
 
+    circuit_metrics: dict[str, float] = {
+        "extinction_ratio_db": round(er_db, 6),
+        "insertion_loss_db": round(il_db, 6),
+        "IL_max_db": round(il_db, 6),
+        "ER_min_db": round(er_db, 6),
+    }
+    if fsr_nm is not None:
+        circuit_metrics["fsr_nm"] = round(fsr_nm, 6)
+    if q_factor is not None:
+        circuit_metrics["q_factor"] = round(q_factor, 4)
+    if bw_3db_nm is not None:
+        circuit_metrics["bandwidth_3db_nm"] = round(bw_3db_nm, 6)
+    if gd_ps is not None:
+        circuit_metrics["group_delay_ps"] = round(gd_ps, 6)
+
+    tel_status = (
+        "diverged"
+        if diverged
+        else (
+            "not_converged"
+            if (residual is None or residual > THERMAL["residual_limit"])
+            else "converged"
+        )
+    )
     return {
         "ports": ports,
         "s_by_wl": s_by_wl,
-        "mode_table": [{"mode_index": 1, "neff": 2.44, "overlap": 0.99}],
-        "circuit_metrics": {
-            "fsr_nm": round(fsr_nm, 6),
-            "q_factor": round(q_factor, 4),
-            "extinction_ratio_db": round(er_db, 6),
-            "insertion_loss_db": round(il_db, 6),
-            "bandwidth_3db_nm": round(bw_3db_nm, 6),
-            "group_delay_ps": round(gd_ps, 6),
-            "IL_max_db": round(il_db, 6),
-            "ER_min_db": round(er_db, 6),
-            "return_loss_min_db": 40.0,
-            "crosstalk_max_db": -35.0,
-        },
-        "solver_telemetry": {"status": "diverged" if diverged else "converged", "residual": residual, "diverged": diverged},
+        "mode_table": [],
+        "circuit_metrics": circuit_metrics,
+        "solver_telemetry": {"status": tel_status, "residual": residual, "diverged": diverged},
         "extra_diagnosis": [],
     }
 
@@ -719,7 +776,8 @@ class InterconnectSolverAdapter(RegisteredAdapter):
         mode_table: list[dict[str, Any]] = []
         diagnosis: list[str] = []
         seen_diag: set[str] = set()
-        worst_residual = 0.0
+        worst_residual: float | None = None
+        any_missing_residual = False
         any_diverged = False
         conv_status = "converged"
         all_ports: list[str] = []
@@ -735,17 +793,92 @@ class InterconnectSolverAdapter(RegisteredAdapter):
             else:
                 metrics_map["ER_change_max_db"] = 0.0
 
+            ports = data.get("ports") or []
+            p_in = ports[0] if ports else "p1"
+            s_by_wl_trial = data.get("s_by_wl") or []
+            seen_scopes: dict[str, set[tuple[str, str, tuple[float, float] | None]]] = {}
             goal_verdicts: dict[str, bool] = {}
             numeric_passes = True
             for g in spec["goals_v2"]:
                 m_key = g["metric"]
-                if m_key not in metrics_map:
-                    alias = _CIRCUIT_METRIC_ALIASES.get(m_key)
-                    if alias and alias in metrics_map:
-                        metrics_map[m_key] = metrics_map[alias]
+                canonical = _CIRCUIT_METRIC_ALIASES.get(m_key, m_key)
+                req_in = g.get("port_in") or ""
+                req_out = g.get("port_out") or ""
+                band = g.get("band_nm")
+                band_key = (float(band[0]), float(band[1])) if band else None
+                scope = (req_in, req_out, band_key)
+                scopes = seen_scopes.setdefault(m_key, set())
+                if scopes and scope not in scopes:
+                    raise ValueError(f"Conflicting goal scopes for metric '{m_key}'")
+                scopes.add(scope)
+
+                if req_in and req_in != p_in:
+                    raise ValueError(f"Goal '{g['id']}' requires unobserved input port '{req_in}' (observed '{p_in}')")
+
+                if req_out or band is not None:
+                    if not s_by_wl_trial:
+                        raise ValueError(f"Goal '{g['id']}' requires scoped S-parameter evidence not produced by engine 'interconnect'")
+                    if band is not None:
+                        lo, hi = float(band[0]), float(band[1])
+                        if not (math.isfinite(lo) and math.isfinite(hi) and lo <= hi):
+                            raise ValueError(f"Goal '{g['id']}' specifies invalid band_nm {band!r}")
+                        scoped_samples = [(wl, out) for wl, out in s_by_wl_trial if lo - 1e-9 <= wl <= hi + 1e-9]
+                        if not scoped_samples:
+                            raise ValueError(f"Goal '{g['id']}' band_nm {band!r} has no observed wavelength samples")
                     else:
-                        raise ValueError(f"Metric '{m_key}' required by goal '{g['id']}' was not produced by engine 'interconnect'")
-                val = float(metrics_map[m_key])
+                        scoped_samples = list(s_by_wl_trial)
+
+                    if req_out:
+                        if any(req_out not in out for _, out in scoped_samples):
+                            raise ValueError(f"Goal '{g['id']}' requires unobserved output port '{req_out}'")
+                        target_ports = (req_out,)
+                    else:
+                        obs_ports = list(scoped_samples[0][1].keys())
+                        if len(obs_ports) == 1:
+                            target_ports = (obs_ports[0],)
+                        elif (
+                            src.get("builder_id") == "thermo_optic_mzi_switch"
+                            and all("p3" in out and "p4" in out for _, out in scoped_samples)
+                        ):
+                            target_ports = ("p3", "p4")
+                        elif len(ports) >= 2 and all(ports[1] in out for _, out in scoped_samples):
+                            target_ports = (ports[1],)
+                        else:
+                            raise ValueError(f"Goal '{g['id']}' requires explicit port_out for multi-channel INTERCONNECT evidence")
+
+                    if canonical in ("insertion_loss_db", "IL_max_db"):
+                        scoped_pows = [
+                            max(
+                                1e-12,
+                                max(float(out[tp][0]) ** 2 + float(out[tp][1]) ** 2 for tp in target_ports),
+                            )
+                            for _, out in scoped_samples
+                        ]
+                        val = round(-10.0 * math.log10(min(scoped_pows)), 6)
+                        metrics_map[m_key] = val
+                    elif canonical in ("extinction_ratio_db", "ER_min_db"):
+                        scoped_pows = [
+                            max(
+                                1e-12,
+                                max(float(out[tp][0]) ** 2 + float(out[tp][1]) ** 2 for tp in target_ports),
+                            )
+                            for _, out in scoped_samples
+                        ]
+                        val = round(10.0 * math.log10(max(scoped_pows) / min(scoped_pows)), 6)
+                        metrics_map[m_key] = val
+                    else:
+                        raise ValueError(
+                            f"Goal '{g['id']}' port/band scoping is not supported for INTERCONNECT metric '{m_key}'"
+                        )
+                else:
+                    if m_key not in metrics_map:
+                        alias = _CIRCUIT_METRIC_ALIASES.get(m_key)
+                        if alias and alias in metrics_map:
+                            metrics_map[m_key] = metrics_map[alias]
+                        else:
+                            raise ValueError(f"Metric '{m_key}' required by goal '{g['id']}' was not produced by engine 'interconnect'")
+                    val = float(metrics_map[m_key])
+
                 thr = float(g["threshold"])
                 passed = (val <= thr) if g["comparator"] == "lte" else (val >= thr)
                 goal_verdicts[g["id"]] = passed
@@ -762,11 +895,9 @@ class InterconnectSolverAdapter(RegisteredAdapter):
                 "failed_gates": [],
             })
 
-            ports = data.get("ports") or []
             if ports and not all_ports:
                 all_ports = list(ports)
-            p_in = ports[0] if ports else "p1"
-            for wl, outputs in data.get("s_by_wl") or ():
+            for wl, outputs in s_by_wl_trial:
                 s_matrix.append({
                     "candidate_id": cid,
                     "corner_id": kid,
@@ -797,9 +928,16 @@ class InterconnectSolverAdapter(RegisteredAdapter):
                 any_diverged = True
             if tel.get("status") in ("diverged", "failed"):
                 conv_status = tel["status"]
+            elif tel.get("status") != "converged" and conv_status == "converged":
+                conv_status = tel.get("status") or "not_converged"
             res_val = tel.get("residual")
-            if isinstance(res_val, (int, float)) and math.isfinite(res_val):
-                worst_residual = max(worst_residual, float(res_val))
+            if isinstance(res_val, (int, float)) and not isinstance(res_val, bool) and math.isfinite(res_val):
+                worst_residual = float(res_val) if worst_residual is None else max(worst_residual, float(res_val))
+            else:
+                any_missing_residual = True
+
+        if any_missing_residual and conv_status == "converged":
+            conv_status = "not_converged"
 
         passing = sum(1 for row in candidate_results if row["numeric_passes"])
         label = (

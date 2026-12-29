@@ -125,6 +125,17 @@ class MockLumericalHost:
     def emepropagate(self):
         self.calls.append("emepropagate")
 
+    def emesweep(self, kind: str = "wavelength sweep"):
+        self.calls.append(f"emesweep:{kind}")
+
+    def getemesweep(self, _name: str):
+        n = len(self.grid)
+        return {
+            "wavelength": [w * 1e-9 for w in self.grid],
+            "s11": [0.02 + 0j] * n,
+            "s21": [0.95 + 0.05j] * n,
+        }
+
     def getdata(self, obj: str, prop: str):
         if obj in self.mode_data_override and prop in self.mode_data_override[obj]:
             return self.mode_data_override[obj][prop]
