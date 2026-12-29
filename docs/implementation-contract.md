@@ -400,13 +400,17 @@ synchronized with verified readback) → 1×2 Y-branch combiner topology
 (`excitation_port: "p1"`, `signal_ports: ["p2"]`) with worst-case passband
 insertion loss `-10 log10(min_wl |S(p2, p1, wl)|^2)` and passive energy gate
 `sum(|S|^2) <= 1.002`. Both sides require real named `S21` and `S31` blocks in
-the upstream `.sparam` (never fabricating missing branch amplitudes), verified
-`TE0` / mode-1 consistency, and zero un-deembedded `reference_planes_um`. For
-parameterized MMI cases (`fdtd`, `mode_varfdtd`, `mode_eme`), `reference_planes`
-records each engine's actual port/monitor measurement coordinates (`2.0 µm` for
-FDTD, `2.3 µm` left / `2.0 µm` right expansion monitors for varFDTD, `4.0 µm`
-group boundaries for EME) without fabricating de-embedding; cross-plane pairing
-is rejected. For `mmi_2x2` (`fdtd` / `mode_eme`), ports (`p1`/`p2`
+the upstream `.sparam` (never fabricating missing branch amplitudes), omit
+unobserved reflection `S11` rather than zero-filling return loss or aliasing
+reflection as crosstalk (goals requiring absent RL/XT fail closed), reject
+duplicate `.sparam` `# key:` headers, reject non-`TE0`/non-mode-1 mappings in
+INTERCONNECT (including explicit `port_mappings`), and reject non-zero
+un-deembedded `reference_planes_um`. For parameterized MMI cases (`fdtd`,
+`mode_varfdtd`, `mode_eme`), `reference_planes` normalizes candidate units to
+`µm` and records both body-relative offsets (`2.0 µm` for FDTD, `2.3 µm` left /
+`2.0 µm` right expansion monitors for varFDTD, `4.0 µm` group boundaries for
+EME) and per-trial coordinates (`trial_planes_um`) without fabricating
+de-embedding; cross-plane pairing is rejected. For `mmi_2x2` (`fdtd` / `mode_eme`), ports (`p1`/`p2`
 left, `p3`/`p4` right), `p1` fundamental TE0 excitation, `p3`/`p4` signal ports,
 and `IL_max_db` / `modal_excess_loss_max_db` formulas are aligned across tiers;
 remaining L0/L1 vs L2 deltas reflect genuine physical-model approximations (1D EIM

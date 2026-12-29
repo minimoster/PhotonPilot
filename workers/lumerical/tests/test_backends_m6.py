@@ -997,3 +997,259 @@ class PairingContractAndStatsTest(unittest.TestCase):
         builder_ref["pairing_contract"]["builder_id"] = "mmi_1x2"
         with self.assertRaisesRegex(ValueError, "Pairing contract mismatch.*builder_id"):
             compare(cand, builder_ref, OFFLINE)
+
+    def test_r2_h1_missing_s11_keeps_il_valid_and_rejects_rl_and_xt_goals(self):
+        from photonpilot_worker.engines import write_sparam
+
+        wls = (1545.0, 1547.5, 1550.0, 1552.5, 1555.0)
+        sp_no_s11 = self.root / "mmi_no_s11.sparam"
+        write_sparam(
+            sp_no_s11,
+            [
+                {
+                    "candidate_id": "baseline",
+                    "corner_id": "nominal",
+                    "wavelength_nm": wl,
+                    "port_in": "p1",
+                    "outputs": {"p2": [0.68, 0.0], "p3": [0.68, 0.0]},
+                }
+                for wl in wls
+            ],
+            ports=["p1", "p2", "p3"],
+        )
+        sp_sha = sha256(sp_no_s11.read_bytes()).hexdigest()
+        circuit_case = next(c for c in SUITE if c.name == "circuit")
+
+        # 1) Transmission-only IL goal succeeds cleanly without fabricating p1/RL/XT.
+        il_spec = case_spec(circuit_case)
+        il_spec["upstream_artifacts"] = [dict(role="sparam_compact_model", asset_id="mmi_1x2_mode_eme", sha256=sp_sha)]
+        il_rec = offline_run(il_spec, upstream_files={"mmi_1x2_mode_eme": sp_no_s11})
+        metrics = il_rec["result"]["candidate_results"][0]["metrics_map"]
+        self.assertLess(metrics["insertion_loss_db"], 0.6)
+        self.assertNotIn("return_loss_min_db", metrics)
+        self.assertNotIn("crosstalk_max_db", metrics)
+        for sample in il_rec["result"]["s_matrix"]:
+            self.assertNotIn("p1", sample["outputs"])
+
+        # 2) Goals requiring RL (>= 80 dB) or XT (<= -80 dB) MUST fail closed (never flip to 120 / -120 dB pass).
+        for metric, comp, thr in (
+            ("return_loss_min_db", "gte", 80.0),
+            ("return_loss_db", "gte", 80.0),
+            ("crosstalk_max_db", "lte", -80.0),
+            ("crosstalk_db", "lte", -80.0),
+        ):
+            with self.subTest(metric=metric):
+                bad_spec = deepcopy(il_spec)
+                bad_spec["goals_v2"] = [dict(id="g_bad", metric=metric, comparator=comp, threshold=thr)]
+                with self.assertRaisesRegex(ValueError, "not produced by engine 'interconnect'"):
+                    offline_run(bad_spec, upstream_files={"mmi_1x2_mode_eme": sp_no_s11})
+
+    def test_r2_h2_explicit_port_mappings_cannot_relabel_interconnect_te0_as_tm1(self):
+        from photonpilot_worker.engines import InterconnectSolverAdapter, write_sparam
+        from test_v261_native_regressions import _make_api
+
+        wls = (1545.0, 1547.5, 1550.0, 1552.5, 1555.0)
+        sp = self.root / "tm1_mmi.sparam"
+        write_sparam(
+            sp,
+            [
+                {
+                    "candidate_id": "baseline",
+                    "corner_id": "nominal",
+                    "wavelength_nm": wl,
+                    "port_in": "p1",
+                    "outputs": {"p1": [0.01, 0.0], "p2": [0.68, 0.0], "p3": [0.68, 0.0]},
+                }
+                for wl in wls
+            ],
+            ports=["p1", "p2", "p3"],
+            mode_indices={"p1": 2, "p2": 2, "p3": 2},
+            mode_labels={"p1": "TM1", "p2": "TM1", "p3": "TM1"},
+        )
+        sp_sha = sha256(sp.read_bytes()).hexdigest()
+        circuit_case = next(c for c in SUITE if c.name == "circuit")
+        port_mappings = [
+            {"port_id": p, "monitor_object": f"ONA_1::{p}", "result_dataset": "S", "mode_index": 2}
+            for p in ("p1", "p2", "p3")
+        ]
+
+        # Both offline, native, and build_pairing_contract MUST reject mode_index=2 / TM1 relabeling!
+        off_spec = case_spec(circuit_case)
+        off_spec["port_mappings"] = port_mappings
+        off_spec["upstream_artifacts"] = [dict(role="sparam_compact_model", asset_id="mmi_1x2_mode_eme", sha256=sp_sha)]
+        with self.assertRaisesRegex(ValueError, "fundamental TE0|mode_index=1"):
+            offline_run(off_spec, upstream_files={"mmi_1x2_mode_eme": sp})
+
+        nat_spec = case_spec(circuit_case, licensed=True)
+        nat_spec["port_mappings"] = port_mappings
+        nat_spec["upstream_artifacts"] = [dict(role="sparam_compact_model", asset_id="mmi_1x2_mode_eme", sha256=sp_sha)]
+        ona_tr = {"wavelength_nm": list(wls), "TE0 transmission": [0.95 + 0j] * len(wls)}
+        with self.assertRaisesRegex(ValueError, "fundamental TE0|mode_index=1"):
+            InterconnectSolverAdapter(api=_make_api(icp_tr=ona_tr)).run(
+                nat_spec, work_dir=self.root / "nat_tm1", upstream_files={"mmi_1x2_mode_eme": sp}
+            )
+        with self.assertRaisesRegex(ValueError, "fundamental TE0|mode_index=1"):
+            build_pairing_contract(nat_spec, upstream_files={"mmi_1x2_mode_eme": sp})
+
+    def test_r2_h3_duplicate_sparam_headers_rejected(self):
+        try:
+            deps()
+        except DependencyMissing:
+            self.skipTest("requires physics extras")
+
+        folder = self.root / "r2_h3"
+        run_suite(folder)
+        ref_path = folder / "reference.json"
+        base_archive = json.loads(ref_path.read_text(encoding="utf-8"))
+        sp_orig = next(folder.glob("*.sparam")).read_text(encoding="utf-8")
+
+        for tag, prefix_line in (
+            ("dup_backend_id", "# backend_id: l2_lumerical_native\n"),
+            ("dup_ref_planes", "# reference_planes_um: p1:0,p2:99,p3:0\n"),
+            ("dup_mode_indices", "# mode_indices: p1:2,p2:2,p3:2\n"),
+        ):
+            with self.subTest(case=tag):
+                mutated = prefix_line + sp_orig
+                with self.assertRaisesRegex(ValueError, "Duplicate .sparam metadata header"):
+                    parse_sparam(mutated)
+                raw_b = mutated.encode("utf-8")
+                new_sha = sha256(raw_b).hexdigest()
+                (folder / f"{new_sha}.sparam").write_bytes(raw_b)
+                arch = deepcopy(base_archive)
+                c_rec = arch["cases"]["circuit"]
+                c_rec["spec"]["upstream_artifacts"][0]["sha256"] = new_sha
+                attach_evidence_v2(c_rec["spec"], c_rec["result"])
+                p = folder / f"{tag}.json"
+                p.write_text(json.dumps(arch), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Duplicate .sparam metadata header"):
+                    open_source_paired_report(p)
+
+    def test_r2_h4_open_source_checks_consistent_on_archive_root_and_direct_compare(self):
+        try:
+            deps()
+        except DependencyMissing:
+            self.skipTest("requires physics extras")
+
+        folder = self.root / "r2_h4"
+        run_suite(folder)
+        ref_path = folder / "reference.json"
+        base_archive = json.loads(ref_path.read_text(encoding="utf-8"))
+
+        # 1) Top-level archive commercial markers MUST be rejected by open_source_paired_report.
+        for tag, extra in (
+            ("root_backend", {"backend_id": "l2_lumerical_native"}),
+            ("root_tier", {"fidelity_tier": L2}),
+            ("root_exec_mode", {"execution_mode": "lumerical"}),
+        ):
+            with self.subTest(case=tag):
+                arch = dict(base_archive, **extra)
+                p = folder / f"{tag}.json"
+                p.write_text(json.dumps(arch), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "commercial|l2_lumerical_native|lumerical"):
+                    open_source_paired_report(p)
+
+        # 2) Direct compare(..., require_open_source=True, upstream_files=...) MUST reject commercial single-header .sparam!
+        sp_orig = next(folder.glob("*.sparam")).read_text(encoding="utf-8")
+        comm_sp_text = "\n".join(
+            ln for ln in sp_orig.splitlines()
+            if not ln.startswith("# provenance:") and not ln.startswith("# fidelity_tier:")
+        ).replace("backend_id: l0_analytic", "backend_id: l2_lumerical_native") + "\n"
+        comm_bytes = comm_sp_text.encode("utf-8")
+        comm_sha = sha256(comm_bytes).hexdigest()
+        comm_sp = folder / f"{comm_sha}.sparam"
+        comm_sp.write_bytes(comm_bytes)
+
+        circuit_case = next(c for c in SUITE if c.name == "circuit")
+        ref_spec = case_spec(circuit_case)
+        ref_spec["upstream_artifacts"] = [dict(role="sparam_compact_model", asset_id="mmi_1x2_mode_eme", sha256=comm_sha)]
+        ref_rec = offline_run(ref_spec, upstream_files={"mmi_1x2_mode_eme": comm_sp})
+        cand_spec = deepcopy(ref_spec)
+        cand_spec.update(fidelity_tier=L1, solver_backend="l1_scipy_fdms", max_cost_units=10)
+        cand_rec = offline_run(cand_spec, upstream_files={"mmi_1x2_mode_eme": comm_sp})
+
+        with self.assertRaisesRegex(ValueError, "commercial|l2_lumerical_native"):
+            compare(
+                cand_rec,
+                ref_rec,
+                OFFLINE,
+                upstream_files={"mmi_1x2_mode_eme": comm_sp},
+                require_open_source=True,
+            )
+
+    def test_r2_h5_mmi_reference_planes_unit_normalization_and_multitrial_sweep(self):
+        # 1) 32.5 um vs 32500 nm MUST produce identical normalized reference planes (-18.25 / +18.25 um, never -16252 um).
+        mmi_case = next(c for c in SUITE if c.name == "mmi_1x2_fdtd")
+        spec_um = case_spec(mmi_case, mesh=2)
+        spec_nm = deepcopy(spec_um)
+        spec_nm["parameters"][0]["unit"] = "nm"
+        spec_nm["parameters"][0]["bounds"] = [b * 1000.0 for b in spec_nm["parameters"][0]["bounds"]]
+        spec_nm["candidates"][0]["values"]["mmi_length"] = 32500.0
+
+        rec_um = offline_run(spec_um)
+        rec_nm = offline_run(spec_nm)
+        rp_um = rec_um["pairing_contract"]["reference_planes"]
+        rp_nm = rec_nm["pairing_contract"]["reference_planes"]
+        self.assertEqual(rp_um, rp_nm)
+        self.assertAlmostEqual(rp_nm["port_x_um"]["p1"], -18.25, places=9)
+        self.assertAlmostEqual(rp_nm["port_x_um"]["p2"], 18.25, places=9)
+        self.assertAlmostEqual(
+            rec_um["result"]["candidate_results"][0]["metrics_map"]["IL_max_db"],
+            rec_nm["result"]["candidate_results"][0]["metrics_map"]["IL_max_db"],
+            places=6,
+        )
+
+        # 2) Multi-trial sweep 32.5 -> 24 um across FDTD, varFDTD, EME records exact per-trial coordinates for BOTH trials.
+        for case_name, expected_c2_p1 in (
+            ("mmi_1x2_fdtd", -14.0),
+            ("planar", -14.3),
+            ("mmi_1x2_mode_eme", -16.0),
+        ):
+            with self.subTest(case=case_name):
+                sweep_spec = case_spec(next(c for c in SUITE if c.name == case_name))
+                sweep_spec["candidates"] = [
+                    {"id": "c32", "values": {"mmi_length": 32.5}},
+                    {"id": "c24", "values": {"mmi_length": 24.0}},
+                ]
+                sweep_spec["max_trials"] = 2
+                rp = build_pairing_contract(sweep_spec)["reference_planes"]
+                self.assertNotIn("port_x_um", rp)
+                self.assertAlmostEqual(rp["trial_planes_um"]["c32:nominal"]["mmi_length_um"], 32.5, places=9)
+                self.assertAlmostEqual(rp["trial_planes_um"]["c24:nominal"]["mmi_length_um"], 24.0, places=9)
+                self.assertAlmostEqual(rp["trial_planes_um"]["c24:nominal"]["port_x_um"]["p1"], expected_c2_p1, places=9)
+
+    def test_r2_m6_allow_case_rejections_handles_missing_upstream_role_or_asset_id(self):
+        try:
+            deps()
+        except DependencyMissing:
+            self.skipTest("requires physics extras")
+
+        folder = self.root / "r2_m6"
+        run_suite(folder)
+        ref_path = folder / "reference.json"
+        base_archive = json.loads(ref_path.read_text(encoding="utf-8"))
+
+        for missing_key in ("role", "asset_id"):
+            with self.subTest(missing_key=missing_key):
+                arch = deepcopy(base_archive)
+                # Keep waveguide + circuit only to verify waveguide stats survive while malformed circuit is rejected.
+                arch["cases"] = {
+                    "waveguide": arch["cases"]["waveguide"],
+                    "circuit": arch["cases"]["circuit"],
+                }
+                del arch["cases"]["circuit"]["spec"]["upstream_artifacts"][0][missing_key]
+                p = folder / f"missing_{missing_key}.json"
+                p.write_text(json.dumps(arch), encoding="utf-8")
+
+                # Strict default mode raises ValueError (no raw KeyError).
+                with self.assertRaisesRegex(ValueError, missing_key):
+                    paired_report(p)
+
+                # Partial rejection mode preserves valid waveguide stats and records circuit rejection cleanly.
+                report = paired_report(p, allow_case_rejections=True)
+                self.assertIn("waveguide", report["pairs"])
+                self.assertIn("circuit", report["rejected_cases"])
+                self.assertEqual(report["summary"]["overall"]["paired_cases"], 1)
+                self.assertEqual(report["summary"]["overall"]["rejected_cases"], 1)
+                by_m = {(r["device_pack"], r["stack_id"], r["metric"]): r for r in report["summary"]["by_pack_stack_metric"]}
+                self.assertEqual(by_m[("strip_waveguide", "soi_220nm", "neff")]["rejection_rate"], 0.0)
+                self.assertEqual(by_m[("interconnect_circuit", "soi_220nm", "insertion_loss_db")]["rejection_rate"], 1.0)

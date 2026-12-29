@@ -10,7 +10,11 @@ from time import perf_counter
 from photonpilot_worker.cli import MAX_FILE, no_constant
 from photonpilot_worker.device_packs import ports_for_pack
 from photonpilot_worker.device_packs.builders_passive import mmi_reference_planes
-from photonpilot_worker.engines.interconnect_solver import load_validated_sparam, validate_circuit_sparam
+from photonpilot_worker.engines.interconnect_solver import (
+    load_validated_sparam,
+    validate_circuit_sparam,
+    validate_interconnect_modes,
+)
 from photonpilot_worker.engines.passive_common import _compute_spectral_metrics, wavelength_grid
 from photonpilot_worker.engines.sparam import parse_sparam
 from photonpilot_worker.engines.thermal_map import read_thermal_mat
@@ -372,6 +376,11 @@ def build_pairing_contract(spec, result=None, *, upstream_files=None):
         )
 
     if engine == "interconnect" and builder == "thermo_optic_mzi_switch":
+        validate_interconnect_modes(spec)
+        if mode_order != 1 or polarization != "TE0":
+            raise ValueError(
+                f"INTERCONNECT calibration only supports fundamental TE0 (mode 1); got mode_order={mode_order!r}, polarization={polarization!r}"
+            )
         excitations = {g.get("port_in", "p1") for g in spec["goals_v2"]}
         if len(excitations) != 1:
             raise ValueError("Conflicting circuit excitation ports across goals")
@@ -397,6 +406,10 @@ def build_pairing_contract(spec, result=None, *, upstream_files=None):
                 polarization = "TE0" if lbl in ("TE0", "TE") else lbl
             elif len(sp_labels) > 1:
                 polarization = "multi_mode"
+            if mode_order != 1 or polarization != "TE0":
+                raise ValueError(
+                    f"INTERCONNECT calibration only supports fundamental TE0 (mode 1); upstream .sparam declares mode_order={mode_order!r}, polarization={polarization!r}"
+                )
         elif has_sparam:
             upstream_planes = {"p1": 0.0, "p2": 0.0, "p3": 0.0}
 
@@ -707,8 +720,52 @@ def _error_row(cid, kid, name, observed, expected):
     )
 
 
+def _verify_declared_upstream_noncommercial(spec, upstream_files, *, require_files=False):
+    declared = spec.get("upstream_artifacts")
+    if not declared:
+        return
+    if not isinstance(declared, list):
+        raise ValueError("Invalid upstream_artifacts declaration")
+    for artifact in declared:
+        if not isinstance(artifact, dict):
+            raise ValueError("Malformed upstream artifact entry")
+        role = artifact.get("role")
+        asset_id = artifact.get("asset_id")
+        if role not in ("temperature_map", "sparam_compact_model"):
+            raise ValueError(f"Unsupported or missing upstream artifact role: {role!r}")
+        if not isinstance(asset_id, str) or not asset_id.strip():
+            raise ValueError("Upstream artifact declaration missing required 'asset_id'")
+        local = None
+        if upstream_files:
+            if asset_id in upstream_files:
+                local = Path(upstream_files[asset_id])
+            elif role in upstream_files:
+                local = Path(upstream_files[role])
+        if local is None:
+            if require_files:
+                raise ValueError(
+                    f"Pure open-source compare requires upstream_files for '{asset_id}' ({role}) to verify non-commercial provenance"
+                )
+            continue
+        digest = artifact.get("sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest.lower()):
+            raise ValueError("Unpinned reference input")
+        if sha256(local.read_bytes()).hexdigest() != digest.lower():
+            raise ValueError("Reference artifact mismatch")
+        _verify_offline_artifact_noncommercial(local, role)
+
+
 def compare(candidate, reference, source, *, upstream_files=None, require_open_source=False):
     cal_meta = calibration_metadata(source)
+    if require_open_source and source != OFFLINE:
+        raise ValueError("Pure open-source chain cannot consume licensed Lumerical references")
+    if source == OFFLINE and (require_open_source or upstream_files is not None):
+        _verify_declared_upstream_noncommercial(
+            reference["spec"], upstream_files, require_files=require_open_source
+        )
+        _verify_declared_upstream_noncommercial(
+            candidate["spec"], upstream_files, require_files=require_open_source
+        )
     ref_contract = build_pairing_contract(reference["spec"], reference.get("result"), upstream_files=upstream_files)
     cand_contract = build_pairing_contract(candidate["spec"], candidate.get("result"), upstream_files=upstream_files)
     if "pairing_contract" in reference and reference["pairing_contract"] is not None:
@@ -960,6 +1017,8 @@ def paired_report(path, *, backends=None, allow_case_rejections=False, require_o
         cdep = archive["commercial_dependency"]
         if type(cdep) is not bool or cdep is not cal_meta["commercial_dependency"]:
             raise ValueError("Contradictory archive commercial_dependency")
+    if source == OFFLINE:
+        _check_no_commercial_markers(archive, "Offline reference archive")
     cases = archive["cases"]
     if not isinstance(cases, dict) or not cases:
         raise ValueError("Empty reference archive")
@@ -968,20 +1027,33 @@ def paired_report(path, *, backends=None, allow_case_rejections=False, require_o
     rejected_cases = {}
     for name, ref in sorted(cases.items()):
         try:
+            if not isinstance(ref, dict) or not isinstance(ref.get("spec"), dict):
+                raise ValueError("Case record missing valid spec object")
             spec = deepcopy(ref["spec"])
             files = {}
-            for artifact in spec.get("upstream_artifacts", []):
-                role = artifact["role"]
-                suffix = {"temperature_map": ".mat", "sparam_compact_model": ".sparam"}[role]
+            declared_upstream = spec.get("upstream_artifacts")
+            if declared_upstream is not None and not isinstance(declared_upstream, list):
+                raise ValueError("Case upstream_artifacts must be a list")
+            for artifact in declared_upstream or ():
+                if not isinstance(artifact, dict):
+                    raise ValueError("Upstream artifact declaration must be an object")
+                role = artifact.get("role")
+                suffix_map = {"temperature_map": ".mat", "sparam_compact_model": ".sparam"}
+                if not isinstance(role, str) or role not in suffix_map:
+                    raise ValueError(f"Upstream artifact declaration missing or unsupported 'role': {role!r}")
+                asset_id = artifact.get("asset_id")
+                if not isinstance(asset_id, str) or not asset_id.strip():
+                    raise ValueError("Upstream artifact declaration missing required 'asset_id'")
+                suffix = suffix_map[role]
                 digest = artifact.get("sha256")
-                if not digest:
+                if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest.lower()):
                     raise ValueError("Unpinned reference input")
                 local = (path.parent / (digest + suffix)).resolve()
                 if local.parent != path.parent or sha256(local.read_bytes()).hexdigest() != digest:
                     raise ValueError("Reference artifact mismatch")
                 if source == OFFLINE:
                     _verify_offline_artifact_noncommercial(local, role)
-                files[artifact["asset_id"]] = local
+                files[asset_id] = local
             reference_measurements(ref, source, upstream_files=files, require_open_source=require_open_source)
             spec.update(execution_mode="demo", fidelity_tier=L1, max_cost_units=tier_cost(L1) * spec["max_trials"])
             spec.pop("solver_backend", None)

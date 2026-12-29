@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .registry import SOLVER_REGIONS, STACKS, ports_for_pack, resolve_builder
+from ..guardrails import convert_unit, normalize_spec_for_execution, target_param_unit
 
 _ENGINE_EXTENSION = {
     "mode_fde": ".lms",
@@ -22,8 +23,36 @@ _VARFDTD_SOURCE_SHIFT_UM = 0.4
 _EME_TAPER_SPAN_UM = 4.0
 
 
+def _mmi_trial_lengths_um(spec: dict[str, Any], builder_id: str | None) -> dict[str, float]:
+    """Return unit-normalized MMI length in um for every (candidate_id, corner_id) trial."""
+    default_um = 128.0 if builder_id == "mmi_2x2" else 32.5
+    norm_spec = normalize_spec_for_execution(spec) if spec.get("parameters") else spec
+    params = norm_spec.get("parameters") or ()
+    param_by_name = {p["name"]: p for p in params if isinstance(p, dict) and "name" in p}
+    mmi_param = param_by_name.get("mmi_length")
+    mmi_unit = mmi_param.get("unit", "um") if mmi_param else "um"
+    candidates = norm_spec.get("candidates") or ()
+    corners = norm_spec.get("corners") or ({"id": "nominal", "offsets": {}},)
+    out: dict[str, float] = {}
+    for cand in candidates:
+        cid = str(cand.get("id", "baseline"))
+        vals = cand.get("values") or {}
+        for corner in corners:
+            kid = str(corner.get("id", "nominal"))
+            offsets = corner.get("offsets") or {}
+            if "mmi_length" in vals:
+                raw_val = float(vals["mmi_length"]) + float(offsets.get("mmi_length", 0.0))
+                length_um = float(convert_unit(raw_val, mmi_unit, "um"))
+            else:
+                length_um = default_um
+            out[f"{cid}:{kid}"] = round(length_um, 9)
+    if not out:
+        out["baseline:nominal"] = default_um
+    return out
+
+
 def mmi_reference_planes(spec: dict[str, Any], engine: str | None = None) -> dict[str, Any]:
-    """Return exact physical port/monitor reference planes derived from builder geometry."""
+    """Return exact physical port/monitor reference planes derived from unit-normalized builder geometry."""
     eng = engine or spec["engine"]
     src = spec["project_source"]
     builder_id = src.get("builder_id")
@@ -35,39 +64,62 @@ def mmi_reference_planes(spec: dict[str, Any], engine: str | None = None) -> dic
             "ports": list(ports),
             "deembedded_to_common_plane": False,
         }
-    mmi_len_um = _mmi_nominal_length(spec, builder_id) * 1e6
-    half_len_um = 0.5 * mmi_len_um
-    layout = _port_layout(ports, (mmi_len_um + 12.0) * 1e-6, builder_id, mmi_len=mmi_len_um * 1e-6)
-    y_map = {pid: round(y_m * 1e6, 6) for pid, _x_m, y_m, _side in layout}
+    trial_lengths = _mmi_trial_lengths_um(spec, builder_id)
+    first_len_um = next(iter(trial_lengths.values()))
+    sample_layout = _port_layout(ports, (first_len_um + 12.0) * 1e-6, builder_id, mmi_len=first_len_um * 1e-6)
+    y_map = {pid: round(y_m * 1e6, 6) for pid, _x_m, y_m, _side in sample_layout}
     offsets_um: dict[str, float] = {}
-    x_map: dict[str, float] = {}
     extra: dict[str, Any] = {}
     if eng == "mode_eme":
-        for pid, _x_m, _y_m, side in layout:
+        for pid, _x_m, _y_m, _side in sample_layout:
             offsets_um[pid] = _EME_TAPER_SPAN_UM
-            x_map[pid] = round((-half_len_um - _EME_TAPER_SPAN_UM) if side == "left" else (half_len_um + _EME_TAPER_SPAN_UM), 6)
         definition = "eme_group_boundary_ports"
     elif eng == "mode_varfdtd":
-        in_x_um = layout[0][1] * 1e6
-        extra["source_x_um"] = round(in_x_um + _VARFDTD_SOURCE_SHIFT_UM, 6)
-        for pid, x_m, _y_m, side in layout:
+        extra["source_offset_from_body_um"] = round(_FDTD_PORT_OFFSET_UM - _VARFDTD_SOURCE_SHIFT_UM, 6)
+        for pid, _x_m, _y_m, side in sample_layout:
             off = _FDTD_PORT_OFFSET_UM + (_VARFDTD_LEFT_MONITOR_SHIFT_UM if side == "left" else 0.0)
             offsets_um[pid] = round(off, 6)
-            mx_um = (x_m * 1e6 - _VARFDTD_LEFT_MONITOR_SHIFT_UM) if side == "left" else (x_m * 1e6)
-            x_map[pid] = round(mx_um, 6)
         definition = "varfdtd_expansion_monitors"
     else:
-        for pid, x_m, _y_m, _side in layout:
+        for pid, _x_m, _y_m, _side in sample_layout:
             offsets_um[pid] = _FDTD_PORT_OFFSET_UM
-            x_map[pid] = round(x_m * 1e6, 6)
         definition = "fdtd_access_waveguide_ports"
+
+    trial_planes_um: dict[str, dict[str, Any]] = {}
+    for tkey, length_um in trial_lengths.items():
+        half_len_um = 0.5 * length_um
+        layout = _port_layout(ports, (length_um + 12.0) * 1e-6, builder_id, mmi_len=length_um * 1e-6)
+        x_map: dict[str, float] = {}
+        t_entry: dict[str, Any] = {"mmi_length_um": round(length_um, 6)}
+        if eng == "mode_eme":
+            for pid, _x_m, _y_m, side in layout:
+                x_map[pid] = round((-half_len_um - _EME_TAPER_SPAN_UM) if side == "left" else (half_len_um + _EME_TAPER_SPAN_UM), 6)
+        elif eng == "mode_varfdtd":
+            in_x_um = layout[0][1] * 1e6
+            t_entry["source_x_um"] = round(in_x_um + _VARFDTD_SOURCE_SHIFT_UM, 6)
+            for pid, x_m, _y_m, side in layout:
+                mx_um = (x_m * 1e6 - _VARFDTD_LEFT_MONITOR_SHIFT_UM) if side == "left" else (x_m * 1e6)
+                x_map[pid] = round(mx_um, 6)
+        else:
+            for pid, x_m, _y_m, _side in layout:
+                x_map[pid] = round(x_m * 1e6, 6)
+        t_entry["port_x_um"] = x_map
+        trial_planes_um[tkey] = t_entry
+
+    unique_lengths = {entry["mmi_length_um"] for entry in trial_planes_um.values()}
+    if len(unique_lengths) == 1:
+        sole = next(iter(trial_planes_um.values()))
+        extra["port_x_um"] = dict(sole["port_x_um"])
+        if "source_x_um" in sole:
+            extra["source_x_um"] = sole["source_x_um"]
+
     return {
         "definition": definition,
         "engine": eng,
         "deembedded_to_common_plane": False,
         "port_offset_from_body_um": offsets_um,
-        "port_x_um": x_map,
         "y_offset_um": y_map,
+        "trial_planes_um": trial_planes_um,
         **extra,
     }
 
@@ -130,11 +182,8 @@ def _configure_broadband_globals(app: Any, wl: dict[str, Any]) -> None:
 
 
 def _mmi_nominal_length(spec: dict[str, Any], builder_id: str | None) -> float:
-    for cand in spec.get("candidates") or ():
-        vals = cand.get("values") or {}
-        if "mmi_length" in vals:
-            return float(vals["mmi_length"]) * 1e-6
-    return 128e-6 if builder_id == "mmi_2x2" else 32.5e-6
+    lengths = _mmi_trial_lengths_um(spec, builder_id)
+    return next(iter(lengths.values())) * 1e-6
 
 
 def _setup_solver_region(

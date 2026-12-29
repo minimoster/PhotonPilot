@@ -189,7 +189,10 @@ def parse_sparam(text: str) -> dict[str, Any]:
             body = line[1:].strip()
             if ":" in body:
                 k, v = body.split(":", 1)
-                metadata[k.strip()] = v.strip()
+                key = k.strip()
+                if key in metadata:
+                    raise ValueError(f"Duplicate .sparam metadata header '{key}'")
+                metadata[key] = v.strip()
             idx += 1
             continue
         m = _BLOCK_HEADER_RE.match(line)
