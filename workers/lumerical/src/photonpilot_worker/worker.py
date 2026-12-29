@@ -59,6 +59,62 @@ def _has_module(name: str) -> bool:
         return False
 
 
+_WIN_DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD"
+
+
+def _win_pathext_candidates(name: str, pathext_env: str | None = None) -> list[str]:
+    raw_exts = (
+        pathext_env if pathext_env is not None else os.environ.get("PATHEXT")
+    ) or _WIN_DEFAULT_PATHEXT
+    exts: list[str] = []
+    seen: set[str] = set()
+    for part in raw_exts.split(";"):
+        ext = part.strip().rstrip(".")
+        if not ext:
+            continue
+        if not ext.startswith("."):
+            ext = "." + ext
+        key = ext.upper()
+        if key not in seen:
+            seen.add(key)
+            exts.append(ext)
+    candidates: list[str] = []
+    if any(name.upper().endswith(ext.upper()) for ext in exts):
+        candidates.append(name)
+    for ext in exts:
+        lower = name + ext.lower()
+        candidates.append(lower)
+        exact = name + ext
+        if exact != lower:
+            candidates.append(exact)
+    return candidates
+
+
+def _resolve_windows_bare_on_path(
+    cmd: str,
+    path_env: str,
+    pathext_env: str | None = None,
+    *,
+    pathsep: str = os.pathsep,
+) -> str:
+    """Resolve a bare command across PATH entries using PATHEXT without CWD fallback."""
+    names = _win_pathext_candidates(cmd, pathext_env)
+    seen_dirs: set[str] = set()
+    for raw_entry in path_env.split(pathsep):
+        entry = raw_entry.strip().strip('"')
+        if not entry:
+            continue
+        norm_dir = os.path.normcase(entry)
+        if norm_dir in seen_dirs:
+            continue
+        seen_dirs.add(norm_dir)
+        for filename in names:
+            candidate = os.path.join(entry, filename)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return os.path.abspath(candidate)
+    return ""
+
+
 def resolve_l1_python(raw_override: str | None = None) -> str:
     """Resolve the host-controlled Python interpreter used for L1 execution and probing.
 
@@ -80,22 +136,16 @@ def resolve_l1_python(raw_override: str | None = None) -> str:
     if has_path_prefix:
         candidate = os.path.abspath(override)
         if not os.path.isfile(candidate) and os.name == "nt":
-            found = shutil.which(candidate)
-            if found:
-                return os.path.abspath(found)
+            for suffixed in _win_pathext_candidates(candidate):
+                if os.path.isfile(suffixed) and os.access(suffixed, os.X_OK):
+                    return os.path.abspath(suffixed)
         return candidate
     if os.name == "nt":
-        # Avoid CPython win32 shutil.which prepending os.curdir ahead of PATH for bare names.
+        # Avoid CPython win32 shutil.which prepending os.curdir ahead of PATH and
+        # Python 3.11 shutil.which skipping PATHEXT for directory-qualified paths.
         path_env = os.environ.get("PATH")
         if path_env is not None:
-            for raw_entry in path_env.split(os.pathsep):
-                entry = raw_entry.strip().strip('"')
-                if not entry:
-                    continue
-                found = shutil.which(os.path.join(entry, override))
-                if found:
-                    return os.path.abspath(found)
-            return ""
+            return _resolve_windows_bare_on_path(override, path_env)
     found = shutil.which(override)
     return os.path.abspath(found) if found else ""
 

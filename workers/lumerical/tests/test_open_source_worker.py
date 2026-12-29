@@ -26,7 +26,14 @@ from photonpilot_worker.open_source_worker import (
     probe_open_source_capabilities,
     validate_remote_artifact_bytes,
 )
-from photonpilot_worker.worker import APIError, Client, Worker, resolve_l1_python, start_job as real_start_job
+from photonpilot_worker.worker import (
+    APIError,
+    Client,
+    Worker,
+    _resolve_windows_bare_on_path,
+    resolve_l1_python,
+    start_job as real_start_job,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -615,6 +622,60 @@ class OpenSourceWorkerProtocolTests(unittest.TestCase):
                     self.assertEqual(os.path.normcase(resolve_l1_python()), os.path.normcase(ready_python))
                     caps_explicit = Worker(client, "explicit-cwd-bin", "demo", work_root).capabilities()
                 self.assertIn("l1_scipy_fdms", caps_explicit["backends"])
+            finally:
+                os.chdir(prev_cwd)
+
+    def test_windows_bare_command_pathext_python311_semantics_h3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            empty_bin = root / "empty_bin"
+            ready_bin = root / "ready_bin"
+            empty_bin.mkdir()
+            ready_bin.mkdir()
+            empty_exe = empty_bin / "python.exe"
+            ready_exe = ready_bin / "python.exe"
+            for exe in (empty_exe, ready_exe):
+                exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                exe.chmod(0o755)
+
+            prev_cwd = os.getcwd()
+            try:
+                # CWD has ready_bin/python.exe, PATH has only empty_bin -> bare 'python' and
+                # 'python.exe' MUST resolve via PATHEXT against PATH, never CWD (Python 3.11+ safe).
+                os.chdir(ready_bin)
+                hit_bare = _resolve_windows_bare_on_path(
+                    "python", str(empty_bin), pathext_env=".COM;.EXE;.BAT;.CMD", pathsep=";"
+                )
+                self.assertEqual(os.path.normcase(hit_bare), os.path.normcase(os.path.abspath(str(empty_exe))))
+                hit_ext = _resolve_windows_bare_on_path(
+                    "python.exe", str(empty_bin), pathext_env=".COM;.EXE;.BAT;.CMD", pathsep=";"
+                )
+                self.assertEqual(os.path.normcase(hit_ext), os.path.normcase(os.path.abspath(str(empty_exe))))
+
+                # Empty PATH must fail closed even when CWD contains python.exe.
+                self.assertEqual(
+                    _resolve_windows_bare_on_path("python", "", pathext_env=".COM;.EXE", pathsep=";"),
+                    "",
+                )
+
+                # Reverse with empty segments and quoted PATH entry resolves ready_bin/python.exe.
+                os.chdir(empty_bin)
+                hit_quoted = _resolve_windows_bare_on_path(
+                    "python", f';;"{ready_bin}";', pathext_env=".COM;.EXE;.BAT;.CMD", pathsep=";"
+                )
+                self.assertEqual(os.path.normcase(hit_quoted), os.path.normcase(os.path.abspath(str(ready_exe))))
+
+                # Symlinked PATH target is kept un-dereferenced (no Path.resolve()).
+                if os.name != "nt":
+                    link_bin = root / "link_bin"
+                    link_bin.mkdir()
+                    link_exe = link_bin / "python.exe"
+                    os.symlink(empty_exe, link_exe)
+                    hit_link = _resolve_windows_bare_on_path(
+                        "python", str(link_bin), pathext_env=".COM;.EXE", pathsep=";"
+                    )
+                    self.assertEqual(hit_link, os.path.abspath(str(link_exe)))
+                    self.assertTrue(Path(hit_link).is_symlink())
             finally:
                 os.chdir(prev_cwd)
 
