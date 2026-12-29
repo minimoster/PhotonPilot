@@ -92,22 +92,34 @@ def _extract_native_fde(app: Any, spec: dict[str, Any], region: str, wavelengths
     wl_mid = wavelengths_nm[len(wavelengths_nm) // 2]
     if callable(getattr(app, "setnamed", None)):
         app.setnamed(region, "wavelength", wl_mid * 1e-9)
-    n_found = int(_scalar_real(app.findmodes(), 1.0)) if callable(getattr(app, "findmodes", None)) else 1
-    num_modes = max(1, min(n_found, int((spec.get("solver_settings") or {}).get("num_modes", 4))))
+    if callable(getattr(app, "findmodes", None)):
+        n_found = int(_scalar_real(app.findmodes(), 0.0))
+        if n_found <= 0:
+            raise ValueError(f"{region} findmodes() found 0 modes at {wl_mid:.3f} nm")
+    else:
+        n_found = int((spec.get("solver_settings") or {}).get("num_modes", 1))
+    num_modes = min(n_found, int((spec.get("solver_settings") or {}).get("num_modes", 4)))
 
     mode_table: list[dict[str, Any]] = []
-    neff_c = 2.4 + 0.0j
+    neff_c: complex | None = None
     ng = 4.0
-    loss_db_cm = 0.5
+    loss_db_cm = 0.0
     te_frac = 0.96
     mode_area_um2 = 0.25
     boundary_tail = 1e-5
-    eigen_res = 1e-7
+    eigen_res: float | None = None
     bend_loss_db = 0.0
 
     for m in range(1, num_modes + 1):
         m_name = f"{region}::data::mode{m}"
-        neff_m = _scalar_complex(_safe_getdata(app, m_name, "neff"), 2.4 - 0.1 * (m - 1))
+        raw_neff = _safe_getdata(app, m_name, "neff")
+        if raw_neff is None:
+            if m == 1:
+                raise ValueError(f"{region} missing fundamental mode neff data ({m_name})")
+            continue
+        neff_m = _scalar_complex(raw_neff, complex("nan"))
+        if not (math.isfinite(neff_m.real) and math.isfinite(neff_m.imag) and neff_m.real > 0.0):
+            raise ValueError(f"{region} invalid mode neff for {m_name}: {neff_m!r}")
         raw_ov = _safe_getdata(app, m_name, "overlap")
         if raw_ov is not None:
             ov_m = _scalar_real(raw_ov, 0.99 if m == 1 else 0.05)
@@ -134,8 +146,15 @@ def _extract_native_fde(app: Any, spec: dict[str, Any], region: str, wavelengths
             else:
                 computed_tail = _boundary_tail_from_fields(app, m_name)
                 boundary_tail = computed_tail if computed_tail is not None else 1e-5
-            eigen_res = max(0.0, _scalar_real(_safe_getdata(app, m_name, "eigen_residual"), 1e-7))
+            raw_res = _safe_getdata(app, m_name, "eigen_residual")
+            if raw_res is not None:
+                val_res = _scalar_real(raw_res, math.nan)
+                if math.isfinite(val_res) and val_res >= 0.0:
+                    eigen_res = val_res
             bend_loss_db = max(0.0, _scalar_real(_safe_getdata(app, m_name, "bend_loss_db"), 0.0))
+
+    if neff_c is None or not mode_table:
+        raise ValueError(f"{region} extracted no valid eigenmodes")
 
     # Optional frequency sweep for dispersion ng when multi-point grid is given
     if len(wavelengths_nm) > 1 and callable(getattr(app, "frequencysweep", None)):
@@ -161,7 +180,11 @@ def _extract_native_fde(app: Any, spec: dict[str, Any], region: str, wavelengths
                         ng = 299792458.0 / vg_mid
 
     hybridization = max(0.0, min(1.0, 1.0 - abs(2.0 * te_frac - 1.0)))
-    parsed = telemetry(eigen_residual=eigen_res, boundary_tail_fraction=boundary_tail)
+    tel_kwargs: dict[str, Any] = {"boundary_tail_fraction": boundary_tail}
+    if eigen_res is not None:
+        tel_kwargs["eigen_residual"] = eigen_res
+    parsed = telemetry(**tel_kwargs)
+    actual_res: float | None = parsed.get("eigen_residual")
     extra_diag: list[str] = []
     if hybridization > 0.3:
         extra_diag.append(f"TE0-TM0 hybridization detected (hybridization_index={hybridization:.3f}, te_fraction={te_frac:.3f}).")
@@ -186,8 +209,8 @@ def _extract_native_fde(app: Any, spec: dict[str, Any], region: str, wavelengths
             "boundary_tail_fraction": round(float(parsed.get("boundary_tail_fraction", boundary_tail)), 9),
         },
         "solver_telemetry": {
-            "status": "converged" if eigen_res <= THERMAL["residual_limit"] else "not_converged",
-            "residual": float(parsed.get("eigen_residual", eigen_res)),
+            "status": "converged" if (actual_res is not None and actual_res <= THERMAL["residual_limit"]) else "not_converged",
+            "residual": actual_res,
             "diverged": False,
         },
         "extra_diagnosis": extra_diag,

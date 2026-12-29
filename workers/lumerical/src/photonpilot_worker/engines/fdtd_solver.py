@@ -7,11 +7,15 @@ from pathlib import Path
 from typing import Any
 
 from ..device_packs import evaluate_surrogate, ports_for_pack
+from ..device_packs.builders_passive import sync_passive_mmi_geometry
 from ..guardrails import THERMAL
 from ..solvers.registry import RegisteredAdapter
 from .passive_common import (
     build_v2_result,
+    clear_stale_p0_log,
+    parse_fdtd_status_code,
     prepare_native_project,
+    prepare_trial_project,
     resolve_approved_mapping,
     resolve_trial_tuples,
     wavelength_grid,
@@ -47,14 +51,7 @@ def _vector(raw: Any) -> list[Any]:
 
 
 def _clear_stale_log(project_path: Path | None) -> None:
-    if project_path is None:
-        return
-    log_path = project_path.parent / f"{project_path.stem}_p0.log"
-    if log_path.is_file():
-        try:
-            log_path.unlink()
-        except OSError:
-            pass
+    clear_stale_p0_log(project_path)
 
 
 def _read_fdtd_log(project_path: Path | None) -> tuple[str, float | None, float | None]:
@@ -169,8 +166,8 @@ def _extract_native_fdtd(
     if callable(getattr(app, "getresult", None)):
         try:
             st = app.getresult(region, "status")
-        except Exception:
-            st = None
+        except Exception as exc:
+            raise ValueError(f"{region} failed to read solver status: {exc}") from exc
         if isinstance(st, dict):
             if "auto_shutoff_level" in st:
                 shutoff_level = float(st["auto_shutoff_level"])
@@ -178,24 +175,14 @@ def _extract_native_fdtd(
                 elapsed_fs = float(st["elapsed_simulation_time_fs"])
             diverged = bool(st.get("diverged", False))
             log_text = str(st.get("log", ""))
-        elif isinstance(st, (int, float)) and not isinstance(st, bool):
-            code = int(st)
+        else:
+            code = parse_fdtd_status_code(st, region)
             if code == 0:
                 raise ValueError(f"{region} simulation did not run (status=0 / layout mode)")
             if code == 1:
                 time_limit_reached = True
             elif code == 3:
                 diverged = True
-            elif code != 2:
-                raise ValueError(f"{region} returned unexpected solver status code {code}")
-            ltext, lshut, lelapsed = _read_fdtd_log(project_path)
-            if ltext:
-                log_text = ltext
-            if lshut is not None:
-                shutoff_level = lshut
-            if lelapsed is not None:
-                elapsed_fs = lelapsed
-        else:
             ltext, lshut, lelapsed = _read_fdtd_log(project_path)
             if ltext:
                 log_text = ltext
@@ -408,10 +395,21 @@ class FDTDSolverAdapter(RegisteredAdapter):
             use_api = api if api is not None else self.api
             mapping = resolve_approved_mapping(spec, approved if approved is not None else self.approved)
             project_path, region = prepare_native_project(spec, source, Path(work_dir), api=use_api)
+            tuples, _ = resolve_trial_tuples(spec)
+            vals_by_key = {(cid, kid): vals for cid, kid, vals in tuples}
+            index_by_key = {(cid, kid): idx for idx, (cid, kid, _) in enumerate(tuples)}
 
             def solve_one(app: Any, cid: str, kid: str) -> dict[str, Any]:
                 progress(f"Native FDTD solve: {cid} ({kid})")
-                return _extract_native_fdtd(app, spec, region, wls, project_path=project_path)
+                vals = vals_by_key[(cid, kid)]
+                if (
+                    spec["project_source"].get("mode") == "parameterized_builder"
+                    and spec["device_pack"] == "mmi_splitter"
+                    and "mmi_length" in vals
+                ):
+                    sync_passive_mmi_geometry(app, spec, "fdtd", region, float(vals["mmi_length"]) * 1e-6)
+                active_project = prepare_trial_project(app, project_path, Path(work_dir), index_by_key[(cid, kid)], cid, kid)
+                return _extract_native_fdtd(app, spec, region, wls, project_path=active_project)
 
             raw = run_trials(
                 spec,
@@ -423,7 +421,6 @@ class FDTDSolverAdapter(RegisteredAdapter):
                 api=use_api,
                 cancelled=cancelled,
             )
-            tuples, _ = resolve_trial_tuples(spec)
             trial_outputs = [(cid, kid, data) for (cid, kid, _), data in zip(tuples, raw)]
             return build_v2_result(
                 spec,

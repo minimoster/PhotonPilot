@@ -130,6 +130,116 @@ def prepare_native_project(spec: dict[str, Any], source: Path | None, work_dir: 
     return Path(source), region
 
 
+def prepare_trial_project(
+    app: Any,
+    project_path: Path | None,
+    work_dir: Path | None,
+    trial_index: int,
+    cid: str,
+    kid: str,
+) -> Path | None:
+    """Save an isolated per-trial project file so each trial writes its own *_p0.log."""
+    if project_path is None or work_dir is None:
+        return project_path
+    trials_dir = Path(work_dir) / "trials"
+    trials_dir.mkdir(parents=True, exist_ok=True)
+    trial_tag = hashlib.sha256(json.dumps([cid, kid], separators=(",", ":")).encode("utf-8")).hexdigest()[:12]
+    trial_path = trials_dir / f"{project_path.stem}_t{trial_index:03d}_{trial_tag}{project_path.suffix}"
+    if callable(getattr(app, "save", None)):
+        app.save(str(trial_path))
+        return trial_path
+    return project_path
+
+
+def clear_stale_p0_log(project_path: Path | None) -> Path | None:
+    """Remove any existing *_p0.log before run(); fail closed on PermissionError/OSError."""
+    if project_path is None:
+        return None
+    log_path = project_path.parent / f"{project_path.stem}_p0.log"
+    if log_path.exists():
+        log_path.unlink()
+    return log_path
+
+
+def parse_fdtd_status_code(raw: Any, region: str) -> int:
+    """Strictly parse a Lumerical FDTD/varFDTD scalar integer status code in {0, 1, 2, 3}."""
+    val = raw
+    if hasattr(val, "tolist"):
+        val = val.tolist()
+    while isinstance(val, (list, tuple)):
+        if len(val) != 1:
+            raise ValueError(f"{region} returned invalid non-scalar solver status {raw!r}")
+        val = val[0]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{region} returned invalid solver status {raw!r}")
+    fval = float(val)
+    if not math.isfinite(fval) or not fval.is_integer():
+        raise ValueError(f"{region} returned non-integer solver status {raw!r}")
+    code = int(fval)
+    if code not in (0, 1, 2, 3):
+        raise ValueError(f"{region} returned unexpected solver status code {code}")
+    return code
+
+
+def _flatten_axis(raw: Any) -> list[Any]:
+    if hasattr(raw, "ravel"):
+        return raw.ravel().tolist()
+    if hasattr(raw, "tolist"):
+        raw = raw.tolist()
+    if not isinstance(raw, (list, tuple)):
+        return [raw]
+    return [v[0] if isinstance(v, (list, tuple)) and len(v) == 1 else v for v in raw]
+
+
+def validate_wavelength_axis(
+    dataset: dict[str, Any],
+    wavelengths_nm: list[float],
+    label: str,
+    *,
+    require_axis: bool,
+    default_wavelength_unit: str | None = "m",
+) -> list[int] | None:
+    """Validate wavelength axis units and grid match; return index order sorting into ascending wavelengths_nm."""
+    scales = {"m": 1e9, "um": 1e3, "nm": 1.0}
+    found = False
+    order: list[int] | None = None
+    keys = (
+        ("wavelength_nm", "nm"),
+        ("wavelength_um", "um"),
+        ("wavelength_m", "m"),
+        ("lambda", "m"),
+        ("wavelength", default_wavelength_unit),
+    )
+    for key, default in keys:
+        if key not in dataset:
+            continue
+        found = True
+        unit_raw = dataset.get("wavelength_unit", default)
+        if unit_raw is None:
+            raise ValueError(f"{label}: invalid wavelength unit")
+        unit = str(unit_raw).replace("\u00b5", "u").replace("\u03bc", "u")
+        if unit not in scales or (key.startswith("wavelength_") and unit != default):
+            raise ValueError(f"{label}: invalid wavelength unit")
+        axis = _flatten_axis(dataset[key])
+        if len(axis) != len(wavelengths_nm):
+            raise ValueError(f"{label}: wavelength grid mismatch")
+        axis_nm = [float(x) * scales[unit] for x in axis]
+        if not all(math.isfinite(x) for x in axis_nm):
+            raise ValueError(f"{label}: wavelength grid mismatch")
+        if len(axis_nm) > 1 and axis_nm[0] > axis_nm[-1]:
+            cand_order = sorted(range(len(axis_nm)), key=lambda i: axis_nm[i])
+            sorted_nm = [axis_nm[i] for i in cand_order]
+        else:
+            cand_order = list(range(len(axis_nm)))
+            sorted_nm = axis_nm
+        if any(not math.isclose(obs, req, rel_tol=1e-9, abs_tol=1e-6) for obs, req in zip(sorted_nm, wavelengths_nm)):
+            raise ValueError(f"{label}: wavelength grid mismatch")
+        order = cand_order
+    if not found and require_axis:
+        raise ValueError(f"{label}: missing wavelength axis")
+    return order
+
+
 def load_upstream_artifacts(
     spec: dict[str, Any],
     work_dir: Path | None = None,

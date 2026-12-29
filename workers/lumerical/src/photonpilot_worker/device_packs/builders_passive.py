@@ -83,7 +83,16 @@ def _mmi_nominal_length(spec: dict[str, Any], builder_id: str | None) -> float:
     return 128e-6 if builder_id == "mmi_2x2" else 32.5e-6
 
 
-def _setup_solver_region(app: Any, engine: str, spec: dict[str, Any], span_x: float, span_y: float, core_z: float) -> str:
+def _setup_solver_region(
+    app: Any,
+    engine: str,
+    spec: dict[str, Any],
+    span_x: float,
+    span_y: float,
+    core_z: float,
+    *,
+    mmi_len: float | None = None,
+) -> str:
     region = SOLVER_REGIONS[engine]
     wl = spec["wavelength_nm"]
     wl_start = wl["start"] * 1e-9
@@ -91,6 +100,7 @@ def _setup_solver_region(app: Any, engine: str, spec: dict[str, Any], span_x: fl
     wl_center = 0.5 * (wl_start + wl_stop)
     settings = spec.get("solver_settings") or {}
     is_real_api = callable(getattr(app, "get", None))
+    fdtd_x_span = (mmi_len + 8.0e-6) if mmi_len is not None else (span_x * 0.9)
 
     if engine == "mode_fde":
         _add_if_present(
@@ -126,19 +136,19 @@ def _setup_solver_region(app: Any, engine: str, spec: dict[str, Any], span_x: fl
         if is_real_api and spec.get("device_pack") == "mmi_splitter":
             import numpy as np
 
-            mmi_len = _mmi_nominal_length(spec, spec["project_source"].get("builder_id"))
+            eff_mmi = mmi_len if mmi_len is not None else _mmi_nominal_length(spec, spec["project_source"].get("builder_id"))
             taper_span = 4e-6
-            eme_props["x min"] = -0.5 * mmi_len - taper_span
-            eme_props["group spans"] = np.array([taper_span, mmi_len, taper_span], dtype=float)
+            eme_props["x min"] = -0.5 * eff_mmi - taper_span
+            eme_props["group spans"] = np.array([taper_span, eff_mmi, taper_span], dtype=float)
             eme_props["cells"] = np.array([1, 1, 1], dtype=float)
             eme_props["subcell method"] = np.array([0, 0, 0], dtype=float)
             eme_props["energy conservation"] = "make passive"
         _add_if_present(app, "addeme", region, eme_props)
     elif engine == "mode_varfdtd":
-        default_sim_fs = max(1000.0, span_x * 1e6 * 60.0) if is_real_api else 1000.0
+        default_sim_fs = max(1000.0, fdtd_x_span * 1e6 * 60.0) if is_real_api else 1000.0
         var_props: dict[str, Any] = {
             "x": 0.0,
-            "x span": span_x * 0.9,
+            "x span": fdtd_x_span,
             "y": 0.0,
             "y span": span_y * 0.9,
             "z": core_z * 0.5,
@@ -154,7 +164,7 @@ def _setup_solver_region(app: Any, engine: str, spec: dict[str, Any], span_x: fl
         _add_if_present(app, "addvarfdtd", region, var_props)
         _configure_broadband_globals(app, wl)
     elif engine == "fdtd":
-        default_sim_fs = max(1000.0, span_x * 1e6 * 60.0) if is_real_api else 1000.0
+        default_sim_fs = max(1000.0, fdtd_x_span * 1e6 * 60.0) if is_real_api else 1000.0
         _add_if_present(
             app,
             "addfdtd",
@@ -162,7 +172,7 @@ def _setup_solver_region(app: Any, engine: str, spec: dict[str, Any], span_x: fl
             {
                 "dimension": "3D",
                 "x": 0.0,
-                "x span": span_x * 0.9,
+                "x span": fdtd_x_span,
                 "y": 0.0,
                 "y span": span_y * 0.9,
                 "z": core_z * 0.5,
@@ -176,10 +186,22 @@ def _setup_solver_region(app: Any, engine: str, spec: dict[str, Any], span_x: fl
     return region
 
 
-def _port_layout(ports: tuple[str, ...], span_x: float, builder_id: str | None) -> list[tuple[str, float, float, str]]:
+def _port_layout(
+    ports: tuple[str, ...],
+    span_x: float,
+    builder_id: str | None,
+    *,
+    mmi_len: float | None = None,
+) -> list[tuple[str, float, float, str]]:
     """Return [(port_id, x_m, y_m, side)] with side in ('left', 'right')."""
-    x_in = -span_x * 0.4
-    x_out = span_x * 0.4
+    if mmi_len is not None:
+        # Place MMI ports strictly on the 6 um access waveguides (+/- (mmi_len/2 + 2 um)).
+        port_offset = 2.0e-6
+        x_in = -(0.5 * mmi_len + port_offset)
+        x_out = 0.5 * mmi_len + port_offset
+    else:
+        x_in = -span_x * 0.4
+        x_out = span_x * 0.4
     y_off = 1.0e-6 if builder_id == "mmi_2x2" else 1.5e-6
     if len(ports) == 2:
         return [(ports[0], x_in, 0.0, "left"), (ports[1], x_out, 0.0, "right")]
@@ -210,11 +232,13 @@ def _setup_ports(
     span_x: float,
     core_z: float = 220e-9,
     builder_id: str | None = None,
+    *,
+    mmi_len: float | None = None,
 ) -> None:
     if engine == "mode_fde":
         return
     is_real_api = callable(getattr(app, "get", None))
-    layout = _port_layout(ports, span_x, builder_id)
+    layout = _port_layout(ports, span_x, builder_id, mmi_len=mmi_len)
 
     if engine == "mode_eme" and is_real_api:
         # addeme() initializes port_1 and port_2; add extra EME ports for 3/4-port devices.
@@ -396,11 +420,12 @@ def build_passive_project(app: Any, spec: dict[str, Any], work_dir: str | Path) 
     stack = STACKS[stack_id]
 
     span_x, span_y = _build_geometry(app, pack_id, builder_id, stack, spec)
+    mmi_len = _mmi_nominal_length(spec, builder_id) if pack_id == "mmi_splitter" else None
     _setup_substrate(app, stack, span_x, span_y)
     core_z = stack["core_thickness_nm"] * 1e-9
-    _setup_solver_region(app, engine, spec, span_x, span_y, core_z)
+    _setup_solver_region(app, engine, spec, span_x, span_y, core_z, mmi_len=mmi_len)
     ports = ports_for_pack(pack_id, builder_id, spec.get("port_mappings"))
-    _setup_ports(app, engine, ports, span_x, core_z=core_z, builder_id=builder_id)
+    _setup_ports(app, engine, ports, span_x, core_z=core_z, builder_id=builder_id, mmi_len=mmi_len)
 
     out_dir = Path(work_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -411,3 +436,67 @@ def build_passive_project(app: Any, spec: dict[str, Any], work_dir: str | Path) 
         # Mock hosts may not write bytes on save(); emit a deterministic marker file for digesting.
         project_path.write_bytes(f"photonpilot-builder:{pack_id}:{builder_id}:{stack_id}:{engine}\n".encode("utf-8"))
     return project_path
+
+
+def sync_passive_mmi_geometry(
+    app: Any,
+    spec: dict[str, Any],
+    engine: str,
+    region: str,
+    mmi_len: float,
+) -> None:
+    """Synchronize MMI access waveguides, solver domain, and ports/monitors for a trial mmi_length and verify readback."""
+    from ..engines.runner import apply_edits
+
+    builder_id = spec["project_source"].get("builder_id")
+    is_real_api = callable(getattr(app, "get", None))
+    span_x = mmi_len + 12.0e-6
+    edits: dict[tuple[str, str], Any] = {
+        ("substrate_clad", "x span"): span_x,
+        ("input_taper", "x"): -0.5 * mmi_len - 3.0e-6,
+        ("output_ports", "x"): 0.5 * mmi_len + 3.0e-6,
+    }
+    if is_real_api:
+        if builder_id == "mmi_2x2":
+            edits[("input_wg_2", "x")] = -0.5 * mmi_len - 3.0e-6
+        edits[("output_wg_1", "x")] = 0.5 * mmi_len + 3.0e-6
+        edits[("output_wg_2", "x")] = 0.5 * mmi_len + 3.0e-6
+
+    if engine in ("fdtd", "mode_varfdtd"):
+        solver_x_span = mmi_len + 8.0e-6
+        edits[(region, "x span")] = solver_x_span
+        settings = spec.get("solver_settings") or {}
+        if is_real_api and "simulation_time_fs" not in settings:
+            edits[(region, "simulation time")] = max(1000.0, solver_x_span * 1e6 * 60.0) * 1e-15
+        ports = ports_for_pack("mmi_splitter", builder_id, spec.get("port_mappings"))
+        layout = _port_layout(ports, span_x, builder_id, mmi_len=mmi_len)
+        if engine == "mode_varfdtd" and is_real_api:
+            in_id, in_x, _in_y, _ = layout[0]
+            edits[(f"src_{in_id}", "x")] = in_x + 0.4e-6
+            for pid, x_pos, _y_pos, side in layout:
+                mx = (x_pos - 0.3e-6) if side == "left" else x_pos
+                edits[(f"mon_{pid}", "x")] = mx
+                edits[(f"exp_{pid}", "x")] = mx
+        else:
+            for pid, x_pos, _y_pos, _side in layout:
+                target = f"{region}::ports::{pid}" if (is_real_api and engine == "fdtd") else pid
+                edits[(target, "x")] = x_pos
+    elif engine == "mode_eme" and is_real_api:
+        import numpy as np
+
+        taper_span = 4.0e-6
+        edits[(region, "x min")] = -0.5 * mmi_len - taper_span
+        spans = np.array([taper_span, mmi_len, taper_span], dtype=float)
+        app.setnamed(region, "group spans", spans)
+        if callable(getattr(app, "getnamed", None)):
+            actual_spans = app.getnamed(region, "group spans")
+            if hasattr(actual_spans, "tolist"):
+                actual_spans = actual_spans.tolist()
+            if (
+                not isinstance(actual_spans, (list, tuple))
+                or len(actual_spans) != 3
+                or any(not np.isclose(float(a), float(b), rtol=1e-9, atol=0.0) for a, b in zip(actual_spans, spans))
+            ):
+                raise ValueError("Parameter readback mismatch for EME group spans")
+
+    apply_edits(app, edits)

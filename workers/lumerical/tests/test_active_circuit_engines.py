@@ -170,7 +170,7 @@ class MockActiveHost:
             if dataset in self.icp_ona_override:
                 return self.icp_ona_override[dataset]
             if dataset == "input 1/mode 1/transmission":
-                return {"transmission": [0.91 + 0.05j, 0.12 - 0.08j, 0.90 - 0.04j]}
+                return {"wavelength": [1.54e-6, 1.55e-6, 1.56e-6], "transmission": [0.91 + 0.05j, 0.12 - 0.08j, 0.90 - 0.04j]}
             if dataset == "input 1/mode 1/free spectral range":
                 return {"free spectral range": 6.1e-9}
             if dataset == "input 1/mode 1/quality factor":

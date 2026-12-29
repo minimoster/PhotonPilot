@@ -21,7 +21,7 @@ from ..device_packs import (
 from ..device_packs.builders_active import build_heat_project
 from ..solvers.registry import RegisteredAdapter
 from ..physics_gates_v2 import expected_provenance_status
-from .passive_common import resolve_approved_mapping, resolve_trial_tuples
+from .passive_common import clear_stale_p0_log, prepare_trial_project, resolve_approved_mapping, resolve_trial_tuples
 from .runner import run_trials
 from .session import ENGINES, session
 from .telemetry import telemetry
@@ -370,14 +370,7 @@ def _resample_fem_thermal(
 
 
 def _clear_stale_heat_log(project_path: Path | None) -> None:
-    if project_path is None:
-        return
-    lp = project_path.parent / f"{project_path.stem}_p0.log"
-    if lp.is_file():
-        try:
-            lp.unlink()
-        except OSError:
-            pass
+    clear_stale_p0_log(project_path)
 
 
 def _extract_native_heat(
@@ -684,10 +677,12 @@ class HeatSolverAdapter(RegisteredAdapter):
                 project_path = Path(source)
 
             vals_by_key = {(cid, kid): vals for cid, kid, vals in tuples}
+            index_by_key = {(cid, kid): idx for idx, (cid, kid, _) in enumerate(tuples)}
 
             def solve_one(app: Any, cid: str, kid: str) -> dict[str, Any]:
                 progress(f"Native DEVICE HEAT solve: {cid} ({kid})")
-                return _extract_native_heat(app, spec, region, vals_by_key[(cid, kid)], defaults, project_path=project_path)
+                active_project = prepare_trial_project(app, project_path, Path(work_dir), index_by_key[(cid, kid)], cid, kid)
+                return _extract_native_heat(app, spec, region, vals_by_key[(cid, kid)], defaults, project_path=active_project)
 
             raw = run_trials(
                 spec,

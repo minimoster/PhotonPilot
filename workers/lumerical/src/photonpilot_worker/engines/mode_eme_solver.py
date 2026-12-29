@@ -6,12 +6,15 @@ from pathlib import Path
 from typing import Any
 
 from ..device_packs import evaluate_surrogate, ports_for_pack
+from ..device_packs.builders_passive import sync_passive_mmi_geometry
+from ..guardrails import THERMAL
 from ..solvers.registry import RegisteredAdapter
 from .passive_common import (
     build_v2_result,
     prepare_native_project,
     resolve_approved_mapping,
     resolve_trial_tuples,
+    validate_wavelength_axis,
     wavelength_grid,
 )
 from .runner import run_trials
@@ -55,16 +58,10 @@ def _extract_native_eme(app: Any, spec: dict[str, Any], region: str, wavelengths
     if len(wavelengths_nm) > 1 and callable(getattr(app, "emesweep", None)) and callable(getattr(app, "getemesweep", None)):
         app.emesweep("wavelength sweep")
         sw = app.getemesweep("S_wavelength_sweep")
-        if not isinstance(sw, dict) or "wavelength" not in sw:
+        if not isinstance(sw, dict):
             raise ValueError("Incomplete EME wavelength sweep evidence")
-        wl_raw = sw["wavelength"].ravel().tolist() if hasattr(sw["wavelength"], "ravel") else list(sw["wavelength"])
-        if len(wl_raw) != len(wavelengths_nm):
-            raise ValueError("EME wavelength sweep grid mismatch")
-        wl_nm = [float(x) * 1e9 for x in wl_raw]
-        order = sorted(range(len(wl_nm)), key=lambda i: wl_nm[i])
-        sorted_nm = [wl_nm[i] for i in order]
-        if any(not math.isclose(obs, req, rel_tol=1e-9, abs_tol=1e-6) for obs, req in zip(sorted_nm, wavelengths_nm)):
-            raise ValueError("EME wavelength sweep grid mismatch")
+        order = validate_wavelength_axis(sw, wavelengths_nm, "EME wavelength sweep", require_axis=True)
+        assert order is not None
         port_series: dict[str, list[Any]] = {}
         for p_idx, p_out in enumerate(ports):
             key = f"s{p_idx + 1}1"
@@ -79,22 +76,53 @@ def _extract_native_eme(app: Any, spec: dict[str, Any], region: str, wavelengths
             s_by_wl.append((wavelengths_nm[wl_idx], {p_out: _complex_pair(port_series[p_out][src_idx]) for p_out in ports}))
     else:
         raw_s = app.getresult(region, "user s matrix") if callable(getattr(app, "getresult", None)) else None
-        s_data = raw_s["S"] if (isinstance(raw_s, dict) and "S" in raw_s) else raw_s
+        order: list[int] | None = None
+        if isinstance(raw_s, dict):
+            order = validate_wavelength_axis(
+                raw_s,
+                wavelengths_nm,
+                "EME user s matrix",
+                require_axis=len(wavelengths_nm) > 1,
+            )
+            s_data = raw_s.get("S")
+        else:
+            if len(wavelengths_nm) > 1:
+                raise ValueError("EME multi-point wavelength request requires verified wavelength axis")
+            s_data = raw_s
         if s_data is not None and hasattr(s_data, "tolist"):
             s_data = s_data.tolist()
         if not isinstance(s_data, list) or not s_data:
             raise ValueError("Incomplete EME user s matrix evidence")
-        for idx, wl in enumerate(wavelengths_nm):
-            mat = s_data[idx] if (len(s_data) == len(wavelengths_nm) and isinstance(s_data[idx], list) and isinstance(s_data[idx][0], list)) else s_data
+        if len(wavelengths_nm) > 1:
+            is_3d = (
+                len(s_data) == len(wavelengths_nm)
+                and all(isinstance(mat, list) and mat and isinstance(mat[0], list) for mat in s_data)
+            )
+            if not is_3d:
+                raise ValueError("EME multi-point wavelength request requires per-wavelength S matrices")
+            src_indices = order if order is not None else list(range(len(wavelengths_nm)))
+            for wl_idx, src_idx in enumerate(src_indices):
+                mat = s_data[src_idx]
+                if not isinstance(mat, list) or len(mat) < len(ports):
+                    raise ValueError("Incomplete EME user s matrix evidence")
+                outputs: dict[str, list[float]] = {}
+                for p_idx, p_out in enumerate(ports):
+                    row = mat[p_idx]
+                    if not isinstance(row, list) or not row:
+                        raise ValueError(f"Incomplete EME port evidence for {p_out}")
+                    outputs[p_out] = _complex_pair(row[0])
+                s_by_wl.append((wavelengths_nm[wl_idx], outputs))
+        else:
+            mat = s_data[0] if (len(s_data) == 1 and isinstance(s_data[0], list) and s_data[0] and isinstance(s_data[0][0], list)) else s_data
             if not isinstance(mat, list) or len(mat) < len(ports):
                 raise ValueError("Incomplete EME user s matrix evidence")
-            outputs: dict[str, list[float]] = {}
+            outputs = {}
             for p_idx, p_out in enumerate(ports):
                 row = mat[p_idx]
                 if not isinstance(row, list) or not row:
                     raise ValueError(f"Incomplete EME port evidence for {p_out}")
                 outputs[p_out] = _complex_pair(row[0])
-            s_by_wl.append((wl, outputs))
+            s_by_wl.append((wavelengths_nm[0], outputs))
 
     # Mode-count energy conservation check via engines.telemetry
     num_modes = int((spec.get("solver_settings") or {}).get("num_modes", 12))
@@ -122,6 +150,31 @@ def _extract_native_eme(app: Any, spec: dict[str, Any], region: str, wavelengths
         elif isinstance(cell_res, (int, float, complex)):
             neff = float(complex(cell_res).real)
 
+    actual_res: float | None = None
+    diverged = False
+    if callable(getattr(app, "getresult", None)):
+        try:
+            st = app.getresult(region, "status")
+        except Exception:
+            st = None
+        if isinstance(st, dict):
+            for rk in ("residual", "eigen_residual"):
+                if rk in st and st[rk] is not None:
+                    rv = float(st[rk])
+                    if math.isfinite(rv) and rv >= 0.0:
+                        actual_res = rv
+                        break
+            diverged = bool(st.get("diverged", False))
+    tel_status = (
+        "diverged"
+        if diverged
+        else (
+            "converged"
+            if (actual_res is not None and actual_res <= THERMAL["residual_limit"])
+            else "not_converged"
+        )
+    )
+
     extra_diag = []
     if energy_deficit > 0.05:
         extra_diag.append(f"EME mode-count energy deficit {energy_deficit:.3f} at {num_modes} modes: increase num_modes.")
@@ -139,9 +192,9 @@ def _extract_native_eme(app: Any, spec: dict[str, Any], region: str, wavelengths
         },
         "fde_metrics": {"neff": round(max(1.0, neff), 6)},
         "solver_telemetry": {
-            "status": "converged",
-            "residual": 1e-6,
-            "diverged": False,
+            "status": tel_status,
+            "residual": actual_res,
+            "diverged": diverged,
         },
         "extra_diagnosis": extra_diag,
     }
@@ -204,19 +257,8 @@ class ModeEMESolverAdapter(RegisteredAdapter):
                     spec["project_source"].get("mode") == "parameterized_builder"
                     and spec["device_pack"] == "mmi_splitter"
                     and "mmi_length" in vals
-                    and callable(getattr(app, "get", None))
                 ):
-                    import numpy as np
-
-                    mmi_len = float(vals["mmi_length"]) * 1e-6
-                    taper_span = 4e-6
-                    app.setnamed(region, "x min", -0.5 * mmi_len - taper_span)
-                    app.setnamed(region, "group spans", np.array([taper_span, mmi_len, taper_span], dtype=float))
-                    app.setnamed("input_taper", "x", -0.5 * mmi_len - 3e-6)
-                    if spec["project_source"].get("builder_id") == "mmi_2x2":
-                        app.setnamed("input_wg_2", "x", -0.5 * mmi_len - 3e-6)
-                    app.setnamed("output_wg_1", "x", 0.5 * mmi_len + 3e-6)
-                    app.setnamed("output_wg_2", "x", 0.5 * mmi_len + 3e-6)
+                    sync_passive_mmi_geometry(app, spec, "mode_eme", region, float(vals["mmi_length"]) * 1e-6)
                 return _extract_native_eme(app, spec, region, wls)
 
             raw = run_trials(

@@ -7,6 +7,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
@@ -29,6 +30,7 @@ class StrictV261Host:
 
     _disk_store: dict[str, tuple[dict[str, dict[str, object]], dict[tuple[str, str], object]]] = {}
     _eme_group_spans_seen: list[list[float]] = []
+    _run_snapshots: list[dict[tuple[str, str], object]] = []
 
     def __init__(self, kind: str, *, hide: bool = True, config: dict | None = None):
         assert hide is True
@@ -194,13 +196,14 @@ class StrictV261Host:
         pass
 
     def run(self):
+        self._run_snapshots.append(dict(self.values))
         # Emit realistic *_p0.log during run() when configured, just like real Lumerical.
         log_text = self.cfg.get("p0_log")
         if log_text is not None and self.saved_path is not None:
             (self.saved_path.parent / f"{self.saved_path.stem}_p0.log").write_text(log_text, encoding="utf-8")
 
     def findmodes(self):
-        return 2.0
+        return self.cfg.get("findmodes_count", 2.0)
 
     def setanalysis(self, _k: str, _v: object):
         pass
@@ -239,6 +242,8 @@ class StrictV261Host:
             raise RuntimeError(f"missing {prop}")
         if obj.endswith("mode1"):
             if prop == "neff":
+                if self.cfg.get("fde_missing_neff"):
+                    raise RuntimeError("missing neff")
                 return np.array([[2.438 + 0j]])
             if prop == "ng":
                 return np.array([[4.22]])
@@ -271,6 +276,10 @@ class StrictV261Host:
             if "status_exc" in self.cfg:
                 raise RuntimeError(self.cfg["status_exc"])
             return self.cfg.get("status_code", 2.0)
+        if obj.startswith("varFDTD::ports::") and dataset == "S":
+            if "varfdtd_ports_s" in self.cfg:
+                port = obj.split("::")[-1]
+                return self.cfg["varfdtd_ports_s"][port]
         if obj.startswith("exp_") and dataset == "expansion for port":
             port = obj.split("_", 1)[1]
             if port in self.cfg.get("varfdtd_missing_ports", ()):
@@ -617,7 +626,7 @@ class V261NativeRegressionsTest(unittest.TestCase):
                 "s21": np.array([0.67, 0.67, 0.67]),
                 "s31": np.array([0.67, 0.67, 0.67]),
             }
-            with self.assertRaisesRegex(ValueError, "EME wavelength sweep grid mismatch"):
+            with self.assertRaisesRegex(ValueError, "EME wavelength sweep.*grid mismatch"):
                 ModeEMESolverAdapter(api=_make_api(eme_sweep=bad_sw)).run(_mmi_spec("mode_eme"), work_dir=root / "eme_bad_wl")
 
             # Missing s31 port must raise ValueError (never fill [0.0, 0.0]).
@@ -709,6 +718,285 @@ class V261NativeRegressionsTest(unittest.TestCase):
             # Failed ONA transmission query must raise ValueError (never fall back to synthetic S / il_db=0.8).
             with self.assertRaisesRegex(ValueError, "Incomplete INTERCONNECT ONA transmission evidence"):
                 InterconnectSolverAdapter(api=_make_api(icp_fail=True)).run(spec, work_dir=root / "icp_fail", upstream_files={"mmi": sp})
+
+    def test_fdtd_and_varfdtd_mmi_length_sweep_zero_gap_and_long_2x2_ports(self):
+        # High 1: 32.5 -> 24 um same-batch sweep keeps zero gap between mmi_body and access waveguides,
+        # and 128 um 2x2 MMI places all ports/sources/monitors on access waveguides outside +/-64 um.
+        for engine, adapter_cls, region in (
+            ("fdtd", FDTDSolverAdapter, "FDTD"),
+            ("mode_varfdtd", ModeVarFDTDSolverAdapter, "varFDTD"),
+        ):
+            with self.subTest(engine=engine), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                StrictV261Host._run_snapshots.clear()
+                sweep_spec = _mmi_spec(
+                    engine,
+                    "mmi_2x2",
+                    candidates=[
+                        {"id": "c32", "values": {"mmi_length": 32.5}},
+                        {"id": "c24", "values": {"mmi_length": 24.0}},
+                    ],
+                    max_trials=2,
+                    max_cost_units=200,
+                )
+                adapter_cls(
+                    api=_make_api(status_code=2.0, four_port=True, p0_log="Auto Shutoff: 5.0e-06\n")
+                ).run(sweep_spec, work_dir=root / "sweep")
+                self.assertEqual(len(StrictV261Host._run_snapshots), 2)
+                for snap, expected_len in zip(StrictV261Host._run_snapshots, (32.5e-6, 24.0e-6)):
+                    half = 0.5 * expected_len
+                    self.assertAlmostEqual(float(snap[("mmi_body", "x span")]), expected_len, places=12)
+                    # Access waveguides have x span = 6 um; inner edges must touch +/- half with zero air gap.
+                    self.assertAlmostEqual(float(snap[("input_taper", "x")]) + 3.0e-6, -half, places=12)
+                    self.assertAlmostEqual(float(snap[("input_wg_2", "x")]) + 3.0e-6, -half, places=12)
+                    self.assertAlmostEqual(float(snap[("output_wg_1", "x")]) - 3.0e-6, half, places=12)
+                    self.assertAlmostEqual(float(snap[("output_wg_2", "x")]) - 3.0e-6, half, places=12)
+                    solver_half = 0.5 * float(snap[(region, "x span")])
+                    self.assertAlmostEqual(solver_half, half + 4.0e-6, places=12)
+                    if engine == "fdtd":
+                        for pid in ("p1", "p2"):
+                            px = float(snap[(f"FDTD::ports::{pid}", "x")])
+                            self.assertLess(px, -half)
+                            self.assertGreater(px, -solver_half)
+                        for pid in ("p3", "p4"):
+                            px = float(snap[(f"FDTD::ports::{pid}", "x")])
+                            self.assertGreater(px, half)
+                            self.assertLess(px, solver_half)
+                    else:
+                        sx = float(snap[("src_p1", "x")])
+                        self.assertLess(sx, -half)
+                        self.assertGreater(sx, -solver_half)
+                        for pid in ("p1", "p2"):
+                            mx = float(snap[(f"mon_{pid}", "x")])
+                            self.assertLess(mx, -half)
+                            self.assertGreater(mx, -solver_half)
+                            self.assertAlmostEqual(float(snap[(f"exp_{pid}", "x")]), mx, places=12)
+                        for pid in ("p3", "p4"):
+                            mx = float(snap[(f"mon_{pid}", "x")])
+                            self.assertGreater(mx, half)
+                            self.assertLess(mx, solver_half)
+                            self.assertAlmostEqual(float(snap[(f"exp_{pid}", "x")]), mx, places=12)
+
+                # Long 128 um 2x2 MMI: ports must sit at +/-66 um (strictly outside +/-64 um multimode body).
+                StrictV261Host._run_snapshots.clear()
+                long_spec = _mmi_spec(
+                    engine,
+                    "mmi_2x2",
+                    candidates=[{"id": "c128", "values": {"mmi_length": 128.0}}],
+                )
+                adapter_cls(
+                    api=_make_api(status_code=2.0, four_port=True, p0_log="Auto Shutoff: 5.0e-06\n")
+                ).run(long_spec, work_dir=root / "long128")
+                snap128 = StrictV261Host._run_snapshots[-1]
+                self.assertAlmostEqual(float(snap128[(region, "x span")]), 136.0e-6, places=12)
+                if engine == "fdtd":
+                    self.assertAlmostEqual(float(snap128[("FDTD::ports::p1", "x")]), -66.0e-6, places=12)
+                    self.assertAlmostEqual(float(snap128[("FDTD::ports::p3", "x")]), 66.0e-6, places=12)
+                else:
+                    self.assertAlmostEqual(float(snap128[("src_p1", "x")]), -65.6e-6, places=12)
+                    self.assertAlmostEqual(float(snap128[("mon_p1", "x")]), -66.3e-6, places=12)
+                    self.assertAlmostEqual(float(snap128[("mon_p3", "x")]), 66.0e-6, places=12)
+
+    def test_interconnect_no_normalization_no_fake_ports_or_metrics(self):
+        # High 2: Non-passive 1.2 amplitude must NOT be normalized down or padded with fake ports/metrics.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sp = root / "mmi.sparam"
+            write_sparam(
+                sp,
+                [
+                    {"candidate_id": "c0", "corner_id": "nominal", "wavelength_nm": wl, "port_in": "p1",
+                     "outputs": {"p1": [0.01, 0.0], "p2": [0.68, 0.0], "p3": [0.68, 0.0]}}
+                    for wl in (1545.0, 1550.0, 1555.0)
+                ],
+                ports=["p1", "p2", "p3"],
+            )
+            sp_sha = hashlib.sha256(sp.read_bytes()).hexdigest()
+            spec = _icp_spec(sp_sha)
+            non_passive_tr = {
+                "wavelength": np.array([[1.555e-6], [1.550e-6], [1.545e-6]]),
+                "TE0 transmission": np.array([1.2 + 0j, 1.2 + 0j, 1.2 + 0j]),
+            }
+            # Without sparam export, raw unnormalized 1.2 reaches universal-gates-v2 and fails passivity.
+            raw = InterconnectSolverAdapter(api=_make_api(icp_tr=non_passive_tr)).run(
+                spec, work_dir=root / "icp_nonpassive_raw", upstream_files={"mmi": sp}, emit_sparam=False
+            )
+            self.assertEqual(len(raw["s_matrix"]), 3)
+            for row in raw["s_matrix"]:
+                self.assertEqual(set(row["outputs"]), {"p2"})
+                self.assertAlmostEqual(row["outputs"]["p2"][0], 1.2, places=6)
+            metrics = raw["candidate_results"][0]["metrics_map"]
+            self.assertLess(metrics["insertion_loss_db"], -1.5)
+            for fabricated in ("q_factor", "fsr_nm", "bandwidth_3db_nm", "return_loss_min_db", "crosstalk_max_db"):
+                self.assertNotIn(fabricated, metrics)
+            self.assertNotIn("mode_table", raw)
+            with self.assertRaisesRegex(ValueError, "passive_energy_passivity"):
+                attach_evidence_v2(spec, raw)
+
+            # With default emit_sparam=True, non-passive S-matrix is also refused before writing .sparam.
+            with self.assertRaisesRegex(ValueError, "Non-passive"):
+                InterconnectSolverAdapter(api=_make_api(icp_tr=non_passive_tr)).run(
+                    spec, work_dir=root / "icp_nonpassive_sp", upstream_files={"mmi": sp}
+                )
+            self.assertFalse((root / "icp_nonpassive_sp" / "artifacts" / "interconnect_circuit.sparam").exists())
+
+            # Requesting an unobserved metric in goals_v2 must explicitly raise ValueError.
+            q_spec = deepcopy(spec)
+            q_spec["goals_v2"] = [{"id": "g_q", "metric": "q_factor", "comparator": "gte", "threshold": 100.0}]
+            with self.assertRaisesRegex(ValueError, "not produced by engine 'interconnect'"):
+                InterconnectSolverAdapter(api=_make_api()).run(
+                    q_spec, work_dir=root / "icp_missing_q", upstream_files={"mmi": sp}
+                )
+
+    def test_stale_log_permission_error_fails_closed_for_fdtd_varfdtd_and_heat(self):
+        # High 3: PermissionError while cleaning stale *_p0.log must fail closed (never reuse stale 1e-6 log).
+        cases = (
+            ("fdtd", FDTDSolverAdapter, _mmi_spec("fdtd", "mmi_2x2"), "Auto Shutoff: 1.0e-06\n"),
+            ("mode_varfdtd", ModeVarFDTDSolverAdapter, _mmi_spec("mode_varfdtd", "mmi_1x2"), "Auto Shutoff: 1.0e-06\n"),
+            ("heat", HeatSolverAdapter, _heat_spec(), "heat_residual: 1e-7\n"),
+        )
+        for name, adapter_cls, spec, stale_text in cases:
+            with self.subTest(engine=name), tempfile.TemporaryDirectory() as tmp:
+                wdir = Path(tmp) / name
+                # First run creates trial project + _p0.log under wdir/trials/.
+                adapter_cls(api=_make_api(status_code=2.0, p0_log=stale_text)).run(spec, work_dir=wdir)
+                trial_logs = list((wdir / "trials").glob("*_p0.log"))
+                self.assertEqual(len(trial_logs), 1)
+                # Remove checkpoint so a fresh rerun executes against the same trial project with a locked _p0.log.
+                for ckpt in (wdir / "checkpoints").glob("*.json"):
+                    ckpt.unlink()
+                real_unlink = Path.unlink
+
+                def locked_unlink(self_path: Path, *args, **kwargs):
+                    if self_path.name.endswith("_p0.log"):
+                        raise PermissionError(f"locked: {self_path}")
+                    return real_unlink(self_path, *args, **kwargs)
+
+                with patch.object(Path, "unlink", locked_unlink):
+                    with self.assertRaises(PermissionError):
+                        adapter_cls(api=_make_api(status_code=2.0, p0_log=None)).run(spec, work_dir=wdir)
+
+    def test_fdtd_and_varfdtd_non_builtin_scalars_fractional_and_status_exception(self):
+        # High 4: NumPy scalar / nested array status=3 must fail convergence; fractional 2.5 & status errors must fail closed.
+        for engine, adapter_cls, builder in (
+            ("fdtd", FDTDSolverAdapter, "mmi_2x2"),
+            ("mode_varfdtd", ModeVarFDTDSolverAdapter, "mmi_1x2"),
+        ):
+            spec = _mmi_spec(engine, builder)
+            low_log = "Auto Shutoff: 1.0e-06\n"
+            with self.subTest(engine=engine), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for tag, bad_div in (("np_int64", np.int64(3)), ("nested_list", [[3.0]]), ("nested_ndarray", np.array([[3.0]]))):
+                    res = attach_evidence_v2(
+                        spec,
+                        adapter_cls(api=_make_api(status_code=bad_div, p0_log=low_log)).run(spec, work_dir=root / tag),
+                    )
+                    self.assertTrue(res["solver_telemetry"]["diverged"])
+                    self.assertEqual(res["physics_status"], "physically_invalid")
+                    self.assertEqual(res["candidate_results"][0]["failed_gates"], ["solver_convergence"])
+
+                for tag, invalid_st in (("frac_2p5", 2.5), ("np_frac", np.float64(2.5)), ("unknown_9", 9), ("bool_true", True)):
+                    with self.assertRaises(ValueError):
+                        adapter_cls(api=_make_api(status_code=invalid_st, p0_log=low_log)).run(spec, work_dir=root / tag)
+
+                with self.assertRaisesRegex(ValueError, "failed to read solver status"):
+                    adapter_cls(api=_make_api(status_exc="status read boom", p0_log=low_log)).run(spec, work_dir=root / "st_exc")
+
+    def test_multipoint_missing_wavelength_axis_rejected_across_eme_varfdtd_and_icp(self):
+        # High 5: Multi-point requests without a verified wavelength axis must fail closed across EME, varFDTD, INTERCONNECT.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1) EME host without emesweep/getemesweep returning bare 2D user s matrix.
+            class Bare2DEmeHost(StrictV261Host):
+                emesweep = None
+                getemesweep = None
+
+            bare_api = SimpleNamespace(MODE=lambda hide=True: Bare2DEmeHost("MODE", hide=hide))
+            with self.assertRaisesRegex(ValueError, "wavelength"):
+                ModeEMESolverAdapter(api=bare_api).run(_mmi_spec("mode_eme"), work_dir=root / "eme_multi_no_axis")
+
+            # Verified single-point EME request with bare 2D user s matrix is still allowed.
+            single_eme = _mmi_spec("mode_eme", wavelength_nm={"start": 1550.0, "stop": 1550.0, "points": 1})
+            res_single = attach_evidence_v2(
+                single_eme,
+                ModeEMESolverAdapter(api=bare_api).run(single_eme, work_dir=root / "eme_single_2d"),
+            )
+            self.assertEqual(len(res_single["s_matrix"]), 1)
+
+            # 2) varFDTD ports::<p> S dataset without wavelength axis for multi-point request.
+            no_axis_ports = {
+                "p1": {"S": [0.01 + 0j, 0.01 + 0j, 0.01 + 0j]},
+                "p2": {"S": [0.68 + 0j, 0.68 + 0j, 0.68 + 0j]},
+                "p3": {"S": [0.68 + 0j, 0.68 + 0j, 0.68 + 0j]},
+            }
+            with self.assertRaisesRegex(ValueError, "missing wavelength axis"):
+                ModeVarFDTDSolverAdapter(
+                    api=_make_api(status_code=2.0, varfdtd_ports_s=no_axis_ports)
+                ).run(_mmi_spec("mode_varfdtd", "mmi_1x2"), work_dir=root / "var_no_axis")
+
+            # 3) INTERCONNECT ONA dataset without wavelength axis for multi-point request.
+            sp = root / "mmi.sparam"
+            write_sparam(
+                sp,
+                [
+                    {"candidate_id": "c0", "corner_id": "nominal", "wavelength_nm": wl, "port_in": "p1",
+                     "outputs": {"p1": [0.01, 0.0], "p2": [0.68, 0.0], "p3": [0.68, 0.0]}}
+                    for wl in (1545.0, 1550.0, 1555.0)
+                ],
+                ports=["p1", "p2", "p3"],
+            )
+            sp_sha = hashlib.sha256(sp.read_bytes()).hexdigest()
+            no_axis_tr = {"TE0 transmission": np.array([0.85 + 0j, 0.86 + 0j, 0.87 + 0j])}
+            with self.assertRaisesRegex(ValueError, "missing wavelength axis"):
+                InterconnectSolverAdapter(api=_make_api(icp_tr=no_axis_tr)).run(
+                    _icp_spec(sp_sha), work_dir=root / "icp_no_axis", upstream_files={"mmi": sp}
+                )
+
+    def test_native_fde_zero_modes_and_unobserved_fde_eme_residuals(self):
+        # High 6: FDE findmodes()==0 or missing neff must raise (no placeholder neff=2.4);
+        # unobserved FDE/EME residuals must remain None (needs_review), never hardcoded 1e-7/1e-6 + converged.
+        fde_spec = {
+            "version": "2.0",
+            "template": "universal-lumerical-v2",
+            "execution_mode": "lumerical",
+            "fidelity_tier": "L2_high_fidelity_lumerical",
+            "solver_backend": "l2_lumerical_native",
+            "max_cost_units": 100,
+            "engine": "mode_fde",
+            "device_pack": "strip_waveguide",
+            "project_source": {"mode": "parameterized_builder", "builder_id": "strip", "stack_id": "soi_220nm"},
+            "wavelength_nm": {"start": 1545.0, "stop": 1555.0, "points": 3},
+            "parameters": [{"name": "width", "target_object": "core", "property": "x span", "unit": "nm", "bounds": [300, 3000]}],
+            "candidates": [{"id": "c0", "values": {"width": 500.0}}],
+            "corners": [{"id": "nominal", "offsets": {}}],
+            "max_trials": 1,
+            "goals_v2": [{"id": "g1", "metric": "neff", "comparator": "gte", "threshold": 2.0}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "found 0 modes"):
+                ModeFDESolverAdapter(api=_make_api(findmodes_count=0)).run(fde_spec, work_dir=root / "fde_zero")
+
+            with self.assertRaisesRegex(ValueError, "missing fundamental mode neff"):
+                ModeFDESolverAdapter(api=_make_api(fde_missing_neff=True)).run(fde_spec, work_dir=root / "fde_no_neff")
+
+            fde_res = attach_evidence_v2(
+                fde_spec,
+                ModeFDESolverAdapter(api=_make_api()).run(fde_spec, work_dir=root / "fde_unobs_res"),
+            )
+            self.assertIsNone(fde_res["solver_telemetry"]["residual"])
+            self.assertEqual(fde_res["solver_telemetry"]["status"], "not_converged")
+            self.assertEqual(fde_res["evidence_bundle"]["gates"][0]["status"], "needs_review")
+
+            eme_spec = _mmi_spec("mode_eme")
+            eme_res = attach_evidence_v2(
+                eme_spec,
+                ModeEMESolverAdapter(api=_make_api()).run(eme_spec, work_dir=root / "eme_unobs_res"),
+            )
+            self.assertIsNone(eme_res["solver_telemetry"]["residual"])
+            self.assertEqual(eme_res["solver_telemetry"]["status"], "not_converged")
+            self.assertEqual(eme_res["evidence_bundle"]["gates"][0]["status"], "needs_review")
 
 
 if __name__ == "__main__":
