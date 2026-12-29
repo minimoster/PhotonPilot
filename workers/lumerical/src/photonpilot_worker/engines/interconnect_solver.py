@@ -622,7 +622,7 @@ def _extract_native_interconnect(
             raise ValueError("INTERCONNECT ONA returned non-finite transmission amplitude")
         s_by_wl.append((wl, {out_port: [float(val.real), float(val.imag)]}))
         pows.append(max(1e-12, val.real * val.real + val.imag * val.imag))
-    il_db = -10.0 * math.log10(max(pows))
+    il_db = -10.0 * math.log10(min(pows))
     er_db = 10.0 * math.log10(max(pows) / min(pows))
 
     circuit_metrics: dict[str, float] = {
@@ -793,17 +793,81 @@ class InterconnectSolverAdapter(RegisteredAdapter):
             else:
                 metrics_map["ER_change_max_db"] = 0.0
 
+            ports = data.get("ports") or []
+            p_in = ports[0] if ports else "p1"
+            s_by_wl_trial = data.get("s_by_wl") or []
+            seen_scopes: dict[str, set[tuple[str, str, tuple[float, float] | None]]] = {}
             goal_verdicts: dict[str, bool] = {}
             numeric_passes = True
             for g in spec["goals_v2"]:
                 m_key = g["metric"]
-                if m_key not in metrics_map:
-                    alias = _CIRCUIT_METRIC_ALIASES.get(m_key)
-                    if alias and alias in metrics_map:
-                        metrics_map[m_key] = metrics_map[alias]
+                canonical = _CIRCUIT_METRIC_ALIASES.get(m_key, m_key)
+                req_in = g.get("port_in") or ""
+                req_out = g.get("port_out") or ""
+                band = g.get("band_nm")
+                band_key = (float(band[0]), float(band[1])) if band else None
+                scope = (req_in, req_out, band_key)
+                scopes = seen_scopes.setdefault(m_key, set())
+                if scopes and scope not in scopes:
+                    raise ValueError(f"Conflicting goal scopes for metric '{m_key}'")
+                scopes.add(scope)
+
+                if req_in and req_in != p_in:
+                    raise ValueError(f"Goal '{g['id']}' requires unobserved input port '{req_in}' (observed '{p_in}')")
+
+                if req_out or band is not None:
+                    if not s_by_wl_trial:
+                        raise ValueError(f"Goal '{g['id']}' requires scoped S-parameter evidence not produced by engine 'interconnect'")
+                    if band is not None:
+                        lo, hi = float(band[0]), float(band[1])
+                        if not (math.isfinite(lo) and math.isfinite(hi) and lo <= hi):
+                            raise ValueError(f"Goal '{g['id']}' specifies invalid band_nm {band!r}")
+                        scoped_samples = [(wl, out) for wl, out in s_by_wl_trial if lo - 1e-9 <= wl <= hi + 1e-9]
+                        if not scoped_samples:
+                            raise ValueError(f"Goal '{g['id']}' band_nm {band!r} has no observed wavelength samples")
                     else:
-                        raise ValueError(f"Metric '{m_key}' required by goal '{g['id']}' was not produced by engine 'interconnect'")
-                val = float(metrics_map[m_key])
+                        scoped_samples = list(s_by_wl_trial)
+
+                    if req_out:
+                        if any(req_out not in out for _, out in scoped_samples):
+                            raise ValueError(f"Goal '{g['id']}' requires unobserved output port '{req_out}'")
+                        target_port = req_out
+                    else:
+                        obs_ports = list(scoped_samples[0][1].keys())
+                        if len(obs_ports) == 1:
+                            target_port = obs_ports[0]
+                        elif len(ports) >= 2 and all(ports[1] in out for _, out in scoped_samples):
+                            target_port = ports[1]
+                        else:
+                            raise ValueError(f"Goal '{g['id']}' requires explicit port_out for multi-channel INTERCONNECT evidence")
+
+                    if canonical in ("insertion_loss_db", "IL_max_db"):
+                        scoped_pows = [
+                            max(1e-12, float(out[target_port][0]) ** 2 + float(out[target_port][1]) ** 2)
+                            for _, out in scoped_samples
+                        ]
+                        val = round(-10.0 * math.log10(min(scoped_pows)), 6)
+                        metrics_map[m_key] = val
+                    elif canonical in ("extinction_ratio_db", "ER_min_db"):
+                        scoped_pows = [
+                            max(1e-12, float(out[target_port][0]) ** 2 + float(out[target_port][1]) ** 2)
+                            for _, out in scoped_samples
+                        ]
+                        val = round(10.0 * math.log10(max(scoped_pows) / min(scoped_pows)), 6)
+                        metrics_map[m_key] = val
+                    else:
+                        raise ValueError(
+                            f"Goal '{g['id']}' port/band scoping is not supported for INTERCONNECT metric '{m_key}'"
+                        )
+                else:
+                    if m_key not in metrics_map:
+                        alias = _CIRCUIT_METRIC_ALIASES.get(m_key)
+                        if alias and alias in metrics_map:
+                            metrics_map[m_key] = metrics_map[alias]
+                        else:
+                            raise ValueError(f"Metric '{m_key}' required by goal '{g['id']}' was not produced by engine 'interconnect'")
+                    val = float(metrics_map[m_key])
+
                 thr = float(g["threshold"])
                 passed = (val <= thr) if g["comparator"] == "lte" else (val >= thr)
                 goal_verdicts[g["id"]] = passed
@@ -820,11 +884,9 @@ class InterconnectSolverAdapter(RegisteredAdapter):
                 "failed_gates": [],
             })
 
-            ports = data.get("ports") or []
             if ports and not all_ports:
                 all_ports = list(ports)
-            p_in = ports[0] if ports else "p1"
-            for wl, outputs in data.get("s_by_wl") or ():
+            for wl, outputs in s_by_wl_trial:
                 s_matrix.append({
                     "candidate_id": cid,
                     "corner_id": kid,

@@ -22,6 +22,7 @@ from photonpilot_worker.engines import (
     write_sparam,
 )
 from photonpilot_worker.engines.fdtd_solver import _port_power_samples, _port_samples
+from photonpilot_worker.engines.passive_common import validate_wavelength_axis
 from photonpilot_worker.physics_gates_v2 import attach_evidence_v2, validate_result_v2
 
 
@@ -115,6 +116,9 @@ class StrictV261Host:
             raise RuntimeError(f"In getnamed, no items matching the name '{name}' can be found")
         if prop is None:
             return "\n".join(self.objects[name].keys())
+        if name == "EME" and prop == "group spans" and "eme_group_spans_readback" in self.cfg:
+            val = self.values.get((name, prop), 0.0)
+            return self.cfg["eme_group_spans_readback"](val)
         return self.values.get((name, prop), 0.0)
 
     def addrect(self): self._select_new(f"rect_{len(self.objects)}", "rect")
@@ -997,6 +1001,148 @@ class V261NativeRegressionsTest(unittest.TestCase):
             self.assertIsNone(eme_res["solver_telemetry"]["residual"])
             self.assertEqual(eme_res["solver_telemetry"]["status"], "not_converged")
             self.assertEqual(eme_res["evidence_bundle"]["gates"][0]["status"], "needs_review")
+
+    def test_interconnect_scoped_port_and_band_goals(self):
+        # ONA observes only p2 with 0.95 / 0.1 / 0.1 across 1545 / 1550 / 1555 nm.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sp = root / "mmi.sparam"
+            write_sparam(
+                sp,
+                [
+                    {"candidate_id": "c0", "corner_id": "nominal", "wavelength_nm": wl, "port_in": "p1",
+                     "outputs": {"p1": [0.01, 0.0], "p2": [0.68, 0.0], "p3": [0.68, 0.0]}}
+                    for wl in (1545.0, 1550.0, 1555.0)
+                ],
+                ports=["p1", "p2", "p3"],
+            )
+            sp_sha = hashlib.sha256(sp.read_bytes()).hexdigest()
+            ona_tr = {
+                "wavelength_nm": [1545.0, 1550.0, 1555.0],
+                "TE0 transmission": [0.95 + 0j, 0.1 + 0j, 0.1 + 0j],
+            }
+
+            # Targeting unobserved output port p3 must raise ValueError.
+            p3_spec = _icp_spec(sp_sha)
+            p3_spec["goals_v2"] = [{"id": "il_p3", "metric": "insertion_loss_db", "port_out": "p3", "comparator": "lte", "threshold": 4.0}]
+            with self.assertRaisesRegex(ValueError, "unobserved output port 'p3'"):
+                InterconnectSolverAdapter(api=_make_api(icp_tr=ona_tr)).run(
+                    p3_spec, work_dir=root / "icp_p3", upstream_files={"mmi": sp}
+                )
+
+            # Targeting unobserved input port p2 must raise ValueError.
+            in_spec = _icp_spec(sp_sha)
+            in_spec["goals_v2"] = [{"id": "il_in", "metric": "insertion_loss_db", "port_in": "p2", "comparator": "lte", "threshold": 4.0}]
+            with self.assertRaisesRegex(ValueError, "unobserved input port 'p2'"):
+                InterconnectSolverAdapter(api=_make_api(icp_tr=ona_tr)).run(
+                    in_spec, work_dir=root / "icp_in", upstream_files={"mmi": sp}
+                )
+
+            # Band [1550, 1555] nm has amplitudes [0.1, 0.1] -> 20.0 dB IL, must FAIL <= 4.0 dB (not use out-of-band 1545 nm 0.95).
+            for metric in ("insertion_loss_db", "IL_max_db"):
+                band_spec = _icp_spec(sp_sha)
+                band_spec["goals_v2"] = [
+                    {"id": "il_band", "metric": metric, "band_nm": [1550.0, 1555.0], "comparator": "lte", "threshold": 4.0}
+                ]
+                res = attach_evidence_v2(
+                    band_spec,
+                    InterconnectSolverAdapter(api=_make_api(icp_tr=ona_tr)).run(
+                        band_spec, work_dir=root / f"icp_band_{metric}", upstream_files={"mmi": sp}
+                    ),
+                )
+                validate_result_v2(res, band_spec)
+                row = res["candidate_results"][0]
+                self.assertAlmostEqual(row["metrics_map"][metric], 20.0, places=6)
+                self.assertFalse(row["goal_verdicts"]["il_band"])
+                self.assertFalse(row["numeric_passes"])
+
+            # Empty band or unsupported scalar-metric band scoping must be rejected explicitly.
+            empty_band = _icp_spec(sp_sha)
+            empty_band["goals_v2"] = [{"id": "g_empty", "metric": "IL_max_db", "band_nm": [1560.0, 1570.0], "comparator": "lte", "threshold": 4.0}]
+            with self.assertRaisesRegex(ValueError, "no observed wavelength samples"):
+                InterconnectSolverAdapter(api=_make_api(icp_tr=ona_tr)).run(
+                    empty_band, work_dir=root / "icp_empty_band", upstream_files={"mmi": sp}
+                )
+
+            bad_metric_band = _icp_spec(sp_sha)
+            bad_metric_band["goals_v2"] = [{"id": "g_q", "metric": "q_factor", "band_nm": [1550.0, 1555.0], "comparator": "gte", "threshold": 100.0}]
+            with self.assertRaisesRegex(ValueError, "not supported"):
+                InterconnectSolverAdapter(api=_make_api(icp_tr=ona_tr)).run(
+                    bad_metric_band, work_dir=root / "icp_q_band", upstream_files={"mmi": sp}
+                )
+
+    def test_contradictory_wavelength_and_frequency_axes_rejected(self):
+        grid = [1545.0, 1550.0, 1555.0]
+        c_m_s = 299792458.0
+        # Ascending wavelength_nm + descending wavelength must raise ValueError instead of silently overwriting order.
+        contradictory = {
+            "wavelength_nm": [1545.0, 1550.0, 1555.0],
+            "wavelength": [1.555e-6, 1.550e-6, 1.545e-6],
+            "TE0 transmission": [0.95 + 0j, 0.1 + 0j, 0.1 + 0j],
+        }
+        with self.assertRaisesRegex(ValueError, "contradictory wavelength axes"):
+            validate_wavelength_axis(contradictory, grid, "test", require_axis=True)
+
+        # Reversed frequency axis f against ascending lambda must also be rejected.
+        contradictory_f = {
+            "lambda": [1.545e-6, 1.550e-6, 1.555e-6],
+            "f": [c_m_s / 1.555e-6, c_m_s / 1.550e-6, c_m_s / 1.545e-6],
+            "S": [0.95 + 0j, 0.1 + 0j, 0.1 + 0j],
+        }
+        with self.assertRaisesRegex(ValueError, "contradictory wavelength axes"):
+            _port_samples(contradictory_f, "S", grid, "p2")
+
+        # Consistent descending lambda + matching frequency axis f must succeed and sort ascending.
+        consistent = {
+            "lambda": [1.555e-6, 1.550e-6, 1.545e-6],
+            "f": [c_m_s / 1.555e-6, c_m_s / 1.550e-6, c_m_s / 1.545e-6],
+        }
+        self.assertEqual(validate_wavelength_axis(consistent, grid, "test", require_axis=True), [2, 1, 0])
+
+        # End-to-end INTERCONNECT ONA rejects contradictory axes rather than flipping 0.95 <-> 0.1.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sp = root / "mmi.sparam"
+            write_sparam(
+                sp,
+                [
+                    {"candidate_id": "c0", "corner_id": "nominal", "wavelength_nm": wl, "port_in": "p1",
+                     "outputs": {"p1": [0.01, 0.0], "p2": [0.68, 0.0], "p3": [0.68, 0.0]}}
+                    for wl in grid
+                ],
+                ports=["p1", "p2", "p3"],
+            )
+            sp_sha = hashlib.sha256(sp.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(ValueError, "contradictory wavelength axes"):
+                InterconnectSolverAdapter(api=_make_api(icp_tr=contradictory)).run(
+                    _icp_spec(sp_sha), work_dir=root / "icp_contra", upstream_files={"mmi": sp}
+                )
+
+    def test_eme_group_spans_readback_vector_shapes(self):
+        spec = _mmi_spec("mode_eme", "mmi_1x2")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # (3,), (1, 3), and (3, 1) singleton-axis 2D vectors must all pass readback without TypeError.
+            for tag, shape_fn in (
+                ("1d_3", lambda v: np.asarray(v, dtype=float).reshape(3)),
+                ("2d_1x3", lambda v: np.asarray(v, dtype=float).reshape(1, 3)),
+                ("2d_3x1", lambda v: np.asarray(v, dtype=float).reshape(3, 1)),
+            ):
+                with self.subTest(shape=tag):
+                    res = ModeEMESolverAdapter(api=_make_api(eme_group_spans_readback=shape_fn)).run(
+                        spec, work_dir=root / f"eme_{tag}"
+                    )
+                    self.assertEqual(len(res["s_matrix"]), 3)
+
+            # True 2D matrix (2, 3) and mismatched values must be rejected with ValueError.
+            for tag, bad_fn in (
+                ("2d_2x3", lambda v: np.vstack([v, v])),
+                ("bad_val", lambda v: np.asarray([[4e-6, 99e-6, 4e-6]])),
+            ):
+                with self.subTest(bad=tag), self.assertRaisesRegex(ValueError, "Parameter readback mismatch for EME group spans"):
+                    ModeEMESolverAdapter(api=_make_api(eme_group_spans_readback=bad_fn)).run(
+                        spec, work_dir=root / f"eme_{tag}"
+                    )
 
 
 if __name__ == "__main__":

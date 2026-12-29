@@ -199,10 +199,13 @@ def validate_wavelength_axis(
     require_axis: bool,
     default_wavelength_unit: str | None = "m",
 ) -> list[int] | None:
-    """Validate wavelength axis units and grid match; return index order sorting into ascending wavelengths_nm."""
+    """Validate wavelength/frequency axis units, cross-axis consistency, and grid match.
+
+    Returns index order sorting samples into ascending wavelengths_nm.
+    """
     scales = {"m": 1e9, "um": 1e3, "nm": 1.0}
-    found = False
-    order: list[int] | None = None
+    c_m_s = 299792458.0
+    axes_nm: list[list[float]] = []
     keys = (
         ("wavelength_nm", "nm"),
         ("wavelength_um", "um"),
@@ -213,7 +216,6 @@ def validate_wavelength_axis(
     for key, default in keys:
         if key not in dataset:
             continue
-        found = True
         unit_raw = dataset.get("wavelength_unit", default)
         if unit_raw is None:
             raise ValueError(f"{label}: invalid wavelength unit")
@@ -224,19 +226,38 @@ def validate_wavelength_axis(
         if len(axis) != len(wavelengths_nm):
             raise ValueError(f"{label}: wavelength grid mismatch")
         axis_nm = [float(x) * scales[unit] for x in axis]
-        if not all(math.isfinite(x) for x in axis_nm):
+        if not all(math.isfinite(x) and x > 0.0 for x in axis_nm):
             raise ValueError(f"{label}: wavelength grid mismatch")
-        if len(axis_nm) > 1 and axis_nm[0] > axis_nm[-1]:
-            cand_order = sorted(range(len(axis_nm)), key=lambda i: axis_nm[i])
-            sorted_nm = [axis_nm[i] for i in cand_order]
-        else:
-            cand_order = list(range(len(axis_nm)))
-            sorted_nm = axis_nm
-        if any(not math.isclose(obs, req, rel_tol=1e-9, abs_tol=1e-6) for obs, req in zip(sorted_nm, wavelengths_nm)):
+        axes_nm.append(axis_nm)
+
+    if "f" in dataset:
+        freq_axis = _flatten_axis(dataset["f"])
+        if len(freq_axis) != len(wavelengths_nm):
             raise ValueError(f"{label}: wavelength grid mismatch")
-        order = cand_order
-    if not found and require_axis:
-        raise ValueError(f"{label}: missing wavelength axis")
+        freq_vals = [float(x) for x in freq_axis]
+        if not all(math.isfinite(x) and x > 0.0 for x in freq_vals):
+            raise ValueError(f"{label}: invalid frequency axis")
+        axes_nm.append([(c_m_s / x) * 1e9 for x in freq_vals])
+
+    if not axes_nm:
+        if require_axis:
+            raise ValueError(f"{label}: missing wavelength axis")
+        return None
+
+    # Every wavelength/frequency axis present in the same dataset must agree index-for-index before sorting.
+    ref_nm = axes_nm[0]
+    for other_nm in axes_nm[1:]:
+        if any(not math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-6) for a, b in zip(ref_nm, other_nm)):
+            raise ValueError(f"{label}: contradictory wavelength axes")
+
+    if len(ref_nm) > 1 and ref_nm[0] > ref_nm[-1]:
+        order = sorted(range(len(ref_nm)), key=lambda i: ref_nm[i])
+        sorted_nm = [ref_nm[i] for i in order]
+    else:
+        order = list(range(len(ref_nm)))
+        sorted_nm = ref_nm
+    if any(not math.isclose(obs, req, rel_tol=1e-9, abs_tol=1e-6) for obs, req in zip(sorted_nm, wavelengths_nm)):
+        raise ValueError(f"{label}: wavelength grid mismatch")
     return order
 
 

@@ -490,13 +490,17 @@ def sync_passive_mmi_geometry(
         app.setnamed(region, "group spans", spans)
         if callable(getattr(app, "getnamed", None)):
             actual_spans = app.getnamed(region, "group spans")
-            if hasattr(actual_spans, "tolist"):
-                actual_spans = actual_spans.tolist()
-            if (
-                not isinstance(actual_spans, (list, tuple))
-                or len(actual_spans) != 3
-                or any(not np.isclose(float(a), float(b), rtol=1e-9, atol=0.0) for a, b in zip(actual_spans, spans))
-            ):
+            try:
+                raw_arr = np.asarray(actual_spans)
+                if isinstance(actual_spans, (str, bytes, bool)) or raw_arr.dtype == bool:
+                    raise ValueError("invalid type")
+                arr = raw_arr.astype(float)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Parameter readback mismatch for EME group spans") from exc
+            if arr.shape not in ((3,), (1, 3), (3, 1)):
+                raise ValueError("Parameter readback mismatch for EME group spans")
+            flat = arr.reshape(-1)
+            if not np.all(np.isfinite(flat)) or not np.allclose(flat, spans, rtol=1e-9, atol=0.0):
                 raise ValueError("Parameter readback mismatch for EME group spans")
 
     apply_edits(app, edits)

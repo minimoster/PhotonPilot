@@ -18,6 +18,7 @@ from .passive_common import (
     prepare_trial_project,
     resolve_approved_mapping,
     resolve_trial_tuples,
+    validate_wavelength_axis,
     wavelength_grid,
 )
 from .runner import run_trials
@@ -69,33 +70,9 @@ def _read_fdtd_log(project_path: Path | None) -> tuple[str, float | None, float 
 
 
 def _ordered_port_values(res: dict, field: str, grid: list[float], port: str) -> list[Any]:
-    scales = {"m": 1e9, "um": 1e3, "nm": 1.0}
-    found = False
-    order: list[int] | None = None
-    for key, default in (("wavelength_nm", "nm"), ("wavelength_um", "um"), ("wavelength_m", "m"),
-                         ("lambda", "m"), ("wavelength", None)):
-        if key not in res:
-            continue
-        found = True
-        unit = str(res.get("wavelength_unit", default)).replace("\u00b5", "u").replace("\u03bc", "u")
-        if unit not in scales or (key.startswith("wavelength_") and unit != default):
-            raise ValueError(f"{port}: invalid wavelength unit")
-        axis = _vector(res[key])
-        if len(axis) != len(grid):
-            raise ValueError(f"{port}: wavelength grid mismatch")
-        axis_nm = [float(x) * scales[unit] for x in axis]
-        if len(axis_nm) > 1 and axis_nm[0] > axis_nm[-1]:
-            # Lumerical FDTD frequency-ordered monitors emit descending wavelength; sort ascending strictly.
-            cand_order = sorted(range(len(axis_nm)), key=lambda i: axis_nm[i])
-            sorted_nm = [axis_nm[i] for i in cand_order]
-        else:
-            cand_order = list(range(len(axis_nm)))
-            sorted_nm = axis_nm
-        if any(not math.isclose(x, wl, rel_tol=1e-9, abs_tol=1e-6) for x, wl in zip(sorted_nm, grid)):
-            raise ValueError(f"{port}: wavelength grid mismatch")
-        order = cand_order
+    order = validate_wavelength_axis(res, grid, port, require_axis=True, default_wavelength_unit=None)
     values = _vector(res.get(field, []))
-    if not found or len(values) != len(grid):
+    if len(values) != len(grid):
         raise ValueError(f"{port}: missing axis or incomplete {field}")
     if order is not None:
         values = [values[i] for i in order]
