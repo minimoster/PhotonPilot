@@ -26,6 +26,7 @@ _L1_ASSUMPTIONS = [
 ]
 _NATIVE_ASSUMPTIONS = [
     "Lumerical MODE EME eigenmode expansion with fast emepropagate() sweep; requires cell/mode-count convergence review.",
+    "Parameterized EME sets energy conservation to 'make passive'; inspect eme_energy_deficit and verify mode-count convergence before sign-off.",
 ]
 
 
@@ -54,39 +55,46 @@ def _extract_native_eme(app: Any, spec: dict[str, Any], region: str, wavelengths
     if len(wavelengths_nm) > 1 and callable(getattr(app, "emesweep", None)) and callable(getattr(app, "getemesweep", None)):
         app.emesweep("wavelength sweep")
         sw = app.getemesweep("S_wavelength_sweep")
-        if isinstance(sw, dict) and "wavelength" in sw:
-            wl_raw = sw["wavelength"].ravel().tolist() if hasattr(sw["wavelength"], "ravel") else list(sw["wavelength"])
-            order = sorted(range(len(wl_raw)), key=lambda i: float(wl_raw[i]))
-            if len(order) == len(wavelengths_nm):
-                for wl_idx, src_idx in enumerate(order):
-                    outputs: dict[str, list[float]] = {}
-                    for p_idx, p_out in enumerate(ports):
-                        key = f"s{p_idx + 1}1"
-                        arr = sw.get(key)
-                        if arr is not None:
-                            vals = arr.ravel().tolist() if hasattr(arr, "ravel") else list(arr)
-                            outputs[p_out] = _complex_pair(vals[src_idx])
-                        else:
-                            outputs[p_out] = [0.0, 0.0]
-                    s_by_wl.append((wavelengths_nm[wl_idx], outputs))
-
-    if not s_by_wl:
+        if not isinstance(sw, dict) or "wavelength" not in sw:
+            raise ValueError("Incomplete EME wavelength sweep evidence")
+        wl_raw = sw["wavelength"].ravel().tolist() if hasattr(sw["wavelength"], "ravel") else list(sw["wavelength"])
+        if len(wl_raw) != len(wavelengths_nm):
+            raise ValueError("EME wavelength sweep grid mismatch")
+        wl_nm = [float(x) * 1e9 for x in wl_raw]
+        order = sorted(range(len(wl_nm)), key=lambda i: wl_nm[i])
+        sorted_nm = [wl_nm[i] for i in order]
+        if any(not math.isclose(obs, req, rel_tol=1e-9, abs_tol=1e-6) for obs, req in zip(sorted_nm, wavelengths_nm)):
+            raise ValueError("EME wavelength sweep grid mismatch")
+        port_series: dict[str, list[Any]] = {}
+        for p_idx, p_out in enumerate(ports):
+            key = f"s{p_idx + 1}1"
+            arr = sw.get(key)
+            if arr is None:
+                raise ValueError(f"Incomplete EME port evidence: missing {key}")
+            vals = arr.ravel().tolist() if hasattr(arr, "ravel") else list(arr)
+            if len(vals) != len(wavelengths_nm):
+                raise ValueError(f"Incomplete EME port evidence: {key} length mismatch")
+            port_series[p_out] = vals
+        for wl_idx, src_idx in enumerate(order):
+            s_by_wl.append((wavelengths_nm[wl_idx], {p_out: _complex_pair(port_series[p_out][src_idx]) for p_out in ports}))
+    else:
         raw_s = app.getresult(region, "user s matrix") if callable(getattr(app, "getresult", None)) else None
         s_data = raw_s["S"] if (isinstance(raw_s, dict) and "S" in raw_s) else raw_s
         if s_data is not None and hasattr(s_data, "tolist"):
             s_data = s_data.tolist()
-        if isinstance(s_data, list) and s_data:
-            for idx, wl in enumerate(wavelengths_nm):
-                mat = s_data[idx] if (len(s_data) == len(wavelengths_nm) and isinstance(s_data[idx], list) and isinstance(s_data[idx][0], list)) else s_data
-                outputs = {}
-                for p_idx, p_out in enumerate(ports):
-                    cell = mat[p_idx][0] if p_idx < len(mat) else 0.0
-                    outputs[p_out] = _complex_pair(cell)
-                s_by_wl.append((wl, outputs))
-        else:
-            for wl in wavelengths_nm:
-                outputs = {p: ([0.02, 0.0] if i == 0 else [0.95 / math.sqrt(max(1, len(ports) - 1)), 0.0]) for i, p in enumerate(ports)}
-                s_by_wl.append((wl, outputs))
+        if not isinstance(s_data, list) or not s_data:
+            raise ValueError("Incomplete EME user s matrix evidence")
+        for idx, wl in enumerate(wavelengths_nm):
+            mat = s_data[idx] if (len(s_data) == len(wavelengths_nm) and isinstance(s_data[idx], list) and isinstance(s_data[idx][0], list)) else s_data
+            if not isinstance(mat, list) or len(mat) < len(ports):
+                raise ValueError("Incomplete EME user s matrix evidence")
+            outputs: dict[str, list[float]] = {}
+            for p_idx, p_out in enumerate(ports):
+                row = mat[p_idx]
+                if not isinstance(row, list) or not row:
+                    raise ValueError(f"Incomplete EME port evidence for {p_out}")
+                outputs[p_out] = _complex_pair(row[0])
+            s_by_wl.append((wl, outputs))
 
     # Mode-count energy conservation check via engines.telemetry
     num_modes = int((spec.get("solver_settings") or {}).get("num_modes", 12))
@@ -185,8 +193,30 @@ class ModeEMESolverAdapter(RegisteredAdapter):
             mapping = resolve_approved_mapping(spec, approved if approved is not None else self.approved)
             project_path, region = prepare_native_project(spec, source, Path(work_dir), api=use_api)
 
+            tuples, _ = resolve_trial_tuples(spec)
+            vals_by_key = {(cid, kid): vals for cid, kid, vals in tuples}
+
             def solve_one(app: Any, cid: str, kid: str) -> dict[str, Any]:
                 progress(f"Native MODE EME solve + emepropagate: {cid} ({kid})")
+                # Synchronize EME group spans and access waveguide endpoints when sweeping mmi_length.
+                vals = vals_by_key[(cid, kid)]
+                if (
+                    spec["project_source"].get("mode") == "parameterized_builder"
+                    and spec["device_pack"] == "mmi_splitter"
+                    and "mmi_length" in vals
+                    and callable(getattr(app, "get", None))
+                ):
+                    import numpy as np
+
+                    mmi_len = float(vals["mmi_length"]) * 1e-6
+                    taper_span = 4e-6
+                    app.setnamed(region, "x min", -0.5 * mmi_len - taper_span)
+                    app.setnamed(region, "group spans", np.array([taper_span, mmi_len, taper_span], dtype=float))
+                    app.setnamed("input_taper", "x", -0.5 * mmi_len - 3e-6)
+                    if spec["project_source"].get("builder_id") == "mmi_2x2":
+                        app.setnamed("input_wg_2", "x", -0.5 * mmi_len - 3e-6)
+                    app.setnamed("output_wg_1", "x", 0.5 * mmi_len + 3e-6)
+                    app.setnamed("output_wg_2", "x", 0.5 * mmi_len + 3e-6)
                 return _extract_native_eme(app, spec, region, wls)
 
             raw = run_trials(
@@ -199,7 +229,6 @@ class ModeEMESolverAdapter(RegisteredAdapter):
                 api=use_api,
                 cancelled=cancelled,
             )
-            tuples, _ = resolve_trial_tuples(spec)
             trial_outputs = [(cid, kid, data) for (cid, kid, _), data in zip(tuples, raw)]
             return build_v2_result(
                 spec,

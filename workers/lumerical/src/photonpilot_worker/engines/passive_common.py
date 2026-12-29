@@ -555,7 +555,8 @@ def build_v2_result(
     diagnosis: list[str] = []
     seen_diag: set[str] = set()
 
-    worst_residual = 0.0
+    worst_residual: float | None = None
+    any_missing_residual = False
     any_diverged = False
     conv_status = "converged"
     all_ports: list[str] = []
@@ -599,8 +600,10 @@ def build_v2_result(
         elif tel.get("status") != "converged" and conv_status == "converged":
             conv_status = tel.get("status") or "not_converged"
         res = tel.get("residual")
-        if isinstance(res, (int, float)) and math.isfinite(res):
-            worst_residual = max(worst_residual, float(res))
+        if isinstance(res, (int, float)) and not isinstance(res, bool) and math.isfinite(res):
+            worst_residual = float(res) if worst_residual is None else max(worst_residual, float(res))
+        else:
+            any_missing_residual = True
 
         if kid == "nominal":
             for note in diagnose_metrics(pack_id, metrics_map):
@@ -611,6 +614,9 @@ def build_v2_result(
                 if note not in seen_diag:
                     seen_diag.add(note)
                     diagnosis.append(note)
+
+    if any_missing_residual and conv_status == "converged":
+        conv_status = "not_converged"
 
     passing = sum(1 for row in candidate_results if row["numeric_passes"])
     label = (

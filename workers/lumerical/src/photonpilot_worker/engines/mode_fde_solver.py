@@ -155,9 +155,10 @@ def _extract_native_fde(app: Any, spec: dict[str, Any], region: str, wavelengths
             raw_vg = _safe_getdata(app, "frequencysweep", "vg")
             if raw_vg is not None:
                 vg_list = raw_vg.ravel().tolist() if hasattr(raw_vg, "ravel") else [raw_vg]
-                vg_mid = abs(_scalar_real(vg_list[len(vg_list) // 2], 0.0))
-                if vg_mid > 1e3:
-                    ng = 299792458.0 / vg_mid
+                if vg_list:
+                    vg_mid = abs(_scalar_real(vg_list[len(vg_list) // 2], 0.0))
+                    if vg_mid > 1e3:
+                        ng = 299792458.0 / vg_mid
 
     hybridization = max(0.0, min(1.0, 1.0 - abs(2.0 * te_frac - 1.0)))
     parsed = telemetry(eigen_residual=eigen_res, boundary_tail_fraction=boundary_tail)

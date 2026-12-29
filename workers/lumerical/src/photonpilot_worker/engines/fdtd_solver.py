@@ -46,6 +46,17 @@ def _vector(raw: Any) -> list[Any]:
     return [v[0] if isinstance(v, (list, tuple)) and len(v) == 1 else v for v in raw]
 
 
+def _clear_stale_log(project_path: Path | None) -> None:
+    if project_path is None:
+        return
+    log_path = project_path.parent / f"{project_path.stem}_p0.log"
+    if log_path.is_file():
+        try:
+            log_path.unlink()
+        except OSError:
+            pass
+
+
 def _read_fdtd_log(project_path: Path | None) -> tuple[str, float | None, float | None]:
     if project_path is None:
         return "", None, None
@@ -60,7 +71,7 @@ def _read_fdtd_log(project_path: Path | None) -> tuple[str, float | None, float 
     return text, shutoff, elapsed_fs
 
 
-def _port_samples(res: dict, field: str, grid: list[float], port: str, mode=None) -> list[list[float]]:
+def _ordered_port_values(res: dict, field: str, grid: list[float], port: str) -> list[Any]:
     scales = {"m": 1e9, "um": 1e3, "nm": 1.0}
     found = False
     order: list[int] | None = None
@@ -91,6 +102,19 @@ def _port_samples(res: dict, field: str, grid: list[float], port: str, mode=None
         raise ValueError(f"{port}: missing axis or incomplete {field}")
     if order is not None:
         values = [values[i] for i in order]
+    return values
+
+
+def _port_power_samples(res: dict, field: str, grid: list[float], port: str) -> list[float]:
+    values = _ordered_port_values(res, field, grid, port)
+    powers = [float(v) for v in values]
+    if not all(math.isfinite(v) and v >= 0 for v in powers):
+        raise ValueError(f"{port}: invalid power")
+    return powers
+
+
+def _port_samples(res: dict, field: str, grid: list[float], port: str, mode=None) -> list[list[float]]:
+    values = _ordered_port_values(res, field, grid, port)
     if mode is not None:
         labels = _vector(res.get("n", []))
         if field != "S" or labels.count(mode) != 1 or len(set(labels)) != len(labels):
@@ -122,6 +146,7 @@ def _extract_native_fdtd(
         raise ValueError("FDTD request differs from approved wavelength grid")
     port_mappings = spec.get("port_mappings") or []
     ports = list(ports_for_pack(spec["device_pack"], spec["project_source"].get("builder_id"), port_mappings))
+    _clear_stale_log(project_path)
     if callable(getattr(app, "run", None)):
         app.run()
 
@@ -136,8 +161,9 @@ def _extract_native_fdtd(
         except Exception:
             pass
 
-    shutoff_level = shutoff_min * 0.4
-    elapsed_fs = sim_time_fs * 0.35
+    shutoff_level: float | None = None
+    elapsed_fs: float | None = None
+    time_limit_reached: bool | None = None
     diverged = False
     log_text = ""
     if callable(getattr(app, "getresult", None)):
@@ -146,13 +172,30 @@ def _extract_native_fdtd(
         except Exception:
             st = None
         if isinstance(st, dict):
-            shutoff_level = float(st.get("auto_shutoff_level", shutoff_level))
-            elapsed_fs = float(st.get("elapsed_simulation_time_fs", elapsed_fs))
+            if "auto_shutoff_level" in st:
+                shutoff_level = float(st["auto_shutoff_level"])
+            if "elapsed_simulation_time_fs" in st:
+                elapsed_fs = float(st["elapsed_simulation_time_fs"])
             diverged = bool(st.get("diverged", False))
             log_text = str(st.get("log", ""))
-        elif isinstance(st, (int, float)):
-            if int(st) == 3:
+        elif isinstance(st, (int, float)) and not isinstance(st, bool):
+            code = int(st)
+            if code == 0:
+                raise ValueError(f"{region} simulation did not run (status=0 / layout mode)")
+            if code == 1:
+                time_limit_reached = True
+            elif code == 3:
                 diverged = True
+            elif code != 2:
+                raise ValueError(f"{region} returned unexpected solver status code {code}")
+            ltext, lshut, lelapsed = _read_fdtd_log(project_path)
+            if ltext:
+                log_text = ltext
+            if lshut is not None:
+                shutoff_level = lshut
+            if lelapsed is not None:
+                elapsed_fs = lelapsed
+        else:
             ltext, lshut, lelapsed = _read_fdtd_log(project_path)
             if ltext:
                 log_text = ltext
@@ -161,15 +204,20 @@ def _extract_native_fdtd(
             if lelapsed is not None:
                 elapsed_fs = lelapsed
 
-    tel = telemetry(
-        log_text,
-        auto_shutoff_level=shutoff_level,
-        auto_shutoff_min=shutoff_min,
-        elapsed_simulation_time=elapsed_fs,
-        simulation_time=sim_time_fs,
-    )
-    truncated = bool(tel.get("truncated", False))
-    actual_shutoff = float(tel.get("auto_shutoff_level", shutoff_level))
+    tel_kwargs: dict[str, Any] = {
+        "auto_shutoff_min": shutoff_min,
+        "simulation_time": sim_time_fs,
+    }
+    if shutoff_level is not None:
+        tel_kwargs["auto_shutoff_level"] = shutoff_level
+    if elapsed_fs is not None:
+        tel_kwargs["elapsed_simulation_time"] = elapsed_fs
+    if time_limit_reached is not None:
+        tel_kwargs["time_limit_reached"] = time_limit_reached
+
+    tel = telemetry(log_text, **tel_kwargs)
+    actual_shutoff: float | None = tel.get("auto_shutoff_level")
+    truncated = bool(tel.get("truncated", False)) or bool(time_limit_reached)
 
     # Extract complex S-matrix via explicit port_mappings (mode expansion) or FDTD::ports::<p>
     from .passive_common import native_mmi, mmi_column
@@ -196,8 +244,7 @@ def _extract_native_fdtd(
             except Exception:
                 result = None
             if isinstance(result, dict) and "T" in result:
-                t_pairs = _port_samples(result, "T", wavelengths_nm, pid)
-                native[pid] = [pair[0] ** 2 for pair in t_pairs]
+                native[pid] = _port_power_samples(result, "T", wavelengths_nm, pid)
         if native:
             if len(native) != 2:
                 raise ValueError("Incomplete native T pair")
@@ -275,13 +322,22 @@ def _extract_native_fdtd(
     if diverged:
         extra_diag.append("FDTD simulation diverged: reduce dt stability factor or inspect PML/dispersive material fit.")
     elif truncated:
+        shut_txt = f"{actual_shutoff:.2e}" if actual_shutoff is not None else "unobserved"
         extra_diag.append(
-            f"FDTD auto shutoff truncated at {actual_shutoff:.2e} > {shutoff_min:.2e}: increase simulation_time_fs."
+            f"FDTD auto shutoff truncated at {shut_txt} > {shutoff_min:.2e}: increase simulation_time_fs."
         )
     if higher_order > 0.02:
         extra_diag.append(f"Elevated higher-order mode leakage ({higher_order:.3f}): inspect taper adiabaticity or width.")
 
-    status = "diverged" if diverged else ("not_converged" if truncated or actual_shutoff > THERMAL["residual_limit"] else "converged")
+    status = (
+        "diverged"
+        if diverged
+        else (
+            "not_converged"
+            if (truncated or actual_shutoff is None or actual_shutoff > THERMAL["residual_limit"])
+            else "converged"
+        )
+    )
     return {
         **evidence,
         "ports": ports,

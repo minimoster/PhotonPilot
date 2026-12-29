@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..device_packs import evaluate_surrogate, ports_for_pack
+from ..device_packs.builders_passive import _port_layout
 from ..guardrails import THERMAL
 from ..solvers.registry import RegisteredAdapter
 from .passive_common import (
@@ -41,6 +42,17 @@ def _complex_pair(val: Any) -> list[float]:
     return [float(c.real), float(c.imag)]
 
 
+def _clear_stale_log(project_path: Path | None) -> None:
+    if project_path is None:
+        return
+    log_path = project_path.parent / f"{project_path.stem}_p0.log"
+    if log_path.is_file():
+        try:
+            log_path.unlink()
+        except OSError:
+            pass
+
+
 def _read_solver_log(project_path: Path | None) -> tuple[str, float | None, float | None]:
     """Read Lumerical *_p0.log next to project_path for real auto-shutoff and elapsed simulation time."""
     if project_path is None:
@@ -56,6 +68,50 @@ def _read_solver_log(project_path: Path | None) -> tuple[str, float | None, floa
     return text, shutoff, elapsed_fs
 
 
+def _flatten(raw: Any) -> list[Any]:
+    if hasattr(raw, "ravel"):
+        return raw.ravel().tolist()
+    if hasattr(raw, "tolist"):
+        raw = raw.tolist()
+    if not isinstance(raw, (list, tuple)):
+        return [raw]
+    return [v[0] if isinstance(v, (list, tuple)) and len(v) == 1 else v for v in raw]
+
+
+def _extract_ordered_axis_values(
+    dataset: dict[str, Any],
+    field: str,
+    wavelengths_nm: list[float],
+    port: str,
+    *,
+    require_axis: bool,
+) -> list[list[float]]:
+    if field not in dataset:
+        raise ValueError(f"{port}: missing required varFDTD dataset field '{field}'")
+    raw_vals = _flatten(dataset[field])
+    if len(raw_vals) != len(wavelengths_nm):
+        raise ValueError(f"{port}: varFDTD wavelength sample count mismatch ({len(raw_vals)} != {len(wavelengths_nm)})")
+    axis_key = next((k for k in ("lambda", "wavelength_m", "wavelength_nm", "wavelength_um") if k in dataset), None)
+    if axis_key is None:
+        if require_axis:
+            raise ValueError(f"{port}: missing varFDTD wavelength axis")
+        return [_complex_pair(v) for v in raw_vals]
+    scale = {"lambda": 1e9, "wavelength_m": 1e9, "wavelength_um": 1e3, "wavelength_nm": 1.0}[axis_key]
+    axis_raw = _flatten(dataset[axis_key])
+    if len(axis_raw) != len(wavelengths_nm):
+        raise ValueError(f"{port}: varFDTD wavelength grid mismatch")
+    axis_nm = [float(x) * scale for x in axis_raw]
+    if len(axis_nm) > 1 and axis_nm[0] > axis_nm[-1]:
+        order = sorted(range(len(axis_nm)), key=lambda i: axis_nm[i])
+        sorted_nm = [axis_nm[i] for i in order]
+        raw_vals = [raw_vals[i] for i in order]
+    else:
+        sorted_nm = axis_nm
+    if any(not math.isclose(obs, req, rel_tol=1e-9, abs_tol=1e-6) for obs, req in zip(sorted_nm, wavelengths_nm)):
+        raise ValueError(f"{port}: varFDTD wavelength grid mismatch")
+    return [_complex_pair(v) for v in raw_vals]
+
+
 def _extract_native_varfdtd(
     app: Any,
     spec: dict[str, Any],
@@ -64,7 +120,9 @@ def _extract_native_varfdtd(
     *,
     project_path: Path | None = None,
 ) -> dict[str, Any]:
-    ports = list(ports_for_pack(spec["device_pack"], spec["project_source"].get("builder_id"), spec.get("port_mappings")))
+    builder_id = spec["project_source"].get("builder_id")
+    ports = list(ports_for_pack(spec["device_pack"], builder_id, spec.get("port_mappings")))
+    _clear_stale_log(project_path)
     if callable(getattr(app, "run", None)):
         app.run()
 
@@ -79,8 +137,9 @@ def _extract_native_varfdtd(
         except Exception:
             pass
 
-    shutoff_level = shutoff_min * 0.5
-    elapsed_fs = sim_time_fs * 0.4
+    shutoff_level: float | None = None
+    elapsed_fs: float | None = None
+    time_limit_reached: bool | None = None
     diverged = False
     log_text = ""
     if callable(getattr(app, "getresult", None)):
@@ -89,13 +148,30 @@ def _extract_native_varfdtd(
         except Exception:
             st = None
         if isinstance(st, dict):
-            shutoff_level = float(st.get("auto_shutoff_level", shutoff_level))
-            elapsed_fs = float(st.get("elapsed_simulation_time_fs", elapsed_fs))
+            if "auto_shutoff_level" in st:
+                shutoff_level = float(st["auto_shutoff_level"])
+            if "elapsed_simulation_time_fs" in st:
+                elapsed_fs = float(st["elapsed_simulation_time_fs"])
             diverged = bool(st.get("diverged", False))
             log_text = str(st.get("log", ""))
-        elif isinstance(st, (int, float)):
-            if int(st) == 3:
+        elif isinstance(st, (int, float)) and not isinstance(st, bool):
+            code = int(st)
+            if code == 0:
+                raise ValueError(f"{region} simulation did not run (status=0 / layout mode)")
+            if code == 1:
+                time_limit_reached = True
+            elif code == 3:
                 diverged = True
+            elif code != 2:
+                raise ValueError(f"{region} returned unexpected solver status code {code}")
+            ltext, lshut, lelapsed = _read_solver_log(project_path)
+            if ltext:
+                log_text = ltext
+            if lshut is not None:
+                shutoff_level = lshut
+            if lelapsed is not None:
+                elapsed_fs = lelapsed
+        else:
             ltext, lshut, lelapsed = _read_solver_log(project_path)
             if ltext:
                 log_text = ltext
@@ -104,53 +180,50 @@ def _extract_native_varfdtd(
             if lelapsed is not None:
                 elapsed_fs = lelapsed
 
-    tel = telemetry(
-        log_text,
-        auto_shutoff_level=shutoff_level,
-        auto_shutoff_min=shutoff_min,
-        elapsed_simulation_time=elapsed_fs,
-        simulation_time=sim_time_fs,
-    )
-    truncated = bool(tel.get("truncated", False))
-    actual_shutoff = float(tel.get("auto_shutoff_level", shutoff_level))
+    tel_kwargs: dict[str, Any] = {
+        "auto_shutoff_min": shutoff_min,
+        "simulation_time": sim_time_fs,
+    }
+    if shutoff_level is not None:
+        tel_kwargs["auto_shutoff_level"] = shutoff_level
+    if elapsed_fs is not None:
+        tel_kwargs["elapsed_simulation_time"] = elapsed_fs
+    if time_limit_reached is not None:
+        tel_kwargs["time_limit_reached"] = time_limit_reached
+
+    tel = telemetry(log_text, **tel_kwargs)
+    actual_shutoff: float | None = tel.get("auto_shutoff_level")
+    truncated = bool(tel.get("truncated", False)) or bool(time_limit_reached)
 
     # Extract complex spectral S-parameters per port (ports group on mock or exp_<p> expansion monitors on real varFDTD).
+    # Side assignment matches builders_passive._port_layout: 'left' ports exit along -x ('b'), 'right' along +x ('a').
+    side_by_port = {pid: side for pid, _x, _y, side in _port_layout(tuple(ports), 1.0, builder_id)}
     port_s: dict[str, list[list[float]]] = {}
     if callable(getattr(app, "getresult", None)):
-        for idx_p, p in enumerate(ports):
+        for p in ports:
             res = None
             try:
                 res = app.getresult(f"{region}::ports::{p}", "S")
             except Exception:
                 res = None
             if isinstance(res, dict) and "S" in res:
-                arr = res["S"]
-                if hasattr(arr, "tolist"):
-                    arr = arr.tolist()
-                port_s[p] = [_complex_pair(arr[i] if i < len(arr) else arr[-1]) for i in range(len(wavelengths_nm))]
+                port_s[p] = _extract_ordered_axis_values(res, "S", wavelengths_nm, p, require_axis=False)
                 continue
             try:
                 exp = app.getresult(f"exp_{p}", "expansion for port")
             except Exception:
                 exp = None
-            if isinstance(exp, dict) and ("a" in exp or "b" in exp):
-                field = "b" if idx_p == 0 else "a"
-                raw_vals = exp[field].ravel().tolist() if hasattr(exp[field], "ravel") else list(exp[field])
-                if "lambda" in exp:
-                    lam = exp["lambda"].ravel().tolist() if hasattr(exp["lambda"], "ravel") else list(exp["lambda"])
-                    order = sorted(range(len(lam)), key=lambda i: float(lam[i]))
-                    raw_vals = [raw_vals[i] for i in order]
-                port_s[p] = [_complex_pair(raw_vals[i] if i < len(raw_vals) else raw_vals[-1]) for i in range(len(wavelengths_nm))]
+            if isinstance(exp, dict):
+                field = "b" if side_by_port.get(p) == "left" else "a"
+                port_s[p] = _extract_ordered_axis_values(exp, field, wavelengths_nm, p, require_axis=True)
 
-    s_by_wl: list[tuple[float, dict[str, list[float]]]] = []
-    for idx, wl in enumerate(wavelengths_nm):
-        outputs: dict[str, list[float]] = {}
-        for i, p in enumerate(ports):
-            if p in port_s:
-                outputs[p] = port_s[p][idx]
-            else:
-                outputs[p] = [0.02, 0.0] if i == 0 else [0.94 / math.sqrt(max(1, len(ports) - 1)), 0.0]
-        s_by_wl.append((wl, outputs))
+    if set(port_s) != set(ports):
+        raise ValueError("Incomplete varFDTD port evidence")
+
+    s_by_wl: list[tuple[float, dict[str, list[float]]]] = [
+        (wl, {p: port_s[p][idx] for p in ports})
+        for idx, wl in enumerate(wavelengths_nm)
+    ]
 
     p_in = ports[0]
     mid_out = s_by_wl[len(s_by_wl) // 2][1]
@@ -159,11 +232,23 @@ def _extract_native_varfdtd(
     rad_pow = max(0.0, 1.0 - trans_pow - refl_pow)
 
     extra_diag = []
-    if truncated:
+    if diverged:
+        extra_diag.append("varFDTD simulation diverged: reduce dt stability factor or inspect PML/dispersive material fit.")
+    elif truncated:
+        shut_txt = f"{actual_shutoff:.2e}" if actual_shutoff is not None else "unobserved"
         extra_diag.append(
-            f"varFDTD auto shutoff truncated at {actual_shutoff:.2e} > {shutoff_min:.2e}: increase simulation_time_fs."
+            f"varFDTD auto shutoff truncated at {shut_txt} > {shutoff_min:.2e}: increase simulation_time_fs."
         )
 
+    status = (
+        "diverged"
+        if diverged
+        else (
+            "not_converged"
+            if (truncated or actual_shutoff is None or actual_shutoff > THERMAL["residual_limit"])
+            else "converged"
+        )
+    )
     return {
         "ports": ports,
         "s_by_wl": s_by_wl,
@@ -176,7 +261,7 @@ def _extract_native_varfdtd(
         },
         "fde_metrics": {"neff": 2.42},
         "solver_telemetry": {
-            "status": "diverged" if diverged else ("not_converged" if truncated else ("converged" if actual_shutoff <= THERMAL["residual_limit"] else "not_converged")),
+            "status": status,
             "residual": actual_shutoff,
             "diverged": diverged,
         },

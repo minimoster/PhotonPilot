@@ -369,6 +369,17 @@ def _resample_fem_thermal(
     }
 
 
+def _clear_stale_heat_log(project_path: Path | None) -> None:
+    if project_path is None:
+        return
+    lp = project_path.parent / f"{project_path.stem}_p0.log"
+    if lp.is_file():
+        try:
+            lp.unlink()
+        except OSError:
+            pass
+
+
 def _extract_native_heat(
     app: Any,
     spec: dict[str, Any],
@@ -378,6 +389,7 @@ def _extract_native_heat(
     *,
     project_path: Path | None = None,
 ) -> dict[str, Any]:
+    _clear_stale_heat_log(project_path)
     if callable(getattr(app, "run", None)):
         app.run()
 
@@ -417,6 +429,10 @@ def _extract_native_heat(
             if "failed to converge" in log_text.lower():
                 diverged = True
 
+    explicit_residual: dict[str, Any] = {}
+    if "heat_residual" in status_res and status_res["heat_residual"] is not None:
+        explicit_residual["heat_residual"] = float(status_res["heat_residual"])
+
     fem = _resample_fem_thermal(thermal_res, pitch)
     if fem is not None:
         t_k = fem["T_K"]
@@ -429,8 +445,8 @@ def _extract_native_heat(
         delta_t_core = max(0.0, fem["t_core_k"] - ambient_k)
         delta_t_adj = max(0.0, fem["t_adj_k"] - ambient_k)
         edge_rise = max(0.0, fem["edge_max_k"] - ambient_k)
-        tel = telemetry(log_text, heat_residual=float(status_res.get("heat_residual", 1e-7)), temperature_K=[min_t_k, max_t_k])
-        residual = float(tel.get("heat_residual", 1e-7))
+        tel = telemetry(log_text, temperature_K=[min_t_k, max_t_k], **explicit_residual)
+        residual: float | None = tel.get("heat_residual")
     else:
         t_k = _to_2d_list(thermal_res.get("T") or thermal_res.get("T_K"))
         ny, nx = len(t_k), len(t_k[0])
@@ -440,10 +456,10 @@ def _extract_native_heat(
         flat_t = [v for row in t_k for v in row]
         tel = telemetry(
             log_text,
-            heat_residual=float(status_res.get("heat_residual", 1e-7)),
             temperature_K=flat_t,
+            **explicit_residual,
         )
-        residual = float(tel.get("heat_residual", 1e-7))
+        residual = tel.get("heat_residual")
         min_t_k = float(min(flat_t))
         max_t_k = float(tel.get("peak_temperature_K", max(flat_t)))
         ambient_k = float(thermal_res.get("ambient_k", min_t_k))
@@ -685,7 +701,11 @@ class HeatSolverAdapter(RegisteredAdapter):
             )
             trial_outputs = [(cid, kid, data) for (cid, kid, _), data in zip(tuples, raw)]
             solver_adapter = "heat_lumerical"
-            assumptions = _NATIVE_ASSUMPTIONS
+            assumptions = list(_NATIVE_ASSUMPTIONS)
+            if src["mode"] == "parameterized_builder" and builder_id != "doped_si_heater":
+                assumptions.append(
+                    "DEVICE v261 thermal database lacks TiN (Titanium Nitride); parameterized metal heater uses built-in Al (Aluminium) - CRC thermal conductor approximation (verify against calibrated TiN thermal conductivity ~20-29 W/m/K)."
+                )
             return trial_outputs, solver_adapter, assumptions
 
         trial_outputs, solver_adapter, assumptions = dispatch(offline, native)
@@ -696,7 +716,8 @@ class HeatSolverAdapter(RegisteredAdapter):
         global_min_k = math.inf
         global_max_k = -math.inf
         all_domain_ok = True
-        worst_residual = 0.0
+        worst_residual: float | None = None
+        any_missing_residual = False
         any_diverged = False
         mat_source: tuple[str, str, dict[str, Any]] | None = None
 
@@ -710,7 +731,11 @@ class HeatSolverAdapter(RegisteredAdapter):
 
             global_min_k = min(global_min_k, float(data["min_t_k"]))
             global_max_k = max(global_max_k, float(data["max_t_heater_k"]))
-            worst_residual = max(worst_residual, float(data.get("thermal_residual", 0.0)))
+            tr_res = data.get("thermal_residual")
+            if isinstance(tr_res, (int, float)) and not isinstance(tr_res, bool) and math.isfinite(tr_res):
+                worst_residual = float(tr_res) if worst_residual is None else max(worst_residual, float(tr_res))
+            else:
+                any_missing_residual = True
             any_diverged = any_diverged or bool(data.get("diverged", False))
 
             metrics_map: dict[str, float] = {
@@ -805,7 +830,15 @@ class HeatSolverAdapter(RegisteredAdapter):
                 },
             )
 
-        conv_status = "diverged" if any_diverged else ("not_converged" if worst_residual > RESIDUAL_LIMIT else "converged")
+        conv_status = (
+            "diverged"
+            if any_diverged
+            else (
+                "not_converged"
+                if (any_missing_residual or worst_residual is None or worst_residual > RESIDUAL_LIMIT)
+                else "converged"
+            )
+        )
         passing = sum(1 for row in candidate_results if row["numeric_passes"])
         label = (
             "Synthetic analytic-demo thermal output only; not Lumerical DEVICE HEAT or measured data."

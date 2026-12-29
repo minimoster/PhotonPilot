@@ -549,68 +549,81 @@ def _extract_native_interconnect(
     q_factor = 3000.0
     bw_3db_nm = 0.5
     gd_ps = 2.0
-    er_db = 22.0
-    il_db = 0.8
-    residual = 1e-7
+    er_db = 0.0
+    il_db = 0.0
+    residual: float | None = None
     diverged = False
 
-    if callable(getattr(app, "getresult", None)):
-        tr = _safe_getresult(app, region, "input 1/mode 1/transmission") or _safe_getresult(app, region, "S")
-        gd = _safe_getresult(app, region, "input 1/mode 1/group delay")
-        fsr_r = _safe_getresult(app, region, "input 1/mode 1/free spectral range") or _safe_getresult(app, region, "input 1/mode 1/peak/free spectral range")
-        q_r = _safe_getresult(app, region, "input 1/mode 1/quality factor") or _safe_getresult(app, region, "input 1/mode 1/peak/quality factor")
-        bw_r = _safe_getresult(app, region, "input 1/mode 1/3dB bandwidth") or _safe_getresult(app, region, "input 1/mode 1/peak/bandwidth")
-        st = _safe_getresult(app, region, "status")
-        if isinstance(st, dict):
-            residual = float(st.get("residual", residual))
-            diverged = bool(st.get("diverged", False))
-        if fsr_r is not None:
-            raw_fsr = _scalar(_dataset_attr(fsr_r, "free spectral range"), fsr_nm * 1e-9)
-            if math.isfinite(raw_fsr) and raw_fsr > 0:
-                fsr_nm = raw_fsr * 1e9 if raw_fsr < 1e-3 else raw_fsr
-        if q_r is not None:
-            raw_q = _scalar(_dataset_attr(q_r, "quality factor"), q_factor)
-            if math.isfinite(raw_q) and raw_q > 0:
-                q_factor = raw_q
-        if bw_r is not None:
-            raw_bw = _scalar(_dataset_attr(bw_r, "3dB bandwidth", "bandwidth"), bw_3db_nm * 1e-9)
-            if math.isfinite(raw_bw) and raw_bw > 0:
-                bw_3db_nm = raw_bw * 1e9 if raw_bw < 1e-3 else raw_bw
-        if gd is not None:
-            raw_gd = _scalar(_dataset_attr(gd, "group delay", "TE group delay (s)", "TE0 group delay (s)"), gd_ps * 1e-12)
-            if math.isfinite(raw_gd):
-                gd_ps = abs(raw_gd) * 1e12 if abs(raw_gd) < 1e-6 else abs(raw_gd)
+    if not callable(getattr(app, "getresult", None)):
+        raise ValueError("Incomplete INTERCONNECT ONA transmission evidence")
 
-        tr_arr = _dataset_attr(tr, "transmission", "TE0 transmission", "TE transmission")
-        if tr_arr is not None:
-            arr = tr_arr.ravel().tolist() if hasattr(tr_arr, "ravel") else (tr_arr.tolist() if hasattr(tr_arr, "tolist") else list(tr_arr))
-            if isinstance(tr, dict) and "wavelength" in tr:
-                wls_raw = tr["wavelength"].ravel().tolist() if hasattr(tr["wavelength"], "ravel") else list(tr["wavelength"])
-                if len(wls_raw) == len(arr) and len(wls_raw) > 1 and float(wls_raw[0]) > float(wls_raw[-1]):
-                    order = sorted(range(len(wls_raw)), key=lambda i: float(wls_raw[i]))
-                    arr = [arr[i] for i in order]
-            pows: list[float] = []
-            for idx, wl in enumerate(wavelengths_nm):
-                val = complex(arr[idx] if idx < len(arr) else arr[-1])
-                outputs: dict[str, complex] = {ports[0]: complex(0.01, 0.0)}
-                if len(ports) >= 2:
-                    outputs[ports[1]] = val
-                for extra in ports[2:]:
-                    outputs[extra] = complex(0.01, 0.0)
-                norm = _normalize_passive_outputs(outputs)
-                s_by_wl.append((wl, norm))
-                pows.append(max(1e-12, norm[ports[1]][0] ** 2 + norm[ports[1]][1] ** 2))
-            if pows:
-                il_db = -10.0 * math.log10(max(pows))
-                er_db = 10.0 * math.log10(max(pows) / min(pows))
+    tr = _safe_getresult(app, region, "input 1/mode 1/transmission")
+    if tr is None:
+        tr = _safe_getresult(app, region, "S")
+    gd = _safe_getresult(app, region, "input 1/mode 1/group delay")
+    fsr_r = _safe_getresult(app, region, "input 1/mode 1/free spectral range") or _safe_getresult(app, region, "input 1/mode 1/peak/free spectral range")
+    q_r = _safe_getresult(app, region, "input 1/mode 1/quality factor") or _safe_getresult(app, region, "input 1/mode 1/peak/quality factor")
+    bw_r = _safe_getresult(app, region, "input 1/mode 1/3dB bandwidth") or _safe_getresult(app, region, "input 1/mode 1/peak/bandwidth")
+    st = _safe_getresult(app, region, "status")
+    if isinstance(st, dict):
+        if "residual" in st and st["residual"] is not None:
+            residual = float(st["residual"])
+        diverged = bool(st.get("diverged", False))
+    if fsr_r is not None:
+        raw_fsr = _scalar(_dataset_attr(fsr_r, "free spectral range"), fsr_nm * 1e-9)
+        if math.isfinite(raw_fsr) and raw_fsr > 0:
+            fsr_nm = raw_fsr * 1e9 if raw_fsr < 1e-3 else raw_fsr
+    if q_r is not None:
+        raw_q = _scalar(_dataset_attr(q_r, "quality factor"), q_factor)
+        if math.isfinite(raw_q) and raw_q > 0:
+            q_factor = raw_q
+    if bw_r is not None:
+        raw_bw = _scalar(_dataset_attr(bw_r, "3dB bandwidth", "bandwidth"), bw_3db_nm * 1e-9)
+        if math.isfinite(raw_bw) and raw_bw > 0:
+            bw_3db_nm = raw_bw * 1e9 if raw_bw < 1e-3 else raw_bw
+    if gd is not None:
+        raw_gd = _scalar(_dataset_attr(gd, "group delay", "TE group delay (s)", "TE0 group delay (s)"), gd_ps * 1e-12)
+        if math.isfinite(raw_gd):
+            gd_ps = abs(raw_gd) * 1e12 if abs(raw_gd) < 1e-6 else abs(raw_gd)
 
-    if not s_by_wl:
-        for wl in wavelengths_nm:
-            outputs = {ports[0]: complex(0.01, 0.0)}
-            for i, p in enumerate(ports[1:], 1):
-                outputs[p] = complex(0.92 if i == 1 else 0.05, 0.0)
-            s_by_wl.append((wl, _normalize_passive_outputs(outputs)))
+    tr_arr = _dataset_attr(tr, "transmission", "TE0 transmission", "TE transmission")
+    if tr_arr is None:
+        raise ValueError("Incomplete INTERCONNECT ONA transmission evidence")
+    arr = tr_arr.ravel().tolist() if hasattr(tr_arr, "ravel") else (tr_arr.tolist() if hasattr(tr_arr, "tolist") else list(tr_arr))
+    if len(arr) != len(wavelengths_nm):
+        raise ValueError(f"INTERCONNECT ONA transmission length mismatch ({len(arr)} != {len(wavelengths_nm)})")
+    if isinstance(tr, dict):
+        axis_key = next((k for k in ("wavelength", "wavelength_m", "wavelength_nm", "wavelength_um") if k in tr), None)
+        if axis_key is not None:
+            scale = {"wavelength": 1e9, "wavelength_m": 1e9, "wavelength_um": 1e3, "wavelength_nm": 1.0}[axis_key]
+            wls_raw = tr[axis_key].ravel().tolist() if hasattr(tr[axis_key], "ravel") else list(tr[axis_key])
+            if len(wls_raw) != len(wavelengths_nm):
+                raise ValueError("INTERCONNECT ONA wavelength grid mismatch")
+            axis_nm = [float(x) * scale for x in wls_raw]
+            if len(axis_nm) > 1 and axis_nm[0] > axis_nm[-1]:
+                order = sorted(range(len(axis_nm)), key=lambda i: axis_nm[i])
+                sorted_nm = [axis_nm[i] for i in order]
+                arr = [arr[i] for i in order]
+            else:
+                sorted_nm = axis_nm
+            if any(not math.isclose(obs, req, rel_tol=1e-9, abs_tol=1e-6) for obs, req in zip(sorted_nm, wavelengths_nm)):
+                raise ValueError("INTERCONNECT ONA wavelength grid mismatch")
 
+    pows: list[float] = []
+    for idx, wl in enumerate(wavelengths_nm):
+        val = complex(arr[idx])
+        outputs: dict[str, complex] = {ports[0]: complex(0.01, 0.0)}
+        if len(ports) >= 2:
+            outputs[ports[1]] = val
+        for extra in ports[2:]:
+            outputs[extra] = complex(0.01, 0.0)
+        norm = _normalize_passive_outputs(outputs)
+        s_by_wl.append((wl, norm))
+        pows.append(max(1e-12, norm[ports[1]][0] ** 2 + norm[ports[1]][1] ** 2))
+    il_db = -10.0 * math.log10(max(pows))
+    er_db = 10.0 * math.log10(max(pows) / min(pows))
+
+    tel_status = "diverged" if diverged else ("not_converged" if residual is None else "converged")
     return {
         "ports": ports,
         "s_by_wl": s_by_wl,
@@ -627,7 +640,7 @@ def _extract_native_interconnect(
             "return_loss_min_db": 40.0,
             "crosstalk_max_db": -35.0,
         },
-        "solver_telemetry": {"status": "diverged" if diverged else "converged", "residual": residual, "diverged": diverged},
+        "solver_telemetry": {"status": tel_status, "residual": residual, "diverged": diverged},
         "extra_diagnosis": [],
     }
 
@@ -749,7 +762,8 @@ class InterconnectSolverAdapter(RegisteredAdapter):
         mode_table: list[dict[str, Any]] = []
         diagnosis: list[str] = []
         seen_diag: set[str] = set()
-        worst_residual = 0.0
+        worst_residual: float | None = None
+        any_missing_residual = False
         any_diverged = False
         conv_status = "converged"
         all_ports: list[str] = []
@@ -827,9 +841,16 @@ class InterconnectSolverAdapter(RegisteredAdapter):
                 any_diverged = True
             if tel.get("status") in ("diverged", "failed"):
                 conv_status = tel["status"]
+            elif tel.get("status") != "converged" and conv_status == "converged":
+                conv_status = tel.get("status") or "not_converged"
             res_val = tel.get("residual")
-            if isinstance(res_val, (int, float)) and math.isfinite(res_val):
-                worst_residual = max(worst_residual, float(res_val))
+            if isinstance(res_val, (int, float)) and not isinstance(res_val, bool) and math.isfinite(res_val):
+                worst_residual = float(res_val) if worst_residual is None else max(worst_residual, float(res_val))
+            else:
+                any_missing_residual = True
+
+        if any_missing_residual and conv_status == "converged":
+            conv_status = "not_converged"
 
         passing = sum(1 for row in candidate_results if row["numeric_passes"])
         label = (
