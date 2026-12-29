@@ -11,6 +11,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -58,10 +59,28 @@ def _has_module(name: str) -> bool:
         return False
 
 
-def resolve_l1_python() -> str:
-    """Resolve the host-controlled Python interpreter used for L1 execution and probing."""
-    override = os.environ.get("PHOTONPILOT_L1_PYTHON", "").strip()
-    return override if override else sys.executable
+def resolve_l1_python(raw_override: str | None = None) -> str:
+    """Resolve the host-controlled Python interpreter used for L1 execution and probing.
+
+    Anchors relative paths and PATH command names to absolute paths without calling
+    Path.resolve(), keeping Linux symlink venvs bound to their pyvenv.cfg while
+    remaining valid when child jobs run with cwd=job_dir.
+    """
+    override = (
+        os.environ.get("PHOTONPILOT_L1_PYTHON", "") if raw_override is None else raw_override
+    ).strip()
+    if not override:
+        return os.path.abspath(sys.executable)
+    has_sep = os.sep in override or (os.altsep is not None and os.altsep in override)
+    if has_sep or os.path.isfile(override) or os.path.islink(override):
+        candidate = os.path.abspath(override)
+        if not os.path.isfile(candidate) and os.name == "nt":
+            found = shutil.which(candidate)
+            if found:
+                return os.path.abspath(found)
+        return candidate
+    found = shutil.which(override)
+    return os.path.abspath(found) if found else override
 
 
 def _ensure_safe_dir_within(trusted_root: Path, target_dir: Path) -> Path:
@@ -461,16 +480,23 @@ class Worker:
         self.max_concurrency = max_concurrency
         self.work_root = work_root.resolve()
         self.work_root.mkdir(parents=True, exist_ok=True)
+        self._l1_python_env_raw = os.environ.get("PHOTONPILOT_L1_PYTHON", "").strip()
+        self._l1_python = resolve_l1_python(self._l1_python_env_raw)
         self.stopping = False
         self.active: subprocess.Popen | None = None
 
+    def _resolve_l1_python(self) -> tuple[str, bool]:
+        current_raw = os.environ.get("PHOTONPILOT_L1_PYTHON", "").strip()
+        if current_raw == self._l1_python_env_raw:
+            return self._l1_python, bool(current_raw)
+        return resolve_l1_python(current_raw), bool(current_raw)
+
     def _probe_l1_scipy_missing(self) -> list[str]:
-        override = os.environ.get("PHOTONPILOT_L1_PYTHON", "").strip()
-        target_python = resolve_l1_python()
+        target_python, has_override = self._resolve_l1_python()
         # Do NOT call Path.resolve() to compare interpreters: on Linux a default symlink
         # venv (`python -m venv --without-pip`) symlinks to the base binary while isolating
         # site-packages via pyvenv.cfg beside the un-dereferenced symlink path.
-        if not override and os.path.abspath(target_python) == os.path.abspath(sys.executable):
+        if not has_override and os.path.abspath(target_python) == os.path.abspath(sys.executable):
             return [mod for mod in ("numpy", "scipy") if not _has_module(mod)]
         if not os.path.isfile(target_python):
             return ["numpy", "scipy"]
@@ -697,10 +723,10 @@ class Worker:
             result_file.unlink(missing_ok=True)
             job_file.write_text(json.dumps(run, allow_nan=False, ensure_ascii=False), encoding="utf-8")
             self.client.post(endpoint + "/events", {**credentials, "type": "progress", "message": "Starting isolated analytic demonstration" if self.mode == "demo" else "Starting native experiment"})
-            python_bin = sys.executable
+            python_bin = os.path.abspath(sys.executable)
             if run.get("spec", {}).get("fidelity_tier") == "L1_fast_physics" and run["spec"]["execution_mode"] == "demo":
                 # Host-controlled path, never supplied by user spec or model.
-                python_bin = resolve_l1_python()
+                python_bin, _ = self._resolve_l1_python()
             command = [python_bin, "-m", "photonpilot_worker.execute", "--job-file", str(job_file), "--result-file", str(result_file), "--work-dir", str(work_dir), "--source-file", str(source.resolve())]
             # Provider and control-plane tokens are not passed to the solver child.
             child_env = solver_environment()

@@ -26,7 +26,7 @@ from photonpilot_worker.open_source_worker import (
     probe_open_source_capabilities,
     validate_remote_artifact_bytes,
 )
-from photonpilot_worker.worker import APIError, Client, Worker
+from photonpilot_worker.worker import APIError, Client, Worker, resolve_l1_python, start_job as real_start_job
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -351,6 +351,193 @@ class OpenSourceWorkerProtocolTests(unittest.TestCase):
                 caps_missing = worker.capabilities()
             self.assertNotIn("l1_scipy_fdms", caps_missing["backends"])
             self.assertEqual(caps_missing["missing_dependencies"]["l1_scipy_fdms"], ["numpy", "scipy"])
+
+    def test_l1_relative_photonpilot_l1_python_pinned_across_probe_and_job_cwd_h3(self):
+        client = Client("http://127.0.0.1:8080", "worker-token-test-00000000")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            startup_dir = root / "startup"
+            startup_dir.mkdir()
+            other_dir = root / "other_cwd"
+            other_dir.mkdir()
+            work_root = root / "work_root"
+            work_root.mkdir()
+
+            empty_venv = startup_dir / "rel_empty_venv"
+            subprocess.run(
+                [sys.executable, "-m", "venv", "--without-pip", str(empty_venv)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            rel_empty = os.path.join("rel_empty_venv", "Scripts", "python.exe") if os.name == "nt" else os.path.join("rel_empty_venv", "bin", "python")
+            expected_empty_abs = os.path.abspath(str(startup_dir / rel_empty))
+            if os.name != "nt":
+                self.assertTrue(Path(expected_empty_abs).is_symlink(), "expected default Linux symlink venv")
+
+            # Bare command name on PATH resolves to an absolute path.
+            bare_name = "python" if os.name == "nt" else "python3"
+            if shutil.which(bare_name):
+                with patch.dict(os.environ, {"PHOTONPILOT_L1_PYTHON": bare_name}):
+                    self.assertTrue(os.path.isabs(resolve_l1_python()))
+
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(startup_dir)
+                with patch.dict(os.environ, {"PHOTONPILOT_L1_PYTHON": rel_empty}):
+                    self.assertEqual(resolve_l1_python(), expected_empty_abs)
+                    empty_worker = Worker(client, "rel-empty-worker", "demo", work_root)
+                    self.assertEqual(empty_worker._l1_python, expected_empty_abs)
+                    self.assertTrue(os.path.isabs(empty_worker._l1_python))
+
+                    # Even after leaving startup_dir, the pinned absolute symlink path
+                    # preserves venv isolation during probe and executes from a separate job_dir.
+                    os.chdir(other_dir)
+                    with patch("photonpilot_worker.worker._has_module", return_value=True):
+                        caps_empty = empty_worker.capabilities()
+                    self.assertNotIn("l1_scipy_fdms", caps_empty["backends"])
+                    self.assertEqual(caps_empty["missing_dependencies"]["l1_scipy_fdms"], ["numpy", "scipy"])
+
+                    # Execute the pinned interpreter from an independent job_dir via run_job.
+                    launched_cmds: list[list[str]] = []
+                    posted: list[tuple[str, dict]] = []
+
+                    def fake_post(path: str, data: dict):
+                        posted.append((path, data))
+                        if path.endswith("/heartbeat"):
+                            return {"cancelled": False}
+                        return {"ok": True}
+
+                    def spy_start_job(command, **kwargs):
+                        launched_cmds.append(list(command))
+                        result_path = command[command.index("--result-file") + 1]
+                        child_code = (
+                            "import json, pathlib, sys; "
+                            "pathlib.Path(sys.argv[1]).write_text("
+                            "json.dumps({'result': {'solver_adapter': 'mode_fde_scipy', "
+                            "'execution_mode': 'demo', 'engine': 'mode_fde', "
+                            "'backend_id': 'l1_scipy_fdms', 'fidelity_tier': 'L1_fast_physics', "
+                            "'summary': {'sys_executable': sys.executable, 'sys_prefix': sys.prefix}}}), "
+                            "encoding='utf-8')"
+                        )
+                        return real_start_job([command[0], "-c", child_code, result_path], **kwargs)
+
+                    run = {
+                        "id": "run_rel_l1",
+                        "execution_mode": "demo",
+                        "budget": {"max_trials": 1, "timeout_seconds": 30},
+                        "required_capabilities": {
+                            "execution_mode": "demo",
+                            "engine": "mode_fde",
+                            "backend_id": "l1_scipy_fdms",
+                            "fidelity_tier": "L1_fast_physics",
+                        },
+                        "spec": {
+                            "version": "2.0",
+                            "execution_mode": "demo",
+                            "engine": "mode_fde",
+                            "fidelity_tier": "L1_fast_physics",
+                        },
+                    }
+                    with patch.object(client, "post", side_effect=fake_post), \
+                         patch("photonpilot_worker.worker.start_job", side_effect=spy_start_job):
+                        empty_worker.run_job(run, "lease_rel_1", lease_id="lid_rel_1")
+
+                    self.assertEqual(len(launched_cmds), 1)
+                    self.assertEqual(launched_cmds[0][0], expected_empty_abs)
+                    self.assertTrue(os.path.isabs(launched_cmds[0][0]))
+                    if os.name != "nt":
+                        self.assertTrue(Path(launched_cmds[0][0]).is_symlink())
+                    completes = [
+                        json.loads(payload.decode("utf-8")) if isinstance(payload, (bytes, bytearray)) else payload
+                        for path, payload in posted
+                        if path.endswith("/complete")
+                    ]
+                    self.assertEqual(len(completes), 1)
+                    summary = completes[0]["result"]["summary"]
+                    self.assertEqual(
+                        os.path.realpath(summary["sys_prefix"]),
+                        os.path.realpath(str(empty_venv)),
+                    )
+
+                # Positive relative symlink venv: probe reports SciPy ready and run_job executes
+                # the same pinned interpreter from a separate job_dir without FileNotFoundError.
+                os.chdir(startup_dir)
+                ready_venv = startup_dir / "rel_ready_venv"
+                subprocess.run(
+                    [sys.executable, "-m", "venv", "--without-pip", str(ready_venv)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                rel_ready = os.path.join("rel_ready_venv", "Scripts", "python.exe") if os.name == "nt" else os.path.join("rel_ready_venv", "bin", "python")
+                expected_ready_abs = os.path.abspath(str(startup_dir / rel_ready))
+                purelib = subprocess.run(
+                    [expected_ready_abs, "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                ).stdout.strip()
+                Path(purelib).mkdir(parents=True, exist_ok=True)
+                (Path(purelib) / "numpy.py").write_text("# stub for relative venv probe test\n", encoding="utf-8")
+                (Path(purelib) / "scipy.py").write_text("# stub for relative venv probe test\n", encoding="utf-8")
+
+                with patch.dict(os.environ, {"PHOTONPILOT_L1_PYTHON": rel_ready}):
+                    ready_worker = Worker(client, "rel-ready-worker", "demo", work_root)
+                    self.assertEqual(ready_worker._l1_python, expected_ready_abs)
+                    os.chdir(other_dir)
+                    with patch("photonpilot_worker.worker._has_module", return_value=False):
+                        caps_ready = ready_worker.capabilities()
+                    self.assertIn("l1_scipy_fdms", caps_ready["backends"])
+                    self.assertNotIn("l1_scipy_fdms", caps_ready["missing_dependencies"])
+
+                    ready_cmds: list[list[str]] = []
+                    ready_posted: list[tuple[str, dict]] = []
+
+                    def fake_post_ready(path: str, data: dict):
+                        ready_posted.append((path, data))
+                        if path.endswith("/heartbeat"):
+                            return {"cancelled": False}
+                        return {"ok": True}
+
+                    def spy_start_job_ready(command, **kwargs):
+                        ready_cmds.append(list(command))
+                        result_path = command[command.index("--result-file") + 1]
+                        child_code = (
+                            "import importlib.util, json, pathlib, sys; "
+                            "pathlib.Path(sys.argv[1]).write_text("
+                            "json.dumps({'result': {'solver_adapter': 'mode_fde_scipy', "
+                            "'execution_mode': 'demo', 'engine': 'mode_fde', "
+                            "'backend_id': 'l1_scipy_fdms', 'fidelity_tier': 'L1_fast_physics', "
+                            "'summary': {'sys_prefix': sys.prefix, "
+                            "'has_scipy': importlib.util.find_spec('scipy') is not None}}}), "
+                            "encoding='utf-8')"
+                        )
+                        return real_start_job([command[0], "-c", child_code, result_path], **kwargs)
+
+                    run_ready = {**run, "id": "run_rel_l1_ready"}
+                    with patch.object(client, "post", side_effect=fake_post_ready), \
+                         patch("photonpilot_worker.worker.start_job", side_effect=spy_start_job_ready):
+                        ready_worker.run_job(run_ready, "lease_rel_2", lease_id="lid_rel_2")
+
+                    self.assertEqual(ready_cmds[0][0], expected_ready_abs)
+                    ready_completes = [
+                        json.loads(p.decode("utf-8")) if isinstance(p, (bytes, bytearray)) else p
+                        for path, p in ready_posted
+                        if path.endswith("/complete")
+                    ]
+                    self.assertEqual(len(ready_completes), 1)
+                    ready_summary = ready_completes[0]["result"]["summary"]
+                    self.assertTrue(ready_summary["has_scipy"])
+                    self.assertEqual(
+                        os.path.realpath(ready_summary["sys_prefix"]),
+                        os.path.realpath(str(ready_venv)),
+                    )
+            finally:
+                os.chdir(prev_cwd)
 
     def test_handle_job_and_run_job_reject_symlink_run_id_dir_h5(self):
         payload = b"('p1','TE',1,'p2',1,'transmission')\n"
