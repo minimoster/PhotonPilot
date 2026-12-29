@@ -539,6 +539,85 @@ class OpenSourceWorkerProtocolTests(unittest.TestCase):
             finally:
                 os.chdir(prev_cwd)
 
+    def test_l1_bare_command_name_uses_path_not_cwd_h3(self):
+        client = Client("http://127.0.0.1:8080", "worker-token-test-00000000")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root = root / "work_root"
+            work_root.mkdir()
+            empty_venv = root / "empty_venv"
+            ready_venv = root / "ready_venv"
+            for venv_dir in (empty_venv, ready_venv):
+                subprocess.run(
+                    [sys.executable, "-m", "venv", "--without-pip", str(venv_dir)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            bin_sub = "Scripts" if os.name == "nt" else "bin"
+            exe_name = "python.exe" if os.name == "nt" else "python"
+            empty_bin = empty_venv / bin_sub
+            ready_bin = ready_venv / bin_sub
+            empty_python = os.path.abspath(str(empty_bin / exe_name))
+            ready_python = os.path.abspath(str(ready_bin / exe_name))
+
+            purelib = subprocess.run(
+                [ready_python, "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            ).stdout.strip()
+            Path(purelib).mkdir(parents=True, exist_ok=True)
+            (Path(purelib) / "numpy.py").write_text("# stub for bare PATH test\n", encoding="utf-8")
+            (Path(purelib) / "scipy.py").write_text("# stub for bare PATH test\n", encoding="utf-8")
+
+            prev_cwd = os.getcwd()
+            try:
+                # 1. Bare name with PATH=empty_venv and CWD=ready_venv/bin MUST use PATH (not CWD).
+                os.chdir(ready_bin)
+                with patch.dict(os.environ, {"PHOTONPILOT_L1_PYTHON": "python", "PATH": str(empty_bin)}), \
+                     patch("photonpilot_worker.worker._has_module", return_value=True):
+                    resolved = resolve_l1_python()
+                    self.assertEqual(os.path.normcase(resolved), os.path.normcase(empty_python))
+                    if os.name != "nt":
+                        self.assertTrue(Path(resolved).is_symlink())
+                    caps = Worker(client, "bare-empty-path", "demo", work_root).capabilities()
+                self.assertNotIn("l1_scipy_fdms", caps["backends"])
+                self.assertEqual(caps["missing_dependencies"]["l1_scipy_fdms"], ["numpy", "scipy"])
+
+                # 2. Reverse: bare name with PATH=ready_venv and CWD=empty_venv/bin MUST advertise L1.
+                os.chdir(empty_bin)
+                with patch.dict(os.environ, {"PHOTONPILOT_L1_PYTHON": "python", "PATH": str(ready_bin)}), \
+                     patch("photonpilot_worker.worker._has_module", return_value=False):
+                    resolved_ready = resolve_l1_python()
+                    self.assertEqual(os.path.normcase(resolved_ready), os.path.normcase(ready_python))
+                    if os.name != "nt":
+                        self.assertTrue(Path(resolved_ready).is_symlink())
+                    caps_ready = Worker(client, "bare-ready-path", "demo", work_root).capabilities()
+                self.assertIn("l1_scipy_fdms", caps_ready["backends"])
+                self.assertNotIn("l1_scipy_fdms", caps_ready["missing_dependencies"])
+
+                # 3. Bare name missing from PATH must fail closed even when CWD contains python.
+                os.chdir(ready_bin)
+                with patch.dict(os.environ, {"PHOTONPILOT_L1_PYTHON": "python", "PATH": ""}), \
+                     patch("photonpilot_worker.worker._has_module", return_value=True):
+                    self.assertEqual(resolve_l1_python(), "")
+                    caps_none = Worker(client, "bare-no-path", "demo", work_root).capabilities()
+                self.assertNotIn("l1_scipy_fdms", caps_none["backends"])
+                self.assertEqual(caps_none["missing_dependencies"]["l1_scipy_fdms"], ["numpy", "scipy"])
+
+                # 4. Explicit relative ./python still honors CWD over PATH.
+                explicit_cwd = f".{os.sep}{exe_name}"
+                with patch.dict(os.environ, {"PHOTONPILOT_L1_PYTHON": explicit_cwd, "PATH": str(empty_bin)}), \
+                     patch("photonpilot_worker.worker._has_module", return_value=False):
+                    self.assertEqual(os.path.normcase(resolve_l1_python()), os.path.normcase(ready_python))
+                    caps_explicit = Worker(client, "explicit-cwd-bin", "demo", work_root).capabilities()
+                self.assertIn("l1_scipy_fdms", caps_explicit["backends"])
+            finally:
+                os.chdir(prev_cwd)
+
     def test_handle_job_and_run_job_reject_symlink_run_id_dir_h5(self):
         payload = b"('p1','TE',1,'p2',1,'transmission')\n"
         digest = hashlib.sha256(payload).hexdigest()

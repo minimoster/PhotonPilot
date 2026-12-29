@@ -62,25 +62,42 @@ def _has_module(name: str) -> bool:
 def resolve_l1_python(raw_override: str | None = None) -> str:
     """Resolve the host-controlled Python interpreter used for L1 execution and probing.
 
-    Anchors relative paths and PATH command names to absolute paths without calling
-    Path.resolve(), keeping Linux symlink venvs bound to their pyvenv.cfg while
-    remaining valid when child jobs run with cwd=job_dir.
+    Anchors explicit paths (with a path separator or drive) against CWD and bare
+    command names against PATH via shutil.which, without calling Path.resolve(),
+    keeping Linux symlink venvs bound to their pyvenv.cfg while remaining valid when
+    child jobs run with cwd=job_dir.
     """
     override = (
         os.environ.get("PHOTONPILOT_L1_PYTHON", "") if raw_override is None else raw_override
     ).strip()
     if not override:
         return os.path.abspath(sys.executable)
-    has_sep = os.sep in override or (os.altsep is not None and os.altsep in override)
-    if has_sep or os.path.isfile(override) or os.path.islink(override):
+    has_path_prefix = (
+        os.sep in override
+        or (os.altsep is not None and os.altsep in override)
+        or bool(os.path.splitdrive(override)[0])
+    )
+    if has_path_prefix:
         candidate = os.path.abspath(override)
         if not os.path.isfile(candidate) and os.name == "nt":
             found = shutil.which(candidate)
             if found:
                 return os.path.abspath(found)
         return candidate
+    if os.name == "nt":
+        # Avoid CPython win32 shutil.which prepending os.curdir ahead of PATH for bare names.
+        path_env = os.environ.get("PATH")
+        if path_env is not None:
+            for raw_entry in path_env.split(os.pathsep):
+                entry = raw_entry.strip().strip('"')
+                if not entry:
+                    continue
+                found = shutil.which(os.path.join(entry, override))
+                if found:
+                    return os.path.abspath(found)
+            return ""
     found = shutil.which(override)
-    return os.path.abspath(found) if found else override
+    return os.path.abspath(found) if found else ""
 
 
 def _ensure_safe_dir_within(trusted_root: Path, target_dir: Path) -> Path:
@@ -727,6 +744,8 @@ class Worker:
             if run.get("spec", {}).get("fidelity_tier") == "L1_fast_physics" and run["spec"]["execution_mode"] == "demo":
                 # Host-controlled path, never supplied by user spec or model.
                 python_bin, _ = self._resolve_l1_python()
+                if not python_bin:
+                    raise FileNotFoundError("Configured PHOTONPILOT_L1_PYTHON executable was not found on PATH")
             command = [python_bin, "-m", "photonpilot_worker.execute", "--job-file", str(job_file), "--result-file", str(result_file), "--work-dir", str(work_dir), "--source-file", str(source.resolve())]
             # Provider and control-plane tokens are not passed to the solver child.
             child_env = solver_environment()
