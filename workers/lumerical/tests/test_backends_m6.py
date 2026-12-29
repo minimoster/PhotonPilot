@@ -16,10 +16,24 @@ from photonpilot_worker.solvers import registry, select
 from photonpilot_worker.solvers.l1_fdms import DependencyMissing, deps
 
 from benchmarks.photonbench_mini.l2_reference import (
-    L1, L2, LICENSED, OFFLINE, compare, measurements, offline_run, paired_report,
+    CALIBRATION_MODE_LICENSED,
+    CALIBRATION_MODE_OPEN,
+    L1,
+    L2,
+    LICENSED,
+    OFFLINE,
+    _error_row,
+    build_pairing_contract,
+    compare,
+    fingerprint,
+    measurements,
+    offline_run,
+    open_source_paired_report,
+    paired_report,
+    summarize_pairs,
 )
 from benchmarks.photonbench_mini.m6_workstation import (
-    JobHooks, SUITE, case_spec, external_directory, release_drill, run_suite,
+    JobHooks, SUITE, case_pairing_contract, case_spec, external_directory, release_drill, run_suite,
 )
 
 
@@ -303,3 +317,282 @@ class WorkstationTest(unittest.TestCase):
         next(folder.glob("*.sparam")).write_bytes(b"corrupt")
         with self.assertRaisesRegex(ValueError, "mismatch"):
             paired_report(path)
+
+
+class PairingContractAndStatsTest(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        block = patch("photonpilot_worker.engines.session.load_api", side_effect=AssertionError("native API"))
+        block.start()
+        self.addCleanup(block.stop)
+
+    def test_circuit_and_mmi_native_offline_port_and_formula_parity(self):
+        from photonpilot_worker.engines import InterconnectSolverAdapter, write_sparam
+        from test_v261_native_regressions import _make_api
+
+        try:
+            deps()
+        except DependencyMissing:
+            self.skipTest("requires physics extras")
+
+        # 1) All M6 suite cases expose complete locked pairing contracts.
+        for case in SUITE:
+            contract = case_pairing_contract(case)
+            for field in (
+                "excitation_port",
+                "signal_ports",
+                "mode_order",
+                "polarization",
+                "reference_planes",
+                "wavelength_grid_nm",
+                "metric_formula",
+            ):
+                self.assertIn(field, contract)
+            if case.name == "circuit":
+                self.assertEqual(contract["excitation_port"], "p1")
+                self.assertEqual(contract["signal_ports"], ["p2"])
+                self.assertEqual(contract["reference_planes"]["topology"], "1x2_splitter_y_branch_mzi")
+            elif case.name.startswith("mmi_1x2"):
+                self.assertEqual(contract["excitation_port"], "p1")
+                self.assertEqual(contract["signal_ports"], ["p2", "p3"])
+            elif case.name.startswith("mmi_2x2"):
+                self.assertEqual(contract["excitation_port"], "p1")
+                self.assertEqual(contract["signal_ports"], ["p3", "p4"])
+
+        # 2) Circuit (thermo_optic_mzi_switch + 3-port mmi_1x2 .sparam): native L2 and offline L0/L1 both use p1->p2
+        #    and model the 1x2 splitter + 2 arms + 1x2 Y-branch combiner (NOT clamped ~3.01 dB on p3/p4).
+        sp = self.root / "mmi_1x2.sparam"
+        wls = (1545.0, 1547.5, 1550.0, 1552.5, 1555.0)
+        write_sparam(
+            sp,
+            [
+                {
+                    "candidate_id": "baseline",
+                    "corner_id": "nominal",
+                    "wavelength_nm": wl,
+                    "port_in": "p1",
+                    "outputs": {"p1": [0.02, 0.0], "p2": [0.68, 0.0], "p3": [0.68, 0.0]},
+                }
+                for wl in wls
+            ],
+            ports=["p1", "p2", "p3"],
+        )
+        sp_sha = sha256(sp.read_bytes()).hexdigest()
+        circuit_case = next(c for c in SUITE if c.name == "circuit")
+        l1_spec = case_spec(circuit_case)
+        l1_spec.update(
+            execution_mode="demo",
+            fidelity_tier=L1,
+            solver_backend="l1_scipy_fdms",
+            max_cost_units=10,
+            upstream_artifacts=[dict(role="sparam_compact_model", asset_id="mmi_1x2_mode_eme", sha256=sp_sha)],
+        )
+        l1_rec = offline_run(l1_spec, upstream_files={"mmi_1x2_mode_eme": sp})
+        self.assertEqual(l1_rec["pairing_contract"]["excitation_port"], "p1")
+        self.assertEqual(l1_rec["pairing_contract"]["signal_ports"], ["p2"])
+        for sample in l1_rec["result"]["s_matrix"]:
+            self.assertEqual(set(sample["outputs"]), {"p1", "p2"})
+        il_l1 = l1_rec["result"]["candidate_results"][0]["metrics_map"]["insertion_loss_db"]
+        # 2 * 0.68^2 = 0.9248 -> ~0.34 dB splitter excess + ~0.032 dB arm loss (~0.37 dB), never ~3.01 dB.
+        self.assertLess(il_l1, 0.6)
+        self.assertGreater(il_l1, 0.2)
+
+        l2_spec = case_spec(circuit_case, licensed=True)
+        l2_spec["upstream_artifacts"] = [dict(role="sparam_compact_model", asset_id="mmi_1x2_mode_eme", sha256=sp_sha)]
+        ona_tr = {
+            "wavelength_nm": list(wls),
+            "TE0 transmission": [0.958 + 0j] * len(wls),
+        }
+        l2_res = InterconnectSolverAdapter(api=_make_api(icp_tr=ona_tr)).run(
+            l2_spec, work_dir=self.root / "icp_l2", upstream_files={"mmi_1x2_mode_eme": sp}
+        )
+        l2_rec = dict(mock_session=True, spec=l2_spec, result=attach_evidence_v2(l2_spec, l2_res), elapsed_s=0.4)
+        pair = compare(l1_rec, l2_rec, OFFLINE)
+        self.assertEqual(pair["pairing_contract"]["signal_ports"], ["p2"])
+        il_row = next(e for e in pair["errors"] if e["metric"] == "insertion_loss_db")
+        self.assertEqual(il_row["unit"], "dB")
+        self.assertIsNone(il_row["rel_err_pct"])
+        self.assertEqual(il_row["rel_err_omitted_reason"], "db_metric_uses_abs_delta")
+        self.assertLess(il_row["abs_err"], 0.1)
+
+        # 3) Legacy 4-port (p3/p4) circuit record cannot pair with 2-port (p2) native circuit record.
+        mismatched = deepcopy(l1_rec)
+        mismatched.pop("pairing_contract", None)
+        for sample in mismatched["result"]["s_matrix"]:
+            sample["outputs"] = {"p1": [0.02, 0.0], "p2": [0.002, 0.0], "p3": [0.7, 0.0], "p4": [0.01, 0.0]}
+        attach_evidence_v2(mismatched["spec"], mismatched["result"])
+        with self.assertRaisesRegex(ValueError, "Pairing contract mismatch on .*signal_ports"):
+            compare(mismatched, l2_rec, OFFLINE)
+
+    def test_pairing_contract_rejects_port_mode_plane_wavelength_and_formula_mismatches(self):
+        try:
+            deps()
+        except DependencyMissing:
+            self.skipTest("requires physics extras")
+
+        mmi_case = next(c for c in SUITE if c.name == "mmi_2x2_fdtd")
+        ref_spec = case_spec(mmi_case, mesh=2)
+        ref = offline_run(ref_spec)
+        cand_spec = case_spec(mmi_case, mesh=3)
+        cand_spec.update(fidelity_tier=L1, solver_backend="l1_scipy_fdms", max_cost_units=10)
+        cand = offline_run(cand_spec)
+
+        # Different numerical mesh_accuracy (2 vs 3) with identical physical inputs & pairing_contract MUST pair,
+        # and numerical_settings are recorded separately on each side.
+        self.assertEqual(fingerprint(cand["spec"]), fingerprint(ref["spec"]))
+        pair = compare(cand, ref, OFFLINE)
+        self.assertEqual(pair["reference"]["numerical_settings"]["mesh_accuracy"], 2)
+        self.assertEqual(pair["proxy"]["numerical_settings"]["mesh_accuracy"], 3)
+        self.assertEqual(pair["proxy"]["numerical_settings"]["eim_dx_um"], 0.035)
+
+        # Mutating any locked pairing_contract field MUST reject pairing with explicit ValueError.
+        for field, bad_value in (
+            ("excitation_port", "p2"),
+            ("signal_ports", ["p2", "p3"]),
+            ("mode_order", 2),
+            ("polarization", "TM0"),
+            ("reference_planes", {"definition": "shifted", "port_offset_from_body_um": 5.0}),
+            ("wavelength_grid_nm", [1545.0, 1550.0, 1555.0]),
+            ("metric_formula", {"IL_max_db": "wrong_formula"}),
+        ):
+            with self.subTest(field=field):
+                bad = deepcopy(cand)
+                bad["pairing_contract"][field] = bad_value
+                with self.assertRaisesRegex(ValueError, f"Pairing contract mismatch.*{field}"):
+                    compare(bad, ref, OFFLINE)
+
+        # Spec-level wavelength grid mismatch also rejects on wavelength_grid_nm.
+        wl_spec = deepcopy(cand_spec)
+        wl_spec["wavelength_nm"] = dict(start=1545, stop=1555, points=3)
+        wl_cand = offline_run(wl_spec)
+        with self.assertRaisesRegex(ValueError, "Pairing contract mismatch.*wavelength_grid_nm"):
+            compare(wl_cand, ref, OFFLINE)
+
+    def test_scientific_error_rules_db_and_near_zero_reference(self):
+        # dB loss metrics always use absolute dB delta and omit misleading relative %.
+        for db_metric in ("IL_max_db", "insertion_loss_db", "modal_excess_loss_max_db", "imbalance_max_db"):
+            row = _error_row("c0", "nominal", db_metric, 0.35, 0.20)
+            self.assertEqual(row["unit"], "dB")
+            self.assertEqual(row["primary_error_kind"], "abs_db")
+            self.assertAlmostEqual(row["abs_err"], 0.15, places=12)
+            self.assertAlmostEqual(row["absolute_error"], 0.15, places=12)
+            self.assertIsNone(row["rel_err_pct"])
+            self.assertIsNone(row["relative_error"])
+            self.assertEqual(row["rel_err_omitted_reason"], "db_metric_uses_abs_delta")
+
+        # Near-zero non-dB references (|ref| < 1e-3) omit misleading relative %.
+        for near_zero in (0.0, 5e-4, -9e-4):
+            row = _error_row("c0", "nominal", "peak_delta_t_k", 0.05, near_zero)
+            self.assertEqual(row["unit"], "K")
+            self.assertAlmostEqual(row["abs_err"], abs(0.05 - near_zero), places=12)
+            self.assertIsNone(row["rel_err_pct"])
+            self.assertIsNone(row["relative_error"])
+            self.assertEqual(row["rel_err_omitted_reason"], "near_zero_reference")
+
+        # Regular non-dB metrics report both abs_err and exact rel_err_pct.
+        row = _error_row("c0", "nominal", "neff", 2.60, 2.50)
+        self.assertEqual(row["unit"], "1")
+        self.assertAlmostEqual(row["abs_err"], 0.10, places=12)
+        self.assertAlmostEqual(row["rel_err_pct"], 4.0, places=12)
+        self.assertIsNone(row["rel_err_omitted_reason"])
+
+    def test_grouped_summary_stats_rejection_rate_and_open_source_guard(self):
+        try:
+            deps()
+        except DependencyMissing:
+            self.skipTest("requires physics extras")
+
+        # 1) Exact independent recomputation of median, p95, max, and rejection_rate by (device_pack, stack_id, metric).
+        synthetic_pairs = {
+            "m1": dict(device_pack="mmi_splitter", stack_id="soi_220nm", errors=[_error_row("c0", "nominal", "IL_max_db", 3.1, 3.0)]),
+            "m2": dict(device_pack="mmi_splitter", stack_id="soi_220nm", errors=[_error_row("c0", "nominal", "IL_max_db", 3.3, 3.0)]),
+            "m3": dict(device_pack="mmi_splitter", stack_id="soi_220nm", errors=[_error_row("c0", "nominal", "IL_max_db", 3.5, 3.0)]),
+            "m4": dict(device_pack="mmi_splitter", stack_id="soi_220nm", errors=[_error_row("c0", "nominal", "IL_max_db", 3.9, 3.0)]),
+            "m5": dict(device_pack="mmi_splitter", stack_id="soi_220nm", errors=[_error_row("c0", "nominal", "IL_max_db", 4.1, 3.0)]),
+            "w1": dict(device_pack="strip_waveguide", stack_id="soi_220nm", errors=[_error_row("c0", "nominal", "neff", 2.6, 2.8)]),
+        }
+        rejected = {
+            "m_bad": dict(device_pack="mmi_splitter", stack_id="soi_220nm", reason="gate rejected"),
+            "w_sin": dict(device_pack="strip_waveguide", stack_id="sin_400nm", reason="GUARDRAIL_REJECTED"),
+        }
+        summary = summarize_pairs(synthetic_pairs, rejected)
+        rows = {(r["device_pack"], r["stack_id"], r["metric"]): r for r in summary["by_pack_stack_metric"]}
+        mmi_row = rows[("mmi_splitter", "soi_220nm", "IL_max_db")]
+        # Sorted abs_errs = [0.1, 0.3, 0.5, 0.9, 1.1]: median=0.5, p95=0.9 + 0.8*(1.1-0.9)=1.06, max=1.1, rejection_rate=1/6.
+        self.assertEqual(mmi_row["count"], 5)
+        self.assertEqual(mmi_row["unit"], "dB")
+        self.assertAlmostEqual(mmi_row["median_abs_err"], 0.5, places=12)
+        self.assertAlmostEqual(mmi_row["p95_abs_err"], 1.06, places=12)
+        self.assertAlmostEqual(mmi_row["max_abs_err"], 1.1, places=12)
+        self.assertAlmostEqual(mmi_row["rejection_rate"], 1.0 / 6.0, places=12)
+
+        sin_row = rows[("strip_waveguide", "sin_400nm", None)]
+        self.assertEqual(sin_row["count"], 0)
+        self.assertEqual(sin_row["rejection_rate"], 1.0)
+        self.assertAlmostEqual(summary["overall"]["rejection_rate"], 2.0 / 8.0, places=12)
+
+        # 2) End-to-end M6 offline -> open_source_paired_report + allow_case_rejections with sin_400nm case.
+        folder = self.root / "m6_open"
+        ref_report = run_suite(folder)
+        self.assertEqual(ref_report["calibration_mode"], CALIBRATION_MODE_OPEN)
+        self.assertIs(ref_report["commercial_dependency"], False)
+        ref_path = folder / "reference.json"
+
+        open_report = open_source_paired_report(ref_path)
+        self.assertEqual(open_report["calibration_mode"], CALIBRATION_MODE_OPEN)
+        self.assertIs(open_report["commercial_dependency"], False)
+        self.assertEqual(open_report["summary"]["overall"]["paired_cases"], 11)
+        self.assertEqual(open_report["summary"]["overall"]["rejection_rate"], 0.0)
+        self.assertTrue(open_report["summary"]["by_pack_stack_metric"])
+
+        # Add a sin_400nm L0 case to verify L1 guardrail rejection feeds rejection_rate cleanly when allowed.
+        sin_spec = waveguide()
+        sin_spec["project_source"]["stack_id"] = "sin_400nm"
+        sin_spec["candidates"][0]["values"]["width"] = 1000.0
+        sin_spec["goals_v2"][0]["threshold"] = 1.6
+        sin_rec = offline_run(sin_spec)
+        archive = json.loads(ref_path.read_text(encoding="utf-8"))
+        archive["cases"]["waveguide_sin"] = sin_rec
+        mixed_path = folder / "mixed_reference.json"
+        mixed_path.write_text(json.dumps(archive), encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, "soi_220nm|backend|stack"):
+            paired_report(mixed_path)
+        partial = open_source_paired_report(mixed_path, allow_case_rejections=True)
+        self.assertIn("waveguide_sin", partial["rejected_cases"])
+        self.assertAlmostEqual(partial["summary"]["overall"]["rejection_rate"], 1.0 / 12.0, places=12)
+        by_ps = {(r["device_pack"], r["stack_id"]): r for r in partial["summary"]["by_pack_stack"]}
+        self.assertEqual(by_ps[("strip_waveguide", "sin_400nm")]["rejection_rate"], 1.0)
+        self.assertEqual(by_ps[("strip_waveguide", "soi_220nm")]["rejection_rate"], 0.0)
+
+        # 3) open_source_paired_report rejects licensed archives and commercial upstream artifacts.
+        licensed_archive = dict(
+            archive,
+            reference_source=LICENSED,
+            provenance="lumerical",
+            validation_status="needs_review",
+            workstation_run_id="ws-1",
+            solver_version="2026R1",
+        )
+        lic_path = folder / "licensed_reference.json"
+        lic_path.write_text(json.dumps(licensed_archive), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "open-source chain cannot consume licensed"):
+            open_source_paired_report(lic_path)
+        self.assertEqual(CALIBRATION_MODE_LICENSED, "licensed_l2_calibration")
+
+        # Tamper upstream .sparam metadata to provenance=lumerical (re-pinning sha256) -> open-source chain rejects!
+        sp_file = next(folder.glob("*.sparam"))
+        comm_text = sp_file.read_text(encoding="utf-8").replace("provenance: analytic-demo", "provenance: lumerical")
+        comm_bytes = comm_text.encode("utf-8")
+        comm_sha = sha256(comm_bytes).hexdigest()
+        (folder / f"{comm_sha}.sparam").write_bytes(comm_bytes)
+        comm_archive = json.loads(ref_path.read_text(encoding="utf-8"))
+        c_rec = comm_archive["cases"]["circuit"]
+        c_rec["spec"]["upstream_artifacts"][0]["sha256"] = comm_sha
+        attach_evidence_v2(c_rec["spec"], c_rec["result"])
+        comm_path = folder / "commercial_upstream.json"
+        comm_path.write_text(json.dumps(comm_archive), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "commercial Lumerical upstream artifacts"):
+            open_source_paired_report(comm_path)

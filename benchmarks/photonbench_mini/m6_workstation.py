@@ -9,7 +9,17 @@ from typing import Callable
 from photonpilot_worker.device_packs import get_pack
 from photonpilot_worker.engines import read_thermal_mat
 from photonpilot_worker.solvers.l1_fdms import DependencyMissing
-from .l2_reference import L2, LICENSED, OFFLINE, checked_spec, reference_measurements, offline_run
+from .l2_reference import (
+    L2,
+    LICENSED,
+    OFFLINE,
+    build_pairing_contract,
+    calibration_metadata,
+    checked_spec,
+    extract_numerical_settings,
+    offline_run,
+    reference_measurements,
+)
 
 
 @dataclass(frozen=True)
@@ -59,6 +69,15 @@ def case_spec(case, *, licensed=False, mesh=None):
     if mesh is not None:
         spec["solver_settings"] = dict(mesh_accuracy=mesh)
     return spec
+
+
+def case_pairing_contract(case, *, licensed=False, mesh=None):
+    """Return the locked pairing contract for a declared M6 suite case."""
+    spec = case_spec(case, licensed=licensed, mesh=mesh)
+    if case.upstream:
+        role, _ = ARTIFACTS[case.upstream]
+        spec["upstream_artifacts"] = [dict(role=role, asset_id=case.upstream, sha256="0" * 64)]
+    return build_pairing_contract(spec)
 
 
 def external_directory(path, *, private=True):
@@ -137,6 +156,9 @@ def run_suite(output, *, runner=None, licensed=False, authorized=False, workstat
                 raise ValueError("Runner changed the requested experiment")
             # Verify the worker binding and gates before publishing any upstream artifact.
             values, _ = reference_measurements(record, source)
+            record = dict(record)
+            record.setdefault("pairing_contract", build_pairing_contract(spec, record["result"]))
+            record.setdefault("numerical_settings", extract_numerical_settings(spec, record["result"]))
             cases[name] = record
             if case.name in ARTIFACTS:
                 _, suffix = ARTIFACTS[case.name]
@@ -158,6 +180,7 @@ def run_suite(output, *, runner=None, licensed=False, authorized=False, workstat
                     mesh_rows.append(dict(case=case.name, metric=metric, mesh_accuracy=[2, 3],
                                           coarse=coarse[metric], fine=fine, absolute_delta=abs(fine-coarse[metric])))
     report = dict(format="photonbench-reference-v1", reference_source=source,
+                  **calibration_metadata(source),
                   provenance="lumerical" if licensed else "analytic-demo",
                   validation_status="needs_review" if licensed else "demo_only",
                   cases=cases, mesh_comparison=mesh_rows,

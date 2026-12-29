@@ -421,76 +421,130 @@ def _evaluate_circuit_trial(
         split = _clamp(_param(trial_vals, defaults, "splitter_ratio", fallback=0.5), 0.25, 0.75)
 
         nom_w = _param(nominal_vals or trial_vals, defaults, "width", fallback=width_nm)
-
-        p3_list: list[float] = []
-        p4_list: list[float] = []
-        er_list: list[float] = []
-        il_list: list[float] = []
-        refl_list: list[float] = []
-        phases: list[float] = []
-        for wl in wavelengths_nm:
-            neff_w, _ = _waveguide_dispersion(wl, stack, width_nm, use_l1=use_l1)
-            neff_nom, _ = _waveguide_dispersion(wl, stack, nom_w, use_l1=use_l1)
-            if sparam_model is not None:
-                t_c, k_c, r_c = _coupler_from_sparam(sparam_model, wl)
-                # Build passive 2x2 symmetric coupler transfer matrix from imported .sparam amplitudes.
-                m_c = ((t_c, k_c), (k_c, t_c))
-                r_bus = r_c
-            else:
-                t_m = math.sqrt(0.985 * split)
-                k_m = math.sqrt(0.985 * (1.0 - split))
-                m_c = ((complex(t_m, 0.0), complex(0.0, -k_m)), (complex(0.0, -k_m), complex(t_m, 0.0)))
-                r_bus = complex(0.012, 0.0)
-
-            beta = 2.0 * math.pi * neff_w / (wl * 1e-3)
-            # Fixed nominal drive; width corner introduces differential phase error on upper arm.
-            dphi_corner = 2.0 * math.pi * (neff_w - neff_nom) * arm_l / (wl * 1e-3)
-            a1 = 10.0 ** (-(loss_db_cm * (arm_l + delta_l) * 1e-4) / 20.0)
-            a2 = 10.0 ** (-(loss_db_cm * arm_l * 1e-4) / 20.0)
-            e1 = a1 * cmath.exp(1j * (beta * (arm_l + delta_l) + dphi_th + dphi_corner))
-            e2 = a2 * cmath.exp(1j * (beta * arm_l))
-
-            # Cascade M_out * diag(e1, e2) * M_in * [1, 0]^T
-            u1 = m_c[0][0] * e1
-            u2 = m_c[1][0] * e2
-            s31 = m_c[0][0] * u1 + m_c[0][1] * u2
-            s41 = m_c[1][0] * u1 + m_c[1][1] * u2
-            # Normalize output ports to p3 (bar/cross active target) and p4 (complementary).
-            outputs = {"p1": r_bus, "p2": complex(0.002, 0.0), "p3": s31, "p4": s41}
-            norm = _normalize_passive_outputs(outputs)
-            s_by_wl.append((wl, norm))
-            p3 = max(1e-12, norm["p3"][0] ** 2 + norm["p3"][1] ** 2)
-            p4 = max(1e-12, norm["p4"][0] ** 2 + norm["p4"][1] ** 2)
-            p3_list.append(p3)
-            p4_list.append(p4)
-            er_list.append(abs(10.0 * math.log10(p3 / p4)))
-            il_list.append(-10.0 * math.log10(max(p3, p4)))
-            refl_list.append(max(1e-12, norm["p1"][0] ** 2 + norm["p1"][1] ** 2))
-            phases.append(cmath.phase(s31 if p3 >= p4 else s41))
-
-        fsr_nm = (
-            (wl_mid * wl_mid * 1e-3) / max(ng_mid * abs(delta_l), 1e-6)
-            if abs(delta_l) > 1e-3
-            else max(10.0, wavelengths_nm[-1] - wavelengths_nm[0])
+        # Match native builders_active.py when thermo_optic_mzi_switch consumes a 3-port 1x2 splitter .sparam:
+        # 1x2 splitter (p1 -> p2, p3) + two arms + ideal 1x2 Y-branch combiner -> single output port p2.
+        is_1x2_y_mzi = (
+            pack_id == "interconnect_circuit"
+            and builder_id == "thermo_optic_mzi_switch"
+            and sparam_model is not None
+            and len(sparam_model["ports"]) == 3
         )
-        bw_3db = 0.5 * fsr_nm if abs(delta_l) > 1e-3 else max(10.0, wavelengths_nm[-1] - wavelengths_nm[0])
-        q_factor = wl_mid / max(bw_3db, 1e-6)
-        group_delay_ps = (ng_mid * (arm_l + 0.5 * abs(delta_l)) * 1e-6 / C_M_S) * 1e12
-        insertion_loss_db = max(il_list)
-        extinction_ratio_db = min(er_list)
 
-        circuit_metrics = {
-            "fsr_nm": round(fsr_nm, 6),
-            "q_factor": round(q_factor, 4),
-            "extinction_ratio_db": round(extinction_ratio_db, 6),
-            "insertion_loss_db": round(insertion_loss_db, 6),
-            "bandwidth_3db_nm": round(bw_3db, 6),
-            "group_delay_ps": round(group_delay_ps, 6),
-            "IL_max_db": round(insertion_loss_db, 6),
-            "ER_min_db": round(extinction_ratio_db, 6),
-            "return_loss_min_db": round(min(-10.0 * math.log10(r) for r in refl_list), 6),
-            "crosstalk_max_db": round(max(10.0 * math.log10(min(a, b)) for a, b in zip(p3_list, p4_list)), 6),
-        }
+        if is_1x2_y_mzi:
+            ports = ["p1", "p2"]
+            p2_list: list[float] = []
+            refl_list = []
+            for wl in wavelengths_nm:
+                neff_w, _ = _waveguide_dispersion(wl, stack, width_nm, use_l1=use_l1)
+                neff_nom, _ = _waveguide_dispersion(wl, stack, nom_w, use_l1=use_l1)
+                t_c, k_c, r_bus = _coupler_from_sparam(sparam_model, wl)
+                beta = 2.0 * math.pi * neff_w / (wl * 1e-3)
+                dphi_corner = 2.0 * math.pi * (neff_w - neff_nom) * arm_l / (wl * 1e-3)
+                a1 = 10.0 ** (-(loss_db_cm * (arm_l + delta_l) * 1e-4) / 20.0)
+                a2 = 10.0 ** (-(loss_db_cm * arm_l * 1e-4) / 20.0)
+                e1 = a1 * cmath.exp(1j * (beta * (arm_l + delta_l) + dphi_th + dphi_corner))
+                e2 = a2 * cmath.exp(1j * (beta * arm_l))
+                # Ideal 1x2 Y-branch combiner (S12 = S13 = 1/sqrt(2)), matching Lumerical Waveguide Y Branch.
+                s21 = (t_c * e1 + k_c * e2) / math.sqrt(2.0)
+                outputs = {"p1": r_bus, "p2": s21}
+                norm = _normalize_passive_outputs(outputs)
+                s_by_wl.append((wl, norm))
+                p2_list.append(max(1e-12, norm["p2"][0] ** 2 + norm["p2"][1] ** 2))
+                refl_list.append(max(1e-12, norm["p1"][0] ** 2 + norm["p1"][1] ** 2))
+
+            fsr_nm = (
+                (wl_mid * wl_mid * 1e-3) / max(ng_mid * abs(delta_l), 1e-6)
+                if abs(delta_l) > 1e-3
+                else max(10.0, wavelengths_nm[-1] - wavelengths_nm[0])
+            )
+            bw_3db = 0.5 * fsr_nm if abs(delta_l) > 1e-3 else max(10.0, wavelengths_nm[-1] - wavelengths_nm[0])
+            q_factor = wl_mid / max(bw_3db, 1e-6)
+            group_delay_ps = (ng_mid * (arm_l + 0.5 * abs(delta_l)) * 1e-6 / C_M_S) * 1e12
+            insertion_loss_db = -10.0 * math.log10(min(p2_list))
+            extinction_ratio_db = 10.0 * math.log10(max(p2_list) / min(p2_list))
+
+            circuit_metrics = {
+                "fsr_nm": round(fsr_nm, 6),
+                "q_factor": round(q_factor, 4),
+                "extinction_ratio_db": round(extinction_ratio_db, 6),
+                "insertion_loss_db": round(insertion_loss_db, 6),
+                "bandwidth_3db_nm": round(bw_3db, 6),
+                "group_delay_ps": round(group_delay_ps, 6),
+                "IL_max_db": round(insertion_loss_db, 6),
+                "ER_min_db": round(extinction_ratio_db, 6),
+                "return_loss_min_db": round(min(-10.0 * math.log10(r) for r in refl_list), 6),
+                "crosstalk_max_db": round(max(10.0 * math.log10(r) for r in refl_list), 6),
+            }
+        else:
+            p3_list: list[float] = []
+            p4_list: list[float] = []
+            er_list: list[float] = []
+            il_list: list[float] = []
+            refl_list = []
+            phases: list[float] = []
+            for wl in wavelengths_nm:
+                neff_w, _ = _waveguide_dispersion(wl, stack, width_nm, use_l1=use_l1)
+                neff_nom, _ = _waveguide_dispersion(wl, stack, nom_w, use_l1=use_l1)
+                if sparam_model is not None:
+                    t_c, k_c, r_c = _coupler_from_sparam(sparam_model, wl)
+                    # Build passive 2x2 symmetric coupler transfer matrix from imported .sparam amplitudes.
+                    m_c = ((t_c, k_c), (k_c, t_c))
+                    r_bus = r_c
+                else:
+                    t_m = math.sqrt(0.985 * split)
+                    k_m = math.sqrt(0.985 * (1.0 - split))
+                    m_c = ((complex(t_m, 0.0), complex(0.0, -k_m)), (complex(0.0, -k_m), complex(t_m, 0.0)))
+                    r_bus = complex(0.012, 0.0)
+
+                beta = 2.0 * math.pi * neff_w / (wl * 1e-3)
+                # Fixed nominal drive; width corner introduces differential phase error on upper arm.
+                dphi_corner = 2.0 * math.pi * (neff_w - neff_nom) * arm_l / (wl * 1e-3)
+                a1 = 10.0 ** (-(loss_db_cm * (arm_l + delta_l) * 1e-4) / 20.0)
+                a2 = 10.0 ** (-(loss_db_cm * arm_l * 1e-4) / 20.0)
+                e1 = a1 * cmath.exp(1j * (beta * (arm_l + delta_l) + dphi_th + dphi_corner))
+                e2 = a2 * cmath.exp(1j * (beta * arm_l))
+
+                # Cascade M_out * diag(e1, e2) * M_in * [1, 0]^T
+                u1 = m_c[0][0] * e1
+                u2 = m_c[1][0] * e2
+                s31 = m_c[0][0] * u1 + m_c[0][1] * u2
+                s41 = m_c[1][0] * u1 + m_c[1][1] * u2
+                # Normalize output ports to p3 (bar/cross active target) and p4 (complementary).
+                outputs = {"p1": r_bus, "p2": complex(0.002, 0.0), "p3": s31, "p4": s41}
+                norm = _normalize_passive_outputs(outputs)
+                s_by_wl.append((wl, norm))
+                p3 = max(1e-12, norm["p3"][0] ** 2 + norm["p3"][1] ** 2)
+                p4 = max(1e-12, norm["p4"][0] ** 2 + norm["p4"][1] ** 2)
+                p3_list.append(p3)
+                p4_list.append(p4)
+                er_list.append(abs(10.0 * math.log10(p3 / p4)))
+                il_list.append(-10.0 * math.log10(max(p3, p4)))
+                refl_list.append(max(1e-12, norm["p1"][0] ** 2 + norm["p1"][1] ** 2))
+                phases.append(cmath.phase(s31 if p3 >= p4 else s41))
+
+            fsr_nm = (
+                (wl_mid * wl_mid * 1e-3) / max(ng_mid * abs(delta_l), 1e-6)
+                if abs(delta_l) > 1e-3
+                else max(10.0, wavelengths_nm[-1] - wavelengths_nm[0])
+            )
+            bw_3db = 0.5 * fsr_nm if abs(delta_l) > 1e-3 else max(10.0, wavelengths_nm[-1] - wavelengths_nm[0])
+            q_factor = wl_mid / max(bw_3db, 1e-6)
+            group_delay_ps = (ng_mid * (arm_l + 0.5 * abs(delta_l)) * 1e-6 / C_M_S) * 1e12
+            insertion_loss_db = max(il_list)
+            extinction_ratio_db = min(er_list)
+
+            circuit_metrics = {
+                "fsr_nm": round(fsr_nm, 6),
+                "q_factor": round(q_factor, 4),
+                "extinction_ratio_db": round(extinction_ratio_db, 6),
+                "insertion_loss_db": round(insertion_loss_db, 6),
+                "bandwidth_3db_nm": round(bw_3db, 6),
+                "group_delay_ps": round(group_delay_ps, 6),
+                "IL_max_db": round(insertion_loss_db, 6),
+                "ER_min_db": round(extinction_ratio_db, 6),
+                "return_loss_min_db": round(min(-10.0 * math.log10(r) for r in refl_list), 6),
+                "crosstalk_max_db": round(max(10.0 * math.log10(min(a, b)) for a, b in zip(p3_list, p4_list)), 6),
+            }
 
     return {
         "ports": ports,
