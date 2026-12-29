@@ -15,6 +15,7 @@ lumerical = ["ansys-lumerical-core>=0.3,<0.5"]
 
 [project.scripts]
 photonpilot-worker = "photonpilot_worker.worker:main"
+photonpilot-open-source-worker = "photonpilot_worker.open_source_worker:main"
 photonpilot-cli = "photonpilot_worker.cli:main"
 photonpilot-mcp = "photonpilot_worker.mcp_server:main"
 

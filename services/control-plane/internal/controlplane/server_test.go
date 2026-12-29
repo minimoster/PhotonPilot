@@ -136,16 +136,40 @@ func (f *fixture) run(source string, mode string) Run {
 	f.t.Fatal("plan timed out")
 	return run
 }
+func defaultWorkerCapabilities(id, mode string) map[string]any {
+	backends := []string{"l0_analytic", "l1_scipy_fdms", "l1_scipy_fvm"}
+	tiers := []string{"L0_analytic", "L1_fast_physics"}
+	if mode == "lumerical" {
+		backends = []string{"l2_lumerical_native"}
+		tiers = []string{"L2_high_fidelity_lumerical"}
+	}
+	return map[string]any{
+		"id":              id,
+		"name":            id,
+		"mode":            mode,
+		"engines":         engines,
+		"backends":        backends,
+		"tiers":           tiers,
+		"stacks":          []string{"soi_220nm", "sin_400nm", "custom"},
+		"packs":           packs,
+		"worker_version":  "0.3.2",
+		"contract_digest": ContractDigest(),
+		"max_concurrency": 1,
+		"active_jobs":     0,
+		"runtime_kind":    "linux",
+		"platform":        "linux",
+	}
+}
 func (f *fixture) register(id, mode string) {
 	f.t.Helper()
-	code, b := f.do("POST", "/api/worker/register", map[string]string{"id": id, "name": id, "mode": mode}, testWorkerToken)
+	code, b := f.do("POST", "/api/worker/register", defaultWorkerCapabilities(id, mode), testWorkerToken)
 	if code != 200 {
 		f.t.Fatalf("register: %d %s", code, b)
 	}
 }
 func (f *fixture) claim(id, mode string) (*Run, string) {
 	f.t.Helper()
-	code, b := f.do("POST", "/api/worker/claim", map[string]string{"worker_id": id, "mode": mode}, testWorkerToken)
+	code, b := f.do("POST", "/api/worker/claim", map[string]any{"worker_id": id, "mode": mode}, testWorkerToken)
 	if code != 200 {
 		f.t.Fatalf("claim: %d %s", code, b)
 	}
@@ -155,6 +179,16 @@ func (f *fixture) claim(id, mode string) (*Run, string) {
 	}
 	_ = json.Unmarshal(b, &out)
 	return out.Run, out.LeaseToken
+}
+func completePayload(workerID, lease string, run Run, result Result) map[string]any {
+	payload := map[string]any{"worker_id": workerID, "lease_token": lease, "result": result}
+	if run.RequiredCapabilities != nil {
+		payload["backend_id"] = run.RequiredCapabilities.BackendID
+		payload["fidelity_tier"] = run.RequiredCapabilities.FidelityTier
+		payload["execution_mode"] = run.RequiredCapabilities.ExecutionMode
+		payload["engine"] = run.RequiredCapabilities.Engine
+	}
+	return payload
 }
 func (f *fixture) upload(name, body string) Asset {
 	f.t.Helper()
@@ -195,7 +229,7 @@ func TestCancellationFencesCompletion(t *testing.T) {
 	if code != 200 {
 		t.Fatal(code)
 	}
-	payload := map[string]any{"worker_id": "worker-a", "lease_token": lease, "result": validResult(*run.Spec)}
+	payload := completePayload("worker-a", lease, run, validResult(*run.Spec))
 	code, b := f.do("POST", "/api/worker/runs/"+run.ID+"/complete", payload, testWorkerToken)
 	if code != 409 {
 		t.Fatalf("late complete: %d %s", code, b)
@@ -242,7 +276,7 @@ func TestValidatedCompletionAndSSEReplay(t *testing.T) {
 	f.register("one", "demo")
 	_, lease := f.claim("one", "demo")
 	result := validResult(*run.Spec)
-	payload := map[string]any{"worker_id": "one", "lease_token": lease, "result": result}
+	payload := completePayload("one", lease, run, result)
 	code, b := f.do("POST", "/api/worker/runs/"+run.ID+"/complete", payload, testWorkerToken)
 	if code != 200 {
 		t.Fatalf("completion %d %s", code, b)
@@ -535,9 +569,7 @@ func TestExpiredLeaseCannotCompleteOrBeReclaimed(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	code, body := f.do("POST", "/api/worker/runs/"+run.ID+"/complete", map[string]any{
-		"worker_id": "original", "lease_token": token, "result": validResult(*run.Spec),
-	}, testWorkerToken)
+	code, body := f.do("POST", "/api/worker/runs/"+run.ID+"/complete", completePayload("original", token, run, validResult(*run.Spec)), testWorkerToken)
 	if code != 409 {
 		t.Fatalf("expired lease completion: %d %s", code, body)
 	}

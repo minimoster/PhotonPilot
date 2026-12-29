@@ -67,15 +67,21 @@ func (a *API) approveRun(w http.ResponseWriter, r *http.Request) {
 		if err := validateAssets(s, run, approved); err != nil {
 			return httpError{400, "invalid_source", err.Error()}
 		}
+		frozen, err := resolveRequiredCapabilities(approved)
+		if err != nil {
+			return httpError{400, "invalid_spec", err.Error()}
+		}
 		run.Spec = &approved
+		run.RequiredCapabilities = &frozen
 		run.Status = "queued"
 		run.UpdatedAt = time.Now().UTC()
 		s.Runs[run.ID] = run
 		addEvent(s, run.ID, "approved", "User reviewed and approved the validated experiment plan", map[string]any{
-			"actor_kind":  "api_user",
-			"edited":      !reflect.DeepEqual(previous, approved),
-			"before_spec": previous,
-			"after_spec":  approved,
+			"actor_kind":            "api_user",
+			"edited":                !reflect.DeepEqual(previous, approved),
+			"before_spec":           previous,
+			"after_spec":            approved,
+			"required_capabilities": frozen,
 		})
 		addEvent(s, run.ID, "queued", "Approved plan queued for a compatible worker", nil)
 		out = run

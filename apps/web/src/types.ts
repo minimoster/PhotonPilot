@@ -196,6 +196,16 @@ export interface ResultV2 extends Omit<Result, 'metrics' | 'spectra'> {
   spectra?: Spectrum[];
 }
 
+export interface FrozenCapabilities {
+  execution_mode: ExecutionMode;
+  engine: EngineID;
+  backend_id: string;
+  fidelity_tier: FidelityTier;
+  stack_id: StackID;
+  device_pack: DevicePackID;
+  contract_digest: string;
+}
+
 export interface Run {
   id: string;
   project_id: string;
@@ -211,6 +221,7 @@ export interface Run {
   lineage_max_trials?: number;
   parent_evidence?: ParentEvidence;
   require_review?: boolean;
+  required_capabilities?: FrozenCapabilities;
   spec?: Spec;
   result?: Result;
   error?: string;
@@ -276,7 +287,26 @@ export interface LLMConfigTestResult {
   model: string;
   message: string;
 }
-export interface WorkerStatus { id: string; name: string; mode: ExecutionMode; status: string; last_seen: string; engines?: EngineID[] }
+export interface WorkerStatus {
+  id: string;
+  name: string;
+  mode: ExecutionMode;
+  status: string;
+  last_seen: string;
+  engines?: EngineID[];
+  backends?: string[];
+  tiers?: FidelityTier[];
+  stacks?: StackID[];
+  packs?: DevicePackID[];
+  worker_version?: string;
+  contract_digest?: string;
+  max_concurrency?: number;
+  active_jobs?: number;
+  missing_dependencies?: Record<string, string[]>;
+  runtime_kind?: string;
+  platform?: string;
+  credential_scope?: string;
+}
 export interface CreateRun {
   title: string;
   request: string;

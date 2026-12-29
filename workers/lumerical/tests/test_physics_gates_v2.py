@@ -328,15 +328,27 @@ class GoPythonV2ParityHTTPTest(unittest.TestCase):
                 claim = api_req("POST", "/worker/claim", {"worker_id": "parity-worker", "mode": "demo", "engines": ["mode_fde"]}, token=worker_token)
                 self.assertEqual(claim["run"]["id"], run2["id"])
                 bad_result = _sample_result()
+                bad_result["backend_id"] = "l0_analytic"
+                bad_result["fidelity_tier"] = "L0_analytic"
                 bad_result["solver_telemetry"] = {"status": "converged", "residual": 0.05, "diverged": False}
                 bad_result["mode_table"] = [{"mode_index": 1, "neff": 2.4, "overlap": 1.25}]
                 bad_result["thermal_summary"] = {"min_k": 300, "max_k": 900, "domain_ok": True}
                 attach_evidence_v2(claim["run"]["spec"], bad_result)
                 bad_result.pop("evidence_bundle")  # Initial worker submission uses Go's canonical seal.
+                frozen = claim["run"]["required_capabilities"]
                 api_req(
                     "POST",
                     f"/worker/runs/{run2['id']}/complete",
-                    {"worker_id": "parity-worker", "lease_token": claim["lease_token"], "result": bad_result},
+                    {
+                        "worker_id": "parity-worker",
+                        "lease_id": claim["lease_id"],
+                        "lease_token": claim["lease_token"],
+                        "execution_mode": frozen["execution_mode"],
+                        "engine": frozen["engine"],
+                        "backend_id": frozen["backend_id"],
+                        "fidelity_tier": frozen["fidelity_tier"],
+                        "result": bad_result,
+                    },
                     token=worker_token,
                 )
                 done2 = api_req("GET", f"/runs/{run2['id']}")

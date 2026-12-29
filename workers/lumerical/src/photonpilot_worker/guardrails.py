@@ -1,5 +1,6 @@
 """Deterministic, read-only checks on declared v2 inputs. No solver imports."""
 from copy import deepcopy
+import hashlib
 import json
 import math
 import re
@@ -15,7 +16,15 @@ def contract(name):
     return json.loads((ROOT / name).read_text(encoding="utf-8"))
 
 
+def contract_digest(name: str = "pdk-guardrails.v1.json") -> str:
+    """Canonical SHA-256 hex digest of the single-source contract (CRLF normalized to LF)."""
+    raw = (ROOT / name).read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(raw).hexdigest()
+
+
 CATALOG = contract("pdk-guardrails.v1.json")
+ALL_STACKS = ("soi_220nm", "sin_400nm", "custom")
+ALL_PACKS = tuple(sorted(CATALOG["packs"].keys()))
 STACKS = {**CATALOG["stacks"], "custom": dict(CATALOG["stacks"]["soi_220nm"], stack_id="custom")}
 THERMAL = CATALOG["thermal"]
 LIMITS = CATALOG["limits"]

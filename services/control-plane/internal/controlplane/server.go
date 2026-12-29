@@ -21,15 +21,17 @@ import (
 )
 
 type Config struct {
-	MaxAssetBytes int64
-	Addr          string
-	DataDir       string
-	HarnessURL    string
-	HarnessToken  string
-	APIToken      string
-	WorkerToken   string
-	WebOrigin     string
-	LeaseDuration time.Duration
+	MaxAssetBytes         int64
+	Addr                  string
+	DataDir               string
+	HarnessURL            string
+	HarnessToken          string
+	APIToken              string
+	WorkerToken           string
+	OpenSourceWorkerToken string
+	WebOrigin             string
+	LeaseDuration         time.Duration
+	WorkerHeartbeatTTL    time.Duration
 }
 
 func env(key, def string) string {
@@ -43,7 +45,11 @@ func ConfigFromEnv() Config {
 	if err != nil || limit <= 0 {
 		limit = -1
 	}
-	return Config{MaxAssetBytes: limit, Addr: env("PHOTONPILOT_ADDR", "127.0.0.1:8080"), DataDir: env("DATA_DIR", ".data"), HarnessURL: env("HARNESS_URL", "http://127.0.0.1:8090"), HarnessToken: os.Getenv("HARNESS_TOKEN"), APIToken: os.Getenv("API_TOKEN"), WorkerToken: os.Getenv("WORKER_TOKEN"), WebOrigin: env("WEB_ORIGIN", "http://localhost:5173,http://127.0.0.1:5173"), LeaseDuration: 90 * time.Second}
+	osToken := os.Getenv("OPEN_SOURCE_WORKER_TOKEN")
+	if osToken == "" {
+		osToken = os.Getenv("PHOTONPILOT_OPEN_SOURCE_WORKER_TOKEN")
+	}
+	return Config{MaxAssetBytes: limit, Addr: env("PHOTONPILOT_ADDR", "127.0.0.1:8080"), DataDir: env("DATA_DIR", ".data"), HarnessURL: env("HARNESS_URL", "http://127.0.0.1:8090"), HarnessToken: os.Getenv("HARNESS_TOKEN"), APIToken: os.Getenv("API_TOKEN"), WorkerToken: os.Getenv("WORKER_TOKEN"), OpenSourceWorkerToken: osToken, WebOrigin: env("WEB_ORIGIN", "http://localhost:5173,http://127.0.0.1:5173"), LeaseDuration: 90 * time.Second, WorkerHeartbeatTTL: 90 * time.Second}
 }
 func (c Config) Validate() error {
 	if c.MaxAssetBytes < 0 || c.MaxAssetBytes > 1<<62 {
@@ -65,6 +71,16 @@ func (c Config) Validate() error {
 	}
 	if c.APIToken != "" && constantEqual(c.APIToken, c.WorkerToken) {
 		return errors.New("API_TOKEN and WORKER_TOKEN must be distinct")
+	}
+	if c.OpenSourceWorkerToken != "" {
+		if len(c.OpenSourceWorkerToken) < 16 {
+			return errors.New("OPEN_SOURCE_WORKER_TOKEN must contain at least 16 characters when enabled")
+		}
+		if constantEqual(c.OpenSourceWorkerToken, c.WorkerToken) ||
+			(c.APIToken != "" && constantEqual(c.OpenSourceWorkerToken, c.APIToken)) ||
+			(c.HarnessToken != "" && constantEqual(c.OpenSourceWorkerToken, c.HarnessToken)) {
+			return errors.New("OPEN_SOURCE_WORKER_TOKEN must be distinct from API_TOKEN, WORKER_TOKEN and HARNESS_TOKEN")
+		}
 	}
 	u, err := url.Parse(c.HarnessURL)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
@@ -99,6 +115,9 @@ func New(c Config) (*API, error) {
 	}
 	if c.LeaseDuration <= 0 {
 		c.LeaseDuration = 90 * time.Second
+	}
+	if c.WorkerHeartbeatTTL <= 0 {
+		c.WorkerHeartbeatTTL = c.LeaseDuration
 	}
 	st, err := OpenStore(c.DataDir)
 	if err != nil {
@@ -178,6 +197,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /settings/llm/test", a.testLLMSettings)
 	mux.HandleFunc("GET /workers", a.workers)
 	mux.HandleFunc("POST /worker/register", a.registerWorker)
+	mux.HandleFunc("POST /worker/heartbeat", a.workerHeartbeat)
 	mux.HandleFunc("POST /worker/claim", a.claim)
 	mux.HandleFunc("POST /worker/runs/{id}/heartbeat", a.heartbeat)
 	mux.HandleFunc("POST /worker/runs/{id}/events", a.workerEvent)
@@ -233,7 +253,7 @@ func (a *API) middleware(next http.Handler) http.Handler {
 			}
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID, X-Worker-Id, X-Lease-Token")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID, X-Worker-Id, X-Lease-Id, X-Lease-Token, X-Content-SHA256, X-Expected-SHA256")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {
@@ -249,17 +269,33 @@ func (a *API) middleware(next http.Handler) http.Handler {
 			return
 		}
 		worker := strings.HasPrefix(r.URL.Path, "/api/worker/") || strings.HasPrefix(r.URL.Path, "/worker/")
-		want := a.Config.APIToken
-		if worker {
-			want = a.Config.WorkerToken
-		}
-		provided := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		authHeader := r.Header.Get("Authorization")
+		hasBearer := strings.HasPrefix(authHeader, "Bearer ")
+		provided := strings.TrimPrefix(authHeader, "Bearer ")
+		isWorkerCred := hasBearer && (constantEqual(provided, a.Config.WorkerToken) || (a.Config.OpenSourceWorkerToken != "" && constantEqual(provided, a.Config.OpenSourceWorkerToken)))
 		// Even in local no-user-token mode, worker credentials cannot access user APIs.
-		if !worker && r.Header.Get("Authorization") != "" && constantEqual(provided, a.Config.WorkerToken) {
+		if !worker && authHeader != "" && isWorkerCred {
 			writeError(w, 403, "wrong_token_scope", "Worker credentials are not valid for project APIs")
 			return
 		}
-		if want != "" && (!strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") || !constantEqual(provided, want)) {
+		if worker {
+			if !hasBearer {
+				writeError(w, 401, "unauthorized", "A valid bearer token is required")
+				return
+			}
+			switch {
+			case constantEqual(provided, a.Config.WorkerToken):
+				r = r.WithContext(withWorkerScope(r.Context(), workerScopeFull))
+			case a.Config.OpenSourceWorkerToken != "" && constantEqual(provided, a.Config.OpenSourceWorkerToken):
+				r = r.WithContext(withWorkerScope(r.Context(), workerScopeOpenSource))
+			default:
+				writeError(w, 401, "unauthorized", "A valid bearer token is required")
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		if a.Config.APIToken != "" && (!hasBearer || !constantEqual(provided, a.Config.APIToken)) {
 			writeError(w, 401, "unauthorized", "A valid bearer token is required")
 			return
 		}
@@ -355,11 +391,27 @@ func (a *API) reaper() {
 			if err := a.Store.Update(func(s *State) error {
 				for id, l := range s.Leases {
 					r := s.Runs[id]
-					if r.Status == "running" && (now.After(l.ExpiresAt) || now.After(l.Deadline)) {
+					if r.Status == "running" && (l.Revoked || now.After(l.ExpiresAt) || now.After(l.Deadline)) {
+						l.Revoked = true
+						if l.RevokedAt.IsZero() {
+							l.RevokedAt = now
+						}
+						s.Leases[id] = l
 						r.Status = "failed"
 						r.Error = "Worker lease or run time budget expired. External solver state is unknown; this run will not be automatically retried."
 						r.UpdatedAt = now
 						s.Runs[id] = r
+						if w, ok := s.Workers[l.WorkerID]; ok {
+							w.ActiveJobs = countActiveLeases(s, w.ID, now)
+							if w.ActiveJobs == 0 {
+								if now.Sub(w.LastSeen) > a.workerHeartbeatTTL() {
+									w.Status = "offline"
+								} else {
+									w.Status = "idle"
+								}
+							}
+							s.Workers[w.ID] = w
+						}
 						addEvent(s, id, "failed", r.Error, nil)
 					}
 				}

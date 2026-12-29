@@ -433,7 +433,9 @@ func TestUniversalHTTP(t *testing.T) {
 	if approve("foreign", "") != 400 || approve(up.ID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") != 400 || approve(up.ID, up.SHA256) != 200 {
 		t.Fatal("upstream authorization mismatch")
 	}
-	code, _ := f.do("POST", "/api/worker/register", map[string]any{"id": "wrong", "name": "wrong", "mode": "demo", "engines": []string{"heat"}}, testWorkerToken)
+	wrongCap := defaultWorkerCapabilities("wrong", "demo")
+	wrongCap["engines"] = []string{"heat"}
+	code, _ := f.do("POST", "/api/worker/register", wrongCap, testWorkerToken)
 	if code != 200 {
 		t.Fatal(code)
 	}
@@ -535,8 +537,10 @@ func TestUniversalHTTP(t *testing.T) {
 		t.Fatal(a)
 	}
 	r := universalResult()
+	r.BackendID = "l0_analytic"
+	r.FidelityTier = "L0_analytic"
 	complete := func(want int) {
-		code, data := f.do("POST", base+"/complete", map[string]any{"worker_id": "w", "lease_token": token, "result": r}, testWorkerToken)
+		code, data := f.do("POST", base+"/complete", completePayload("w", token, *got, r), testWorkerToken)
 		if code != want {
 			t.Fatalf("completion %d %s", code, data)
 		}

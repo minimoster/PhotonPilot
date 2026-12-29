@@ -103,7 +103,7 @@ function serviceEnv(name) {
   return Object.fromEntries(Object.entries(env).filter(([key]) => {
     if (name === 'web' && key === 'PI_LLM_CONFIG_PATH') return false;
     if (!/TOKEN|API_KEY|SECRET|PASSWORD/i.test(key)) return true;
-    if (name === 'api') return ['API_TOKEN', 'WORKER_TOKEN', 'HARNESS_TOKEN'].includes(key);
+    if (name === 'api') return ['API_TOKEN', 'WORKER_TOKEN', 'OPEN_SOURCE_WORKER_TOKEN', 'PHOTONPILOT_OPEN_SOURCE_WORKER_TOKEN', 'HARNESS_TOKEN'].includes(key);
     if (name === 'worker') return key === 'WORKER_TOKEN';
     return name === 'pi-harness' && !['API_TOKEN', 'WORKER_TOKEN'].includes(key.toUpperCase());
   }));

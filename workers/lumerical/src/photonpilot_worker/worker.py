@@ -6,8 +6,10 @@ import argparse
 from email.message import Message
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
+import platform
 import re
 import signal
 import socket
@@ -20,6 +22,40 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+from . import __version__
+from .guardrails import ALL_PACKS, ALL_STACKS, CATALOG, contract_digest
+
+
+def detect_runtime_kind() -> tuple[str, str]:
+    """Return (runtime_kind, platform_label) without reading commercial env vars."""
+    override = os.environ.get("PHOTONPILOT_RUNTIME_KIND", "").strip()
+    allowed = {"windows-native", "wsl2-linux", "linux", "macos", "container"}
+    if override in allowed:
+        return override, override
+    if sys.platform == "win32":
+        return "windows-native", "windows"
+    if sys.platform == "darwin":
+        return "macos", "darwin"
+    if sys.platform.startswith("linux"):
+        is_wsl = bool(os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"))
+        if not is_wsl:
+            try:
+                version = Path("/proc/version").read_text(encoding="utf-8", errors="ignore").lower()
+                is_wsl = "microsoft" in version or "wsl" in version
+            except OSError:
+                is_wsl = False
+        if is_wsl:
+            return "wsl2-linux", "linux-wsl2"
+        return "linux", "linux"
+    return "linux", platform.system().lower() or "unknown"
+
+
+def _has_module(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ValueError, ModuleNotFoundError):
+        return False
 
 
 class APIError(RuntimeError):
@@ -135,7 +171,7 @@ class Client:
             raw = exc.read(2000).decode(errors="replace")
             raise APIError(exc.code, f"Control plane returned {exc.code}: {raw}") from exc
 
-    def upload_artifact(self, run_id, worker_id, lease, path):
+    def upload_artifact(self, run_id, worker_id, lease, path, lease_id: str = ""):
         roles = {".mat": "temperature_map", ".sparam": "sparam_compact_model",
                  "project_manifest.json": "project_manifest"}
         role = roles.get(path.name) or roles.get(path.suffix)
@@ -143,23 +179,40 @@ class Client:
             raise ValueError("Invalid artifact or lease")
         boundary = os.urandom(24).hex()
         content = path.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
         header = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
                   f'filename="{path.name}"\r\nContent-Type: application/octet-stream\r\n\r\n')
+        req_headers = {
+            "Authorization": f"Bearer {self.token}",
+            "X-Worker-Id": worker_id,
+            "X-Lease-Token": lease,
+            "X-Content-SHA256": digest,
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        }
+        if lease_id:
+            req_headers["X-Lease-Id"] = lease_id
         request = urllib.request.Request(
             self.base + f"/api/worker/runs/{run_id}/artifacts",
             data=header.encode() + content + f"\r\n--{boundary}--\r\n".encode(),
-            headers={"Authorization": f"Bearer {self.token}", "X-Worker-Id": worker_id,
-                     "X-Lease-Token": lease, "Content-Type": f"multipart/form-data; boundary={boundary}"})
-        with self.opener.open(request, timeout=60) as response:
-            asset = json.load(response)
-        if asset["run_id"] != run_id or asset["sha256"] != hashlib.sha256(content).hexdigest():
+            headers=req_headers,
+        )
+        try:
+            with self.opener.open(request, timeout=60) as response:
+                asset = json.load(response)
+        except urllib.error.HTTPError as exc:
+            raw = exc.read(2000).decode(errors="replace")
+            raise APIError(exc.code, f"Control plane returned {exc.code}: {raw}") from exc
+        if asset["run_id"] != run_id or asset["sha256"] != digest:
             raise ValueError("Artifact identity mismatch")
         return {"role": role, "asset_id": asset["id"], "sha256": asset["sha256"]}
 
-    def source(self, run_id: str, worker_id: str, lease_token: str, destination: Path) -> tuple[str, Path]:
+    def source(self, run_id: str, worker_id: str, lease_token: str, destination: Path, lease_id: str = "") -> tuple[str, Path]:
+        req_headers = {"Authorization": f"Bearer {self.token}", "X-Worker-Id": worker_id, "X-Lease-Token": lease_token}
+        if lease_id:
+            req_headers["X-Lease-Id"] = lease_id
         request = urllib.request.Request(
             self.base + f"/api/worker/runs/{run_id}/source",
-            headers={"Authorization": f"Bearer {self.token}", "X-Worker-Id": worker_id, "X-Lease-Token": lease_token},
+            headers=req_headers,
         )
         hasher = hashlib.sha256()
         total = 0
@@ -198,15 +251,21 @@ class Client:
         role: str,
         destination_dir: Path,
         expected_sha256: str = "",
+        lease_id: str = "",
     ) -> tuple[str, Path]:
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", asset_id):
             raise ValueError("Unsafe upstream asset identifier")
         expected_suffix = {"temperature_map": ".mat", "sparam_compact_model": ".sparam", "project_manifest": ".json"}.get(role)
         if not expected_suffix:
             raise ValueError(f"Unsupported upstream artifact role '{role}'")
+        req_headers = {"Authorization": f"Bearer {self.token}", "X-Worker-Id": worker_id, "X-Lease-Token": lease_token}
+        if lease_id:
+            req_headers["X-Lease-Id"] = lease_id
+        if expected_sha256:
+            req_headers["X-Expected-SHA256"] = expected_sha256
         request = urllib.request.Request(
             self.base + f"/api/worker/runs/{run_id}/upstream/{asset_id}",
-            headers={"Authorization": f"Bearer {self.token}", "X-Worker-Id": worker_id, "X-Lease-Token": lease_token},
+            headers=req_headers,
         )
         destination_dir.mkdir(parents=True, exist_ok=True)
         part = destination_dir / f"{asset_id}.part"
@@ -215,6 +274,9 @@ class Client:
         limit = int(os.environ.get("MAX_ASSET_BYTES", 256 << 20))
         try:
             with self.opener.open(request, timeout=30) as response, part.open("wb") as output:
+                header_asset = response.headers.get("X-Asset-Id", "")
+                if header_asset and header_asset != asset_id:
+                    raise ValueError("Upstream artifact X-Asset-Id does not match requested asset_id")
                 header_hash = response.headers.get("X-Content-SHA256", "")
                 if not re.fullmatch(r"[a-fA-F0-9]{64}", header_hash):
                     raise ValueError("Upstream artifact response is missing its SHA-256 integrity header")
@@ -298,16 +360,91 @@ def terminate_tree(process: subprocess.Popen) -> None:
 class Worker:
     heartbeat_interval = 2.0
 
-    def __init__(self, client: Client, worker_id: str, mode: str, work_root: Path):
+    def __init__(self, client: Client, worker_id: str, mode: str, work_root: Path, *, max_concurrency: int = 1):
         if mode not in ("demo", "lumerical"):
             raise ValueError("WORKER_MODE must be demo or lumerical")
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", worker_id):
             raise ValueError("Invalid WORKER_ID")
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be >= 1")
         self.client, self.id, self.mode = client, worker_id, mode
+        self.max_concurrency = max_concurrency
         self.work_root = work_root.resolve()
         self.work_root.mkdir(parents=True, exist_ok=True)
         self.stopping = False
         self.active: subprocess.Popen | None = None
+
+    def _probe_l1_scipy_missing(self) -> list[str]:
+        missing = [mod for mod in ("numpy", "scipy") if not _has_module(mod)]
+        if not missing:
+            return []
+        l1_python = os.environ.get("PHOTONPILOT_L1_PYTHON", "").strip()
+        if l1_python and Path(l1_python).is_file():
+            try:
+                proc = subprocess.run(
+                    [l1_python, "-c", "import importlib.util,sys;sys.exit(0 if all(importlib.util.find_spec(m) for m in ('numpy','scipy')) else 1)"],
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    return []
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return missing
+
+    def capabilities(self, active_jobs: int = 0) -> dict[str, Any]:
+        from .engines import ALL_V2_ENGINES
+        from .engines.runner import ADAPTERS
+        from .engines.session import probe_capabilities
+
+        runtime_kind, platform_label = detect_runtime_kind()
+        missing_dependencies: dict[str, list[str]] = {}
+        backends: list[str] = []
+        engines: list[str] = []
+        tiers: list[str] = []
+        stacks: list[str] = []
+        packs: list[str] = []
+
+        if self.mode == "demo":
+            backends.append("l0_analytic")
+            tiers.append("L0_analytic")
+            engines = sorted(ALL_V2_ENGINES)
+            stacks = list(ALL_STACKS)
+            packs = list(ALL_PACKS)
+            l1_missing = self._probe_l1_scipy_missing()
+            if l1_missing:
+                missing_dependencies["l1_scipy_fdms"] = list(l1_missing)
+                missing_dependencies["l1_scipy_fvm"] = list(l1_missing)
+            else:
+                backends.extend(["l1_scipy_fdms", "l1_scipy_fvm"])
+                tiers.append("L1_fast_physics")
+        else:
+            if ADAPTERS:
+                available = probe_capabilities()["engines"]
+                engines = sorted({key[0] for key in ADAPTERS if key[0] in available})
+            if engines:
+                backends = ["l2_lumerical_native"]
+                tiers = ["L2_high_fidelity_lumerical"]
+                stacks = list(ALL_STACKS)
+                packs = list(ALL_PACKS)
+            else:
+                missing_dependencies["l2_lumerical_native"] = ["lumapi"]
+
+        return {
+            "engines": engines,
+            "backends": backends,
+            "tiers": tiers,
+            "stacks": stacks,
+            "packs": packs,
+            "worker_version": __version__,
+            "contract_digest": contract_digest(),
+            "max_concurrency": self.max_concurrency,
+            "active_jobs": active_jobs,
+            "missing_dependencies": missing_dependencies,
+            "runtime_kind": runtime_kind,
+            "platform": platform_label,
+        }
 
     def stop(self, *_):
         self.stopping = True
@@ -367,7 +504,8 @@ class Worker:
                 with gate:
                     if cancelled or failure is not None or self.stopping:
                         break
-                refs.append(self.client.upload_artifact(run_id, self.id, credentials["lease_token"], path))
+                upload_kwargs = {"lease_id": credentials["lease_id"]} if credentials.get("lease_id") else {}
+                refs.append(self.client.upload_artifact(run_id, self.id, credentials["lease_token"], path, **upload_kwargs))
         except Exception as exc:
             upload_error = exc
         finally:
@@ -395,13 +533,15 @@ class Worker:
             raise InvalidResponse("Invalid lease token")
         lease.encode("utf-8")
 
-    def run_job(self, run: dict[str, Any], lease: str) -> None:
+    def run_job(self, run: dict[str, Any], lease: str, lease_id: str = "") -> None:
         self._validate_job(run, lease)
         run_id = run["id"]
         # Lease-specific directories prevent an old attempt overwriting a new one.
         work_dir = self.work_root / run_id / hashlib.sha256(lease.encode()).hexdigest()[:16]
         work_dir.mkdir(parents=True, exist_ok=True)
         credentials = {"worker_id": self.id, "lease_token": lease}
+        if lease_id:
+            credentials["lease_id"] = lease_id
         endpoint = f"/worker/runs/{run_id}"
         submitting = False
         failure_data = {}
@@ -410,13 +550,17 @@ class Worker:
             if self.mode == "lumerical" and run.get("spec", {}).get("project_source", {}).get("mode") != "parameterized_builder":
                 if not run.get("source_asset_id"):
                     raise ValueError("A real existing-project run needs an uploaded source asset")
-                source_hash, source = self.client.source(run_id, self.id, lease, work_dir / "source.part")
+                source_kwargs = {"lease_id": lease_id} if lease_id else {}
+                source_hash, source = self.client.source(run_id, self.id, lease, work_dir / "source.part", **source_kwargs)
                 (work_dir / "source-sha256.txt").write_text(source_hash + "\n", encoding="utf-8")
             spec = run.get("spec") or {}
             if spec.get("version") == "2.0" and spec.get("upstream_artifacts"):
                 upstream_dir = work_dir / "upstream"
                 manifest: list[dict[str, str]] = []
                 for ref in spec["upstream_artifacts"]:
+                    up_kwargs = {"expected_sha256": ref.get("sha256", "")}
+                    if lease_id:
+                        up_kwargs["lease_id"] = lease_id
                     digest, local_path = self.client.upstream_artifact(
                         run_id,
                         self.id,
@@ -424,7 +568,7 @@ class Worker:
                         ref["asset_id"],
                         ref["role"],
                         upstream_dir,
-                        expected_sha256=ref.get("sha256", ""),
+                        **up_kwargs,
                     )
                     manifest.append({
                         "role": ref["role"],
@@ -505,6 +649,14 @@ class Worker:
                 # the canonical SHA-256 over Go's typed JSON including produced_artifacts.
                 submit_result = {k: v for k, v in submit_result.items() if k != "evidence_bundle"}
             extra = {"diagnostic": payload["diagnostic"]} if "diagnostic" in payload else {}
+            frozen = run.get("required_capabilities")
+            if isinstance(frozen, dict):
+                extra.update({
+                    "execution_mode": run.get("execution_mode", frozen.get("execution_mode", "")),
+                    "engine": spec.get("engine") or frozen.get("engine", ""),
+                    "backend_id": submit_result.get("backend_id") or frozen.get("backend_id", ""),
+                    "fidelity_tier": submit_result.get("fidelity_tier") or frozen.get("fidelity_tier", ""),
+                })
             completion = encode_json({**credentials, **extra, "result": submit_result})
             if len(completion) > COMPLETION_LIMIT:
                 # Uploads and encoding may have outlived the lease.
@@ -538,29 +690,45 @@ class Worker:
                 terminate_tree(active)
 
     def serve(self, once: bool = False):
-        from .engines import ALL_V2_ENGINES
-        from .engines.runner import ADAPTERS
-        from .engines.session import probe_capabilities
-        engines = sorted(ALL_V2_ENGINES) if self.mode == "demo" else []
-        if self.mode == "lumerical" and ADAPTERS:
-            available = probe_capabilities()["engines"]
-            engines = sorted({key[0] for key in ADAPTERS if key[0] in available})
+        caps = self.capabilities(active_jobs=0)
         last_registration = 0.0
         while not self.stopping:
             try:
                 if time.monotonic() - last_registration >= 10:
-                    registration = self.client.post("/worker/register", {"id": self.id, "name": f"{socket.gethostname()} · {self.mode}", "mode": self.mode, "engines": engines})
+                    registration = self.client.post("/worker/register", {
+                        "id": self.id,
+                        "name": f"{socket.gethostname()} · {self.mode}",
+                        "mode": self.mode,
+                        **caps,
+                    })
                     if not isinstance(registration, dict):
                         raise InvalidResponse("Invalid registration response")
                     last_registration = time.monotonic()
-                claim = self.client.post("/worker/claim", {"worker_id": self.id, "mode": self.mode, "engines": engines})
+                claim = self.client.post("/worker/claim", {
+                    "worker_id": self.id,
+                    "mode": self.mode,
+                    "engines": caps["engines"],
+                    "backends": caps["backends"],
+                    "tiers": caps["tiers"],
+                    "stacks": caps["stacks"],
+                    "packs": caps["packs"],
+                    "worker_version": caps["worker_version"],
+                    "contract_digest": caps["contract_digest"],
+                    "max_concurrency": caps["max_concurrency"],
+                    "active_jobs": 0,
+                    "missing_dependencies": caps["missing_dependencies"],
+                })
                 if not isinstance(claim, dict) or "run" not in claim:
                     raise InvalidResponse("Invalid claim response")
                 if claim["run"] is not None:
                     self._validate_job(claim["run"], claim.get("lease_token"))
                     if not isinstance(claim["run"].get("spec"), dict):
                         raise InvalidResponse("Invalid claimed spec")
-                    self.run_job(claim["run"], claim["lease_token"])
+                    lease_id = claim.get("lease_id")
+                    if isinstance(lease_id, str) and lease_id.strip():
+                        self.run_job(claim["run"], claim["lease_token"], lease_id=lease_id)
+                    else:
+                        self.run_job(claim["run"], claim["lease_token"])
                     if once:
                         return
                 elif once:

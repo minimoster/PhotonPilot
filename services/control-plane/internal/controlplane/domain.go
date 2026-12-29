@@ -306,27 +306,38 @@ func snapshotParent(parent Run) *ParentEvidence {
 	return e
 }
 
+type FrozenCapabilities struct {
+	ExecutionMode  string    `json:"execution_mode"`
+	Engine         string    `json:"engine"`
+	BackendID      BackendID `json:"backend_id"`
+	FidelityTier   string    `json:"fidelity_tier"`
+	StackID        string    `json:"stack_id"`
+	DevicePack     string    `json:"device_pack"`
+	ContractDigest string    `json:"contract_digest"`
+}
+
 type Run struct {
-	Diagnostic       *Diagnostic     `json:"diagnostic,omitempty"`
-	ID               string          `json:"id"`
-	ProjectID        string          `json:"project_id"`
-	Title            string          `json:"title"`
-	Request          string          `json:"request"`
-	Workflow         string          `json:"workflow"`
-	Runtime          string          `json:"runtime"`
-	ExecutionMode    string          `json:"execution_mode"`
-	Status           string          `json:"status"`
-	Budget           Budget          `json:"budget"`
-	SourceAssetID    string          `json:"source_asset_id,omitempty"`
-	ParentRunID      string          `json:"parent_run_id,omitempty"`
-	LineageMaxTrials int             `json:"lineage_max_trials,omitempty"`
-	ParentEvidence   *ParentEvidence `json:"parent_evidence,omitempty"`
-	RequireReview    bool            `json:"require_review"`
-	Spec             *Spec           `json:"spec,omitempty"`
-	Result           *Result         `json:"result,omitempty"`
-	Error            string          `json:"error,omitempty"`
-	CreatedAt        time.Time       `json:"created_at"`
-	UpdatedAt        time.Time       `json:"updated_at"`
+	Diagnostic           *Diagnostic         `json:"diagnostic,omitempty"`
+	ID                   string              `json:"id"`
+	ProjectID            string              `json:"project_id"`
+	Title                string              `json:"title"`
+	Request              string              `json:"request"`
+	Workflow             string              `json:"workflow"`
+	Runtime              string              `json:"runtime"`
+	ExecutionMode        string              `json:"execution_mode"`
+	Status               string              `json:"status"`
+	Budget               Budget              `json:"budget"`
+	SourceAssetID        string              `json:"source_asset_id,omitempty"`
+	ParentRunID          string              `json:"parent_run_id,omitempty"`
+	LineageMaxTrials     int                 `json:"lineage_max_trials,omitempty"`
+	ParentEvidence       *ParentEvidence     `json:"parent_evidence,omitempty"`
+	RequireReview        bool                `json:"require_review"`
+	RequiredCapabilities *FrozenCapabilities `json:"required_capabilities,omitempty"`
+	Spec                 *Spec               `json:"spec,omitempty"`
+	Result               *Result             `json:"result,omitempty"`
+	Error                string              `json:"error,omitempty"`
+	CreatedAt            time.Time           `json:"created_at"`
+	UpdatedAt            time.Time           `json:"updated_at"`
 }
 type Event struct {
 	ID        int64     `json:"id"`
@@ -345,20 +356,35 @@ type RuntimeStatus struct {
 	Protocol  string `json:"protocol,omitempty"`
 }
 type WorkerStatus struct {
-	Engines  []string  `json:"engines,omitempty"`
-	ID       string    `json:"id"`
-	Name     string    `json:"name"`
-	Mode     string    `json:"mode"`
-	Status   string    `json:"status"`
-	LastSeen time.Time `json:"last_seen"`
+	Engines             []string            `json:"engines,omitempty"`
+	Backends            []string            `json:"backends,omitempty"`
+	Tiers               []string            `json:"tiers,omitempty"`
+	Stacks              []string            `json:"stacks,omitempty"`
+	Packs               []string            `json:"packs,omitempty"`
+	WorkerVersion       string              `json:"worker_version,omitempty"`
+	ContractDigest      string              `json:"contract_digest,omitempty"`
+	MaxConcurrency      int                 `json:"max_concurrency"`
+	ActiveJobs          int                 `json:"active_jobs"`
+	MissingDependencies map[string][]string `json:"missing_dependencies,omitempty"`
+	RuntimeKind         string              `json:"runtime_kind,omitempty"`
+	Platform            string              `json:"platform,omitempty"`
+	CredentialScope     string              `json:"credential_scope,omitempty"`
+	ID                  string              `json:"id"`
+	Name                string              `json:"name"`
+	Mode                string              `json:"mode"`
+	Status              string              `json:"status"`
+	LastSeen            time.Time           `json:"last_seen"`
 }
 
 // Leases are persisted separately and never included in the public Run JSON.
 type Lease struct {
+	ID        string    `json:"lease_id,omitempty"`
 	WorkerID  string    `json:"worker_id"`
 	Token     string    `json:"token"`
 	ExpiresAt time.Time `json:"expires_at"`
 	Deadline  time.Time `json:"deadline"`
+	Revoked   bool      `json:"revoked,omitempty"`
+	RevokedAt time.Time `json:"revoked_at,omitempty"`
 }
 type State struct {
 	Version     int                     `json:"version"`

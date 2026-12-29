@@ -1,0 +1,647 @@
+package controlplane
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const testOpenSourceToken = "open-source-worker-token-00000000"
+
+func newScopedFixture(t *testing.T, mutate func(*Spec, *string), heartbeatTTL time.Duration) *fixture {
+	t.Helper()
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/runtimes" {
+			writeJSON(w, 200, []RuntimeStatus{{ID: "demo", Name: "Demo", Available: true, Detail: "fixture"}})
+			return
+		}
+		var input struct {
+			Runtime string `json:"runtime"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&input)
+		spec := universalSpec()
+		runtime := input.Runtime
+		if mutate != nil {
+			mutate(&spec, &runtime)
+		}
+		writeJSON(w, 200, map[string]any{"spec": spec, "summary": "v2 plan fixture", "runtime": runtime})
+	}))
+	cfg := Config{
+		Addr:                  "127.0.0.1:0",
+		DataDir:               t.TempDir(),
+		HarnessURL:            h.URL,
+		WorkerToken:           testWorkerToken,
+		OpenSourceWorkerToken: testOpenSourceToken,
+		APIToken:              testUserToken,
+		LeaseDuration:         time.Minute,
+		WorkerHeartbeatTTL:    heartbeatTTL,
+	}
+	api, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(api.Handler())
+	f := &fixture{t: t, api: api, server: server, harness: h}
+	t.Cleanup(func() { server.Close(); api.Close(); h.Close() })
+	code, b := f.do("POST", "/api/projects", map[string]any{"name": "P2b-2 tests", "description": "fixture"}, testUserToken)
+	if code != 201 {
+		t.Fatalf("project: %d %s", code, b)
+	}
+	_ = json.Unmarshal(b, &f.project)
+	return f
+}
+
+func (f *fixture) createAndApproveV2(s Spec, budget Budget) Run {
+	f.t.Helper()
+	payload := map[string]any{
+		"title":          "v2 capability run",
+		"request":        "Evaluate strip waveguide",
+		"workflow":       "design",
+		"runtime":        "demo",
+		"execution_mode": s.ExecutionMode,
+		"spec_version":   "2.0",
+		"require_review": true,
+		"budget":         budget,
+	}
+	if s.SourceAssetID != "" {
+		payload["source_asset_id"] = s.SourceAssetID
+	}
+	code, b := f.do("POST", "/api/projects/"+f.project.ID+"/runs", payload, testUserToken)
+	if code != 202 {
+		f.t.Fatalf("create v2 run: %d %s", code, b)
+	}
+	var run Run
+	_ = json.Unmarshal(b, &run)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		_, b = f.do("GET", "/api/runs/"+run.ID, nil, testUserToken)
+		_ = json.Unmarshal(b, &run)
+		if run.Status == "awaiting_review" {
+			break
+		}
+		if run.Status == "failed" {
+			f.t.Fatalf("v2 plan failed: %s", run.Error)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if run.Status != "awaiting_review" {
+		f.t.Fatalf("expected awaiting_review, got %s", run.Status)
+	}
+	if run.RequiredCapabilities != nil {
+		f.t.Fatalf("required_capabilities must not be frozen before approval: %+v", run.RequiredCapabilities)
+	}
+	code, b = f.do("POST", "/api/runs/"+run.ID+"/approve", map[string]any{"spec": s}, testUserToken)
+	if code != 200 {
+		f.t.Fatalf("approve v2 run: %d %s", code, b)
+	}
+	_ = json.Unmarshal(b, &run)
+	return run
+}
+
+func TestExactCapabilityMatchingPerDimension(t *testing.T) {
+	s := universalSpec()
+	s.FidelityTier = "L1_fast_physics"
+	s.SolverBackend = "l1_scipy_fdms"
+	s.MaxCostUnits = 10
+	f := newScopedFixture(t, func(sp *Spec, _ *string) { *sp = s }, 50*time.Millisecond)
+	run := f.createAndApproveV2(s, Budget{MaxTrials: 1, TimeoutSeconds: 300, MaxCostUnits: 10})
+	if run.RequiredCapabilities == nil ||
+		run.RequiredCapabilities.BackendID != "l1_scipy_fdms" ||
+		run.RequiredCapabilities.FidelityTier != "L1_fast_physics" ||
+		run.RequiredCapabilities.Engine != "mode_fde" ||
+		run.RequiredCapabilities.StackID != "soi_220nm" ||
+		run.RequiredCapabilities.DevicePack != "strip_waveguide" ||
+		run.RequiredCapabilities.ContractDigest != ContractDigest() {
+		t.Fatalf("unexpected frozen capabilities: %+v", run.RequiredCapabilities)
+	}
+
+	mismatches := []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{"wrong_backend", func(c map[string]any) { c["backends"] = []string{"l0_analytic"} }},
+		{"empty_backends_no_wildcard", func(c map[string]any) { c["backends"] = []string{} }},
+		{"wrong_tier", func(c map[string]any) { c["tiers"] = []string{"L0_analytic"} }},
+		{"wrong_stack", func(c map[string]any) { c["stacks"] = []string{"sin_400nm"} }},
+		{"wrong_pack", func(c map[string]any) { c["packs"] = []string{"mmi_splitter"} }},
+		{"wrong_engine", func(c map[string]any) { c["engines"] = []string{"heat"} }},
+		{"empty_engines_no_wildcard", func(c map[string]any) { c["engines"] = []string{} }},
+		{"wrong_contract_digest", func(c map[string]any) {
+			c["contract_digest"] = strings.Repeat("a", 64)
+		}},
+		{"empty_contract_digest", func(c map[string]any) { c["contract_digest"] = "" }},
+		{"old_worker_version", func(c map[string]any) { c["worker_version"] = "0.2.9" }},
+		{"invalid_worker_version", func(c map[string]any) { c["worker_version"] = "not-semver" }},
+		{"missing_target_dependency", func(c map[string]any) {
+			c["missing_dependencies"] = map[string][]string{"l1_scipy_fdms": {"scipy"}}
+		}},
+		{"zero_max_concurrency", func(c map[string]any) { c["max_concurrency"] = 0 }},
+		{"full_capacity", func(c map[string]any) { c["max_concurrency"] = 1; c["active_jobs"] = 1 }},
+	}
+
+	for _, tc := range mismatches {
+		t.Run(tc.name, func(t *testing.T) {
+			id := "w-" + tc.name
+			cap := defaultWorkerCapabilities(id, "demo")
+			tc.mutate(cap)
+			code, body := f.do("POST", "/api/worker/register", cap, testWorkerToken)
+			if code != 200 {
+				t.Fatalf("register %s: %d %s", tc.name, code, body)
+			}
+			got, _ := f.claim(id, "demo")
+			if got != nil {
+				t.Fatalf("mismatched worker %s claimed run %s", tc.name, got.ID)
+			}
+		})
+	}
+
+	// Empty worker_version is rejected outright at registration.
+	emptyVer := defaultWorkerCapabilities("w-empty-ver", "demo")
+	emptyVer["worker_version"] = ""
+	if code, _ := f.do("POST", "/api/worker/register", emptyVer, testWorkerToken); code != 400 {
+		t.Fatalf("expected 400 for empty worker_version, got %d", code)
+	}
+
+	// Heartbeat expiry blocks claim until worker heartbeats again.
+	cap := defaultWorkerCapabilities("w-matching", "demo")
+	cap["missing_dependencies"] = map[string][]string{"l1_sax_jax": {"sax", "jax"}} // unrelated backend missing dep is fine
+	code, body := f.do("POST", "/api/worker/register", cap, testWorkerToken)
+	if code != 200 {
+		t.Fatalf("register matching: %d %s", code, body)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if got, _ := f.claim("w-matching", "demo"); got != nil {
+		t.Fatal("stale heartbeat worker claimed run")
+	}
+	// Refresh liveness via /worker/heartbeat, then claim must succeed.
+	code, body = f.do("POST", "/api/worker/heartbeat", map[string]any{"worker_id": "w-matching", "active_jobs": 0}, testWorkerToken)
+	if code != 200 {
+		t.Fatalf("worker heartbeat: %d %s", code, body)
+	}
+	got, _ := f.claim("w-matching", "demo")
+	if got == nil || got.ID != run.ID {
+		t.Fatalf("refreshed matching worker failed to claim run: %+v", got)
+	}
+}
+
+func TestFreezeOnApprovalAndCompletionIdentityVerification(t *testing.T) {
+	s := universalSpec()
+	s.FidelityTier = "L1_fast_physics"
+	s.SolverBackend = "l1_scipy_fdms"
+	s.MaxCostUnits = 10
+	f := newScopedFixture(t, func(sp *Spec, _ *string) { *sp = s }, time.Minute)
+	run := f.createAndApproveV2(s, Budget{MaxTrials: 1, TimeoutSeconds: 300, MaxCostUnits: 10})
+	f.register("w-exact", "demo")
+	code, body := f.do("POST", "/api/worker/claim", map[string]any{"worker_id": "w-exact", "mode": "demo"}, testWorkerToken)
+	if code != 200 {
+		t.Fatalf("claim: %d %s", code, body)
+	}
+	var claimed struct {
+		Run            *Run      `json:"run"`
+		LeaseID        string    `json:"lease_id"`
+		LeaseToken     string    `json:"lease_token"`
+		LeaseExpiresAt time.Time `json:"lease_expires_at"`
+	}
+	if err := json.Unmarshal(body, &claimed); err != nil || claimed.Run == nil || claimed.LeaseID == "" || claimed.LeaseToken == "" || claimed.LeaseExpiresAt.IsZero() {
+		t.Fatalf("incomplete lease response: %s", body)
+	}
+
+	validRes := universalResult()
+	validRes.BackendID = "l1_scipy_fdms"
+	validRes.FidelityTier = "L1_fast_physics"
+	validRes.Provenance = "open-numerical"
+	validRes.ValidationStatus = "needs_review"
+	validRes.EstimatedUnitCost = 10
+
+	basePayload := func() map[string]any {
+		return map[string]any{
+			"worker_id":      "w-exact",
+			"lease_id":       claimed.LeaseID,
+			"lease_token":    claimed.LeaseToken,
+			"execution_mode": "demo",
+			"engine":         "mode_fde",
+			"backend_id":     "l1_scipy_fdms",
+			"fidelity_tier":  "L1_fast_physics",
+			"result":         validRes,
+		}
+	}
+
+	// Wrong lease_id rejected with 403.
+	wrongLeaseID := basePayload()
+	wrongLeaseID["lease_id"] = "lid_wrong"
+	if code, _ := f.do("POST", "/api/worker/runs/"+run.ID+"/complete", wrongLeaseID, testWorkerToken); code != 403 {
+		t.Fatalf("wrong lease_id got %d want 403", code)
+	}
+
+	// Tampering any identity field must be rejected with 400 identity_mismatch.
+	tamperCases := []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{"downgrade_backend_envelope", func(p map[string]any) { p["backend_id"] = "l0_analytic" }},
+		{"downgrade_tier_envelope", func(p map[string]any) { p["fidelity_tier"] = "L0_analytic" }},
+		{"wrong_mode_envelope", func(p map[string]any) { p["execution_mode"] = "lumerical" }},
+		{"wrong_engine_envelope", func(p map[string]any) { p["engine"] = "fdtd" }},
+		{"missing_backend_envelope", func(p map[string]any) { delete(p, "backend_id") }},
+		{"downgrade_result_backend", func(p map[string]any) {
+			r := validRes
+			r.BackendID = "l0_analytic"
+			p["result"] = r
+		}},
+		{"downgrade_result_tier", func(p map[string]any) {
+			r := validRes
+			r.FidelityTier = "L0_analytic"
+			p["result"] = r
+		}},
+		{"empty_result_backend", func(p map[string]any) {
+			r := validRes
+			r.BackendID = ""
+			p["result"] = r
+		}},
+	}
+	for _, tc := range tamperCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := basePayload()
+			tc.mutate(p)
+			code, b := f.do("POST", "/api/worker/runs/"+run.ID+"/complete", p, testWorkerToken)
+			if code != 400 || !bytes.Contains(b, []byte("identity_mismatch")) {
+				t.Fatalf("%s: got %d %s, want 400 identity_mismatch", tc.name, code, b)
+			}
+			if st := f.api.Store.Snapshot().Runs[run.ID].Status; st != "running" {
+				t.Fatalf("%s mutated run status to %s", tc.name, st)
+			}
+		})
+	}
+
+	// Exact matching identity succeeds.
+	code, body = f.do("POST", "/api/worker/runs/"+run.ID+"/complete", basePayload(), testWorkerToken)
+	if code != 200 {
+		t.Fatalf("valid completion failed: %d %s", code, body)
+	}
+}
+
+func TestRevokedExpiredLeaseFencesAllWorkerWrites(t *testing.T) {
+	s := universalSpec()
+	f := newScopedFixture(t, func(sp *Spec, _ *string) { *sp = s }, time.Minute)
+	up := f.upload("temp.mat", "matrix-payload")
+	s.UpstreamArtifacts = []Artifact{{Role: "temperature_map", AssetID: up.ID, SHA256: up.SHA256}}
+	run := f.createAndApproveV2(s, Budget{MaxTrials: 1, TimeoutSeconds: 300})
+	f.register("w-stale", "demo")
+	code, body := f.do("POST", "/api/worker/claim", map[string]any{"worker_id": "w-stale", "mode": "demo"}, testWorkerToken)
+	if code != 200 {
+		t.Fatalf("claim: %d %s", code, body)
+	}
+	var claimed struct {
+		LeaseID    string `json:"lease_id"`
+		LeaseToken string `json:"lease_token"`
+	}
+	_ = json.Unmarshal(body, &claimed)
+
+	// Expire lease and wait for reaper to revoke it and mark run failed.
+	if err := f.api.Store.Update(func(st *State) error {
+		l := st.Leases[run.ID]
+		l.ExpiresAt = time.Now().Add(-2 * time.Second)
+		st.Leases[run.ID] = l
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := f.api.Store.Snapshot()
+		if snap.Runs[run.ID].Status == "failed" && snap.Leases[run.ID].Revoked {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	snapBefore := f.api.Store.Snapshot()
+	if snapBefore.Runs[run.ID].Status != "failed" || !snapBefore.Leases[run.ID].Revoked {
+		t.Fatalf("reaper did not revoke expired lease: run=%s revoked=%v", snapBefore.Runs[run.ID].Status, snapBefore.Leases[run.ID].Revoked)
+	}
+	assetsBefore := len(snapBefore.Assets)
+	errBefore := snapBefore.Runs[run.ID].Error
+
+	base := "/api/worker/runs/" + run.ID
+	// 1. Stale heartbeat -> 409
+	if code, b := f.do("POST", base+"/heartbeat", map[string]any{"worker_id": "w-stale", "lease_id": claimed.LeaseID, "lease_token": claimed.LeaseToken}, testWorkerToken); code != 409 {
+		t.Fatalf("stale heartbeat got %d %s want 409", code, b)
+	}
+	// 2. Stale event -> 409
+	if code, b := f.do("POST", base+"/events", map[string]any{"worker_id": "w-stale", "lease_id": claimed.LeaseID, "lease_token": claimed.LeaseToken, "type": "progress", "message": "late"}, testWorkerToken); code != 409 {
+		t.Fatalf("stale event got %d %s want 409", code, b)
+	}
+	// 3. Stale artifact upload -> 409 and zero assets persisted
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	part, _ := mw.CreateFormFile("file", "late.sparam")
+	_, _ = io.WriteString(part, "late-data")
+	_ = mw.Close()
+	req, _ := http.NewRequest("POST", f.server.URL+base+"/artifacts", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+testWorkerToken)
+	req.Header.Set("X-Worker-Id", "w-stale")
+	req.Header.Set("X-Lease-Id", claimed.LeaseID)
+	req.Header.Set("X-Lease-Token", claimed.LeaseToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 409 {
+		t.Fatalf("stale artifact upload got %d want 409", resp.StatusCode)
+	}
+	// 4. Stale upstream download -> 409
+	upReq, _ := http.NewRequest("GET", f.server.URL+base+"/upstream/"+up.ID, nil)
+	upReq.Header.Set("Authorization", "Bearer "+testWorkerToken)
+	upReq.Header.Set("X-Worker-Id", "w-stale")
+	upReq.Header.Set("X-Lease-Id", claimed.LeaseID)
+	upReq.Header.Set("X-Lease-Token", claimed.LeaseToken)
+	upResp, err := http.DefaultClient.Do(upReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upResp.Body.Close()
+	if upResp.StatusCode != 409 {
+		t.Fatalf("stale upstream download got %d want 409", upResp.StatusCode)
+	}
+	// 5. Stale complete -> 409
+	r := universalResult()
+	r.BackendID = "l0_analytic"
+	r.FidelityTier = "L0_analytic"
+	if code, b := f.do("POST", base+"/complete", completePayload("w-stale", claimed.LeaseToken, run, r), testWorkerToken); code != 409 {
+		t.Fatalf("stale complete got %d %s want 409", code, b)
+	}
+	// 6. Stale fail -> 409 (must not overwrite reaper error)
+	if code, b := f.do("POST", base+"/fail", map[string]any{"worker_id": "w-stale", "lease_id": claimed.LeaseID, "lease_token": claimed.LeaseToken, "error": "late error overwrite"}, testWorkerToken); code != 409 {
+		t.Fatalf("stale fail got %d %s want 409", code, b)
+	}
+
+	// Verify zero state/asset pollution.
+	snapAfter := f.api.Store.Snapshot()
+	if len(snapAfter.Assets) != assetsBefore || snapAfter.Runs[run.ID].Status != "failed" || snapAfter.Runs[run.ID].Result != nil || snapAfter.Runs[run.ID].Error != errBefore {
+		t.Fatalf("stale lease polluted state: assets=%d/%d status=%s err=%q", len(snapAfter.Assets), assetsBefore, snapAfter.Runs[run.ID].Status, snapAfter.Runs[run.ID].Error)
+	}
+}
+
+func TestConcurrentExactCapabilityClaimRace(t *testing.T) {
+	s := universalSpec()
+	f := newScopedFixture(t, func(sp *Spec, _ *string) { *sp = s }, time.Minute)
+	run := f.createAndApproveV2(s, Budget{MaxTrials: 1, TimeoutSeconds: 300})
+
+	// Register 4 mismatched workers and 4 matching workers.
+	mismatchedIDs := []string{"mm-engine", "mm-stack", "mm-pack", "mm-dep"}
+	for _, id := range mismatchedIDs {
+		cap := defaultWorkerCapabilities(id, "demo")
+		switch id {
+		case "mm-engine":
+			cap["engines"] = []string{"heat"}
+		case "mm-stack":
+			cap["stacks"] = []string{"sin_400nm"}
+		case "mm-pack":
+			cap["packs"] = []string{"mmi_splitter"}
+		case "mm-dep":
+			cap["missing_dependencies"] = map[string][]string{"l0_analytic": {"broken"}}
+		}
+		if code, b := f.do("POST", "/api/worker/register", cap, testWorkerToken); code != 200 {
+			t.Fatalf("register %s: %d %s", id, code, b)
+		}
+	}
+	matchingIDs := []string{"ok-1", "ok-2", "ok-3", "ok-4"}
+	for _, id := range matchingIDs {
+		f.register(id, "demo")
+	}
+
+	allIDs := append(mismatchedIDs, matchingIDs...)
+	start := make(chan struct{})
+	type outcome struct {
+		workerID string
+		runID    string
+	}
+	ch := make(chan outcome, len(allIDs))
+	var wg sync.WaitGroup
+	for _, id := range allIDs {
+		wg.Add(1)
+		go func(workerID string) {
+			defer wg.Done()
+			<-start
+			got, _ := f.claim(workerID, "demo")
+			if got != nil {
+				ch <- outcome{workerID: workerID, runID: got.ID}
+			}
+		}(id)
+	}
+	close(start)
+	wg.Wait()
+	close(ch)
+
+	winners := []outcome{}
+	for o := range ch {
+		winners = append(winners, o)
+	}
+	if len(winners) != 1 {
+		t.Fatalf("expected exactly 1 winning worker, got %+v", winners)
+	}
+	if winners[0].runID != run.ID || !strings.HasPrefix(winners[0].workerID, "ok-") {
+		t.Fatalf("unexpected winner: %+v", winners[0])
+	}
+}
+
+func TestOpenSourceCredentialScopeAndHostPathIsolation(t *testing.T) {
+	// Validate OpenSourceWorkerToken config constraints.
+	badCfg := Config{Addr: "127.0.0.1:0", HarnessURL: "http://127.0.0.1:8090", WorkerToken: testWorkerToken, OpenSourceWorkerToken: "short"}
+	if badCfg.Validate() == nil {
+		t.Fatal("accepted short OPEN_SOURCE_WORKER_TOKEN")
+	}
+	dupCfg := Config{Addr: "127.0.0.1:0", HarnessURL: "http://127.0.0.1:8090", WorkerToken: testWorkerToken, OpenSourceWorkerToken: testWorkerToken}
+	if dupCfg.Validate() == nil {
+		t.Fatal("accepted duplicate OPEN_SOURCE_WORKER_TOKEN")
+	}
+
+	s := universalSpec()
+	f := newScopedFixture(t, func(sp *Spec, _ *string) { *sp = s }, time.Minute)
+
+	// Open-source token cannot access user APIs.
+	if code, _ := f.do("GET", "/api/projects", nil, testOpenSourceToken); code != 403 {
+		t.Fatalf("open-source token accessed user API: %d", code)
+	}
+
+	// Open-source token cannot register lumerical mode, commercial backend, or L2 tier.
+	for name, mutate := range map[string]func(map[string]any){
+		"lumerical_mode": func(c map[string]any) { c["mode"] = "lumerical"; c["backends"] = []string{"l0_analytic"}; c["tiers"] = []string{"L0_analytic"} },
+		"l2_backend":     func(c map[string]any) { c["backends"] = []string{"l2_lumerical_native"} },
+		"l2_tier":        func(c map[string]any) { c["tiers"] = []string{"L2_high_fidelity_lumerical"} },
+	} {
+		cap := defaultWorkerCapabilities("os-"+name, "demo")
+		cap["runtime_kind"] = "wsl2-linux"
+		cap["platform"] = "linux-wsl2"
+		mutate(cap)
+		if code, b := f.do("POST", "/api/worker/register", cap, testOpenSourceToken); code != 403 {
+			t.Fatalf("%s: expected 403, got %d %s", name, code, b)
+		}
+	}
+
+	// Open-source token cannot claim lumerical mode or hijack full-scope worker ID.
+	if code, _ := f.do("POST", "/api/worker/claim", map[string]any{"worker_id": "os-any", "mode": "lumerical"}, testOpenSourceToken); code != 403 {
+		t.Fatalf("open-source claim lumerical got %d want 403", code)
+	}
+	f.register("full-worker", "demo")
+	if code, _ := f.do("POST", "/api/worker/claim", map[string]any{"worker_id": "full-worker", "mode": "demo"}, testOpenSourceToken); code != 403 {
+		t.Fatalf("open-source hijacked full-scope worker got %d want 403", code)
+	}
+
+	// Remote/WSL2 worker payloads containing Windows drive paths, UNC paths, or license info are rejected.
+	for name, badVal := range map[string]string{
+		"win_drive_backslash": `C:\Users\ChengZi\secret.fsp`,
+		"win_drive_slash":     `D:/Ansys/Lumerical/license`,
+		"unc_path":            `\\server\share\project.lms`,
+		"license_env":         `LM_LICENSE_FILE=1055@host`,
+		"lumapi_ref":          `import lumapi`,
+	} {
+		cap := defaultWorkerCapabilities("wsl-bad-"+name, "demo")
+		cap["runtime_kind"] = "wsl2-linux"
+		cap["platform"] = "linux-wsl2"
+		cap["name"] = "worker " + badVal
+		if code, b := f.do("POST", "/api/worker/register", cap, testOpenSourceToken); code != 400 || !bytes.Contains(b, []byte("forbidden_host_path")) {
+			t.Fatalf("%s: expected 400 forbidden_host_path, got %d %s", name, code, b)
+		}
+	}
+
+	// Valid WSL2 open-source worker registers cleanly, receives only clean runs, and enforces asset SHA-256 integrity.
+	wslCap := defaultWorkerCapabilities("wsl-open", "demo")
+	wslCap["runtime_kind"] = "wsl2-linux"
+	wslCap["platform"] = "linux-wsl2"
+	if code, b := f.do("POST", "/api/worker/register", wslCap, testOpenSourceToken); code != 200 {
+		t.Fatalf("register valid wsl worker: %d %s", code, b)
+	}
+
+	// Outbound run containing a Windows drive path in assumptions must NOT be dispatched to WSL2 worker.
+	dirtySpec := universalSpec()
+	dirtySpec.Assumptions = []string{`Source came from C:\Private\chip.fsp`}
+	_ = f.createAndApproveV2(dirtySpec, Budget{MaxTrials: 1, TimeoutSeconds: 300})
+	code, b := f.do("POST", "/api/worker/claim", map[string]any{"worker_id": "wsl-open", "mode": "demo"}, testOpenSourceToken)
+	if code != 200 || !bytes.Contains(b, []byte(`"run":null`)) {
+		t.Fatalf("WSL2 worker received run with Windows drive path: %d %s", code, b)
+	}
+
+	// Clean run with upstream asset IS dispatched to WSL2 worker and enforces SHA-256 integrity.
+	up := f.upload("clean.sparam", "sparam-content-bytes")
+	cleanSpec := universalSpec()
+	cleanSpec.UpstreamArtifacts = []Artifact{{Role: "sparam_compact_model", AssetID: up.ID, SHA256: up.SHA256}}
+	cleanRun := f.createAndApproveV2(cleanSpec, Budget{MaxTrials: 1, TimeoutSeconds: 300})
+	code, b = f.do("POST", "/api/worker/claim", map[string]any{"worker_id": "wsl-open", "mode": "demo"}, testOpenSourceToken)
+	if code != 200 {
+		t.Fatalf("wsl claim clean run: %d %s", code, b)
+	}
+	var claimed struct {
+		Run        *Run   `json:"run"`
+		LeaseID    string `json:"lease_id"`
+		LeaseToken string `json:"lease_token"`
+	}
+	_ = json.Unmarshal(b, &claimed)
+	if claimed.Run == nil || claimed.Run.ID != cleanRun.ID {
+		t.Fatalf("expected clean run %s, got %s", cleanRun.ID, b)
+	}
+
+	// Mismatched expected SHA-256 query rejected with 409.
+	reqWrongSHA, _ := http.NewRequest("GET", f.server.URL+"/api/worker/runs/"+cleanRun.ID+"/upstream/"+up.ID+"?sha256="+strings.Repeat("0", 64), nil)
+	reqWrongSHA.Header.Set("Authorization", "Bearer "+testOpenSourceToken)
+	reqWrongSHA.Header.Set("X-Worker-Id", "wsl-open")
+	reqWrongSHA.Header.Set("X-Lease-Id", claimed.LeaseID)
+	reqWrongSHA.Header.Set("X-Lease-Token", claimed.LeaseToken)
+	resp, err := http.DefaultClient.Do(reqWrongSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 409 {
+		t.Fatalf("wrong expected sha256 got %d want 409", resp.StatusCode)
+	}
+
+	// Valid upstream download returns X-Asset-Id + X-Content-SHA256.
+	reqOK, _ := http.NewRequest("GET", f.server.URL+"/api/worker/runs/"+cleanRun.ID+"/upstream/"+up.ID+"?sha256="+up.SHA256, nil)
+	reqOK.Header.Set("Authorization", "Bearer "+testOpenSourceToken)
+	reqOK.Header.Set("X-Worker-Id", "wsl-open")
+	reqOK.Header.Set("X-Lease-Id", claimed.LeaseID)
+	reqOK.Header.Set("X-Lease-Token", claimed.LeaseToken)
+	resp, err = http.DefaultClient.Do(reqOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || resp.Header.Get("X-Asset-Id") != up.ID || resp.Header.Get("X-Content-SHA256") != up.SHA256 || string(data) != "sparam-content-bytes" {
+		t.Fatalf("upstream verified download failed: %d headers=%v body=%q", resp.StatusCode, resp.Header, data)
+	}
+
+	// Artifact upload with tampered X-Content-SHA256 or Windows path filename rejected.
+	uploadWithHeader := func(filename, content, headerSHA string) int {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		p, _ := mw.CreateFormFile("file", filename)
+		_, _ = io.WriteString(p, content)
+		_ = mw.Close()
+		req, _ := http.NewRequest("POST", f.server.URL+"/api/worker/runs/"+cleanRun.ID+"/artifacts", &buf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("Authorization", "Bearer "+testOpenSourceToken)
+		req.Header.Set("X-Worker-Id", "wsl-open")
+		req.Header.Set("X-Lease-Id", claimed.LeaseID)
+		req.Header.Set("X-Lease-Token", claimed.LeaseToken)
+		if headerSHA != "" {
+			req.Header.Set("X-Content-SHA256", headerSHA)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res.StatusCode
+	}
+	if code := uploadWithHeader(`C:\temp\out.sparam`, "abc", ""); code != 400 {
+		t.Fatalf("Windows path upload filename got %d want 400", code)
+	}
+	if code := uploadWithHeader("out.sparam", "abc", strings.Repeat("f", 64)); code != 400 {
+		t.Fatalf("tampered X-Content-SHA256 upload got %d want 400", code)
+	}
+	goodSum := sha256.Sum256([]byte("abc"))
+	if code := uploadWithHeader("out.sparam", "abc", hex.EncodeToString(goodSum[:])); code != 201 {
+		t.Fatalf("valid X-Content-SHA256 upload got %d want 201", code)
+	}
+
+	// On-disk tampering of stored asset is detected before serving to worker.
+	assetFile := filepath.Join(f.api.Config.DataDir, "assets", up.ID)
+	if err := os.WriteFile(assetFile, []byte("corrupted-on-disk"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = http.DefaultClient.Do(reqOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 409 {
+		t.Fatalf("corrupted on-disk asset got %d want 409", resp.StatusCode)
+	}
+}
+
+func TestContractDigestMatchesSingleSourceFile(t *testing.T) {
+	raw, err := os.ReadFile("../../../../packages/contracts/pdk-guardrails.v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	normalized := bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
+	sum := sha256.Sum256(normalized)
+	want := hex.EncodeToString(sum[:])
+	if got := ContractDigest(); got != want || !digestPattern.MatchString(got) {
+		t.Fatalf("ContractDigest mismatch: got %q want %q", got, want)
+	}
+}
