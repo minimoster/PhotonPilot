@@ -1213,9 +1213,9 @@ class PairingContractAndStatsTest(unittest.TestCase):
                 sweep_spec["max_trials"] = 2
                 rp = build_pairing_contract(sweep_spec)["reference_planes"]
                 self.assertNotIn("port_x_um", rp)
-                self.assertAlmostEqual(rp["trial_planes_um"]["c32:nominal"]["mmi_length_um"], 32.5, places=9)
-                self.assertAlmostEqual(rp["trial_planes_um"]["c24:nominal"]["mmi_length_um"], 24.0, places=9)
-                self.assertAlmostEqual(rp["trial_planes_um"]["c24:nominal"]["port_x_um"]["p1"], expected_c2_p1, places=9)
+                self.assertAlmostEqual(rp["trial_planes_um"]["c32"]["nominal"]["mmi_length_um"], 32.5, places=9)
+                self.assertAlmostEqual(rp["trial_planes_um"]["c24"]["nominal"]["mmi_length_um"], 24.0, places=9)
+                self.assertAlmostEqual(rp["trial_planes_um"]["c24"]["nominal"]["port_x_um"]["p1"], expected_c2_p1, places=9)
 
     def test_r2_m6_allow_case_rejections_handles_missing_upstream_role_or_asset_id(self):
         try:
@@ -1253,3 +1253,150 @@ class PairingContractAndStatsTest(unittest.TestCase):
                 by_m = {(r["device_pack"], r["stack_id"], r["metric"]): r for r in report["summary"]["by_pack_stack_metric"]}
                 self.assertEqual(by_m[("strip_waveguide", "soi_220nm", "neff")]["rejection_rate"], 0.0)
                 self.assertEqual(by_m[("interconnect_circuit", "soi_220nm", "insertion_loss_db")]["rejection_rate"], 1.0)
+
+    def test_r3_h1_native_ona_rejects_tm1_and_irrelevant_attributes_without_fallback(self):
+        from photonpilot_worker.engines import InterconnectSolverAdapter, write_sparam
+        from test_v261_native_regressions import _make_api
+
+        wls = (1545.0, 1547.5, 1550.0, 1552.5, 1555.0)
+        sp = self.root / "r3_h1.sparam"
+        write_sparam(
+            sp,
+            [
+                {
+                    "candidate_id": "baseline",
+                    "corner_id": "nominal",
+                    "wavelength_nm": wl,
+                    "port_in": "p1",
+                    "outputs": {"p1": [0.01, 0.0], "p2": [0.68, 0.0], "p3": [0.68, 0.0]},
+                }
+                for wl in wls
+            ],
+            ports=["p1", "p2", "p3"],
+        )
+        sp_sha = sha256(sp.read_bytes()).hexdigest()
+        nat_spec = case_spec(next(c for c in SUITE if c.name == "circuit"), licensed=True)
+        nat_spec["upstream_artifacts"] = [dict(role="sparam_compact_model", asset_id="mmi_1x2_mode_eme", sha256=sp_sha)]
+
+        for tag, bad_tr, err_pat in (
+            (
+                "tm1_attr",
+                {
+                    "wavelength_nm": list(wls),
+                    "TM1 transmission": [0.95 + 0j] * len(wls),
+                    "Lumerical_dataset": {"attributes": ["TM1 transmission"]},
+                },
+                "non-TE0|TM1",
+            ),
+            (
+                "irrelevant_attr",
+                {
+                    "wavelength_nm": list(wls),
+                    "irrelevant": [0.95 + 0j] * len(wls),
+                    "Lumerical_dataset": {"attributes": ["irrelevant"]},
+                },
+                "missing verified TE0/TE transmission",
+            ),
+        ):
+            with self.subTest(case=tag), self.assertRaisesRegex(ValueError, err_pat):
+                InterconnectSolverAdapter(api=_make_api(icp_tr=bad_tr)).run(
+                    nat_spec, work_dir=self.root / f"r3_h1_{tag}", upstream_files={"mmi_1x2_mode_eme": sp}
+                )
+
+    def test_r3_h2_require_open_source_rejects_candidate_commercial_markers(self):
+        try:
+            deps()
+        except DependencyMissing:
+            self.skipTest("requires physics extras")
+
+        ref_spec = waveguide()
+        ref = offline_run(ref_spec)
+        cand_spec = deepcopy(ref_spec)
+        cand_spec.update(fidelity_tier=L1, solver_backend="l1_scipy_fdms", max_cost_units=10)
+        cand = offline_run(cand_spec)
+
+        # Clean open-source compare passes.
+        ok = compare(cand, ref, OFFLINE, require_open_source=True)
+        self.assertIs(ok["commercial_dependency"], False)
+
+        # 1) Candidate commercial_dependency=True must fail.
+        c1 = deepcopy(cand)
+        c1["commercial_dependency"] = True
+        with self.assertRaisesRegex(ValueError, "commercial_dependency"):
+            compare(c1, ref, OFFLINE, require_open_source=True)
+
+        # 2) Candidate reference_source=licensed_lumerical_l2 must fail.
+        c2 = deepcopy(cand)
+        c2["reference_source"] = LICENSED
+        with self.assertRaisesRegex(ValueError, "reference_source|licensed_lumerical_l2"):
+            compare(c2, ref, OFFLINE, require_open_source=True)
+
+        # 3) Candidate result.solver_adapter=mode_fde_lumerical (even re-signed) must fail.
+        c3 = deepcopy(cand)
+        c3["result"]["solver_adapter"] = "mode_fde_lumerical"
+        attach_evidence_v2(c3["spec"], c3["result"])
+        with self.assertRaisesRegex(ValueError, "solver_adapter|lumerical"):
+            compare(c3, ref, OFFLINE, require_open_source=True)
+
+    def test_r3_m3_colon_candidate_and_corner_ids_do_not_collide_in_trial_planes(self):
+        mmi_case = next(c for c in SUITE if c.name == "mmi_1x2_fdtd")
+        spec = case_spec(mmi_case, mesh=2)
+        spec["candidates"] = [
+            {"id": "a", "values": {"mmi_length": 32.5}},
+            {"id": "a:b", "values": {"mmi_length": 24.0}},
+        ]
+        spec["corners"] = [
+            {"id": "nominal", "offsets": {}},
+            {"id": "b:nominal", "offsets": {"mmi_length": 0.5}},
+        ]
+        spec["max_trials"] = 4
+        spec["max_cost_units"] = 4
+
+        rec = offline_run(spec)
+        tp = rec["pairing_contract"]["reference_planes"]["trial_planes_um"]
+        self.assertEqual(set(tp.keys()), {"a", "a:b"})
+        self.assertEqual(set(tp["a"].keys()), {"nominal", "b:nominal"})
+        self.assertEqual(set(tp["a:b"].keys()), {"nominal", "b:nominal"})
+        # (a, b:nominal) has mmi_length=33.0 -> p1 at -18.5 um; (a:b, nominal) has mmi_length=24.0 -> p1 at -14.0 um.
+        self.assertAlmostEqual(tp["a"]["b:nominal"]["mmi_length_um"], 33.0, places=9)
+        self.assertAlmostEqual(tp["a"]["b:nominal"]["port_x_um"]["p1"], -18.5, places=9)
+        self.assertAlmostEqual(tp["a:b"]["nominal"]["mmi_length_um"], 24.0, places=9)
+        self.assertAlmostEqual(tp["a:b"]["nominal"]["port_x_um"]["p1"], -14.0, places=9)
+        # measurements() validates the full 4-trial plane set cleanly.
+        vals, _ = measurements(rec, "L0_analytic")
+        self.assertEqual(len(vals), 4)
+
+    def test_r3_m4_allow_case_rejections_handles_non_dict_spec_and_missing_result(self):
+        try:
+            deps()
+        except DependencyMissing:
+            self.skipTest("requires physics extras")
+
+        folder = self.root / "r3_m4"
+        run_suite(folder)
+        ref_path = folder / "reference.json"
+        base_archive = json.loads(ref_path.read_text(encoding="utf-8"))
+        good_wg = base_archive["cases"]["waveguide"]
+
+        for tag, bad_case in (
+            ("spec_list", {"spec": [1], "result": {}, "elapsed_s": 0.1}),
+            ("missing_result", {"spec": deepcopy(good_wg["spec"]), "elapsed_s": 0.1}),
+        ):
+            with self.subTest(case=tag):
+                arch = deepcopy(base_archive)
+                arch["cases"] = {"waveguide": deepcopy(good_wg), "bad_case": bad_case}
+                p = folder / f"{tag}.json"
+                p.write_text(json.dumps(arch), encoding="utf-8")
+
+                # Strict default mode fails closed with ValueError (no AttributeError/KeyError).
+                with self.assertRaisesRegex(ValueError, "spec|result"):
+                    paired_report(p)
+
+                # Partial rejection mode keeps valid waveguide stats and records malformed case as rejected.
+                report = paired_report(p, allow_case_rejections=True)
+                self.assertIn("waveguide", report["pairs"])
+                self.assertIn("bad_case", report["rejected_cases"])
+                self.assertEqual(report["summary"]["overall"]["paired_cases"], 1)
+                self.assertEqual(report["summary"]["overall"]["rejected_cases"], 1)
+                by_m = {(r["device_pack"], r["stack_id"], r["metric"]): r for r in report["summary"]["by_pack_stack_metric"]}
+                self.assertEqual(by_m[("strip_waveguide", "soi_220nm", "neff")]["count"], 1)

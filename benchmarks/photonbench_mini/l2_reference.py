@@ -605,8 +605,19 @@ def _verified_values(spec, result, row, contract=None):
     return {**raw, **derived}
 
 
-def measurements(record, tier, *, upstream_files=None):
-    spec, result = record["spec"], record["result"]
+def measurements(record, tier, *, upstream_files=None, require_open_source=False):
+    if not isinstance(record, dict):
+        raise ValueError("Case record must be a dict")
+    spec = record.get("spec")
+    result = record.get("result")
+    if not isinstance(spec, dict):
+        raise ValueError("Case record missing valid spec object")
+    if not isinstance(result, dict):
+        raise ValueError("Case record missing valid result object")
+    if require_open_source:
+        _check_no_commercial_markers(record, "Open-source record")
+        _check_no_commercial_markers(spec, "Open-source spec")
+        _check_no_commercial_markers(result, "Open-source result")
     engine, actual, backend = checked_spec(spec)
     if actual != tier or result.get("backend_id") != backend or result.get("fidelity_tier") != actual:
         raise ValueError("Reference tier or backend does not match the recorded solve")
@@ -615,7 +626,11 @@ def measurements(record, tier, *, upstream_files=None):
         raise ValueError("physically_invalid records cannot supply calibration evidence")
     if not isinstance(result.get("solver_adapter"), str) or not result["solver_adapter"].strip():
         raise ValueError("Missing solver_adapter")
+    if "elapsed_s" not in record:
+        raise ValueError("Case record missing elapsed_s")
     elapsed, cost = record["elapsed_s"], record.get("actual_cost")
+    if cost is not None and (not isinstance(cost, dict) or "amount" not in cost or "unit" not in cost):
+        raise ValueError("Invalid actual_cost")
     for value in [elapsed] + ([] if cost is None else [cost["amount"]]):
         if type(value) not in (int, float) or not isfinite(value) or value < 0:
             raise ValueError("Invalid time or cost")
@@ -624,6 +639,17 @@ def measurements(record, tier, *, upstream_files=None):
     contract = build_pairing_contract(spec, result, upstream_files=upstream_files)
     if "pairing_contract" in record and record["pairing_contract"] is not None:
         validate_pairing_contract(record["pairing_contract"], contract)
+    trial_planes = (contract.get("reference_planes") or {}).get("trial_planes_um")
+    if isinstance(trial_planes, dict):
+        plane_keys = {
+            (cid, kid)
+            for cid, corners_map in trial_planes.items()
+            if isinstance(corners_map, dict)
+            for kid in corners_map
+        }
+        result_keys = {(row["candidate_id"], row["corner_id"]) for row in result["candidate_results"]}
+        if plane_keys != result_keys:
+            raise ValueError("Reference plane trial set does not match candidate_results trial set")
     expected_numerical = extract_numerical_settings(spec, result)
     numerical = _validate_numerical_settings(record, expected_numerical)
     out = {}
@@ -646,6 +672,8 @@ def measurements(record, tier, *, upstream_files=None):
 
 
 def reference_measurements(record, source, *, upstream_files=None, require_open_source=False):
+    if not isinstance(record, dict) or not isinstance(record.get("spec"), dict) or not isinstance(record.get("result"), dict):
+        raise ValueError("Reference record missing valid spec or result object")
     if source == LICENSED:
         if require_open_source:
             raise ValueError("Pure open-source chain cannot consume licensed Lumerical references")
@@ -757,8 +785,19 @@ def _verify_declared_upstream_noncommercial(spec, upstream_files, *, require_fil
 
 def compare(candidate, reference, source, *, upstream_files=None, require_open_source=False):
     cal_meta = calibration_metadata(source)
-    if require_open_source and source != OFFLINE:
-        raise ValueError("Pure open-source chain cannot consume licensed Lumerical references")
+    if not isinstance(candidate, dict) or not isinstance(candidate.get("spec"), dict):
+        raise ValueError("Candidate record missing valid spec object")
+    if not isinstance(reference, dict) or not isinstance(reference.get("spec"), dict):
+        raise ValueError("Reference record missing valid spec object")
+    if require_open_source:
+        if source != OFFLINE:
+            raise ValueError("Pure open-source chain cannot consume licensed Lumerical references")
+        _check_no_commercial_markers(candidate, "Open-source candidate record")
+        _check_no_commercial_markers(candidate.get("spec"), "Open-source candidate spec")
+        _check_no_commercial_markers(candidate.get("result"), "Open-source candidate result")
+        _check_no_commercial_markers(reference, "Open-source reference record")
+        _check_no_commercial_markers(reference.get("spec"), "Open-source reference spec")
+        _check_no_commercial_markers(reference.get("result"), "Open-source reference result")
     if source == OFFLINE and (require_open_source or upstream_files is not None):
         _verify_declared_upstream_noncommercial(
             reference["spec"], upstream_files, require_files=require_open_source
@@ -780,7 +819,9 @@ def compare(candidate, reference, source, *, upstream_files=None, require_open_s
     ref, right = reference_measurements(
         reference, source, upstream_files=upstream_files, require_open_source=require_open_source
     )
-    proxy, left = measurements(candidate, L1, upstream_files=upstream_files)
+    proxy, left = measurements(
+        candidate, L1, upstream_files=upstream_files, require_open_source=require_open_source
+    )
     rows = []
     for cid, kid in sorted(ref):
         for name, expected in sorted(ref[cid, kid].items()):
@@ -817,11 +858,13 @@ def _expected_metrics_for_case(spec):
     if not isinstance(spec, dict):
         return []
     metrics = []
-    for goal in spec.get("goals_v2") or ():
-        if isinstance(goal, dict):
-            m = goal.get("metric")
-            if isinstance(m, str) and m.strip() and m not in metrics:
-                metrics.append(m)
+    goals = spec.get("goals_v2")
+    if isinstance(goals, list):
+        for goal in goals:
+            if isinstance(goal, dict):
+                m = goal.get("metric")
+                if isinstance(m, str) and m.strip() and m not in metrics:
+                    metrics.append(m)
     if spec.get("device_pack") == "mmi_splitter":
         for extra in ("modal_total_transmission_min", "modal_excess_loss_max_db"):
             if extra not in metrics:
@@ -1027,8 +1070,8 @@ def paired_report(path, *, backends=None, allow_case_rejections=False, require_o
     rejected_cases = {}
     for name, ref in sorted(cases.items()):
         try:
-            if not isinstance(ref, dict) or not isinstance(ref.get("spec"), dict):
-                raise ValueError("Case record missing valid spec object")
+            if not isinstance(ref, dict) or not isinstance(ref.get("spec"), dict) or not isinstance(ref.get("result"), dict):
+                raise ValueError("Case record missing valid spec or result object")
             spec = deepcopy(ref["spec"])
             files = {}
             declared_upstream = spec.get("upstream_artifacts")
@@ -1067,11 +1110,15 @@ def paired_report(path, *, backends=None, allow_case_rejections=False, require_o
         except (ValueError, OSError) as exc:
             if not allow_case_rejections:
                 raise
-            ref_spec = ref.get("spec") if isinstance(ref, dict) else {}
-            src_obj = (ref_spec or {}).get("project_source") or {}
+            raw_spec = ref.get("spec") if isinstance(ref, dict) else None
+            ref_spec = raw_spec if isinstance(raw_spec, dict) else {}
+            raw_src = ref_spec.get("project_source")
+            src_obj = raw_src if isinstance(raw_src, dict) else {}
+            pack = ref_spec.get("device_pack")
+            stack = src_obj.get("stack_id")
             rejected_cases[name] = dict(
-                device_pack=(ref_spec or {}).get("device_pack") or "unknown",
-                stack_id=src_obj.get("stack_id") or "soi_220nm",
+                device_pack=pack if isinstance(pack, str) and pack.strip() else "unknown",
+                stack_id=stack if isinstance(stack, str) and stack.strip() else "soi_220nm",
                 metrics=_expected_metrics_for_case(ref_spec),
                 reason=f"{type(exc).__name__}: {exc}" if isinstance(exc, OSError) else str(exc),
             )

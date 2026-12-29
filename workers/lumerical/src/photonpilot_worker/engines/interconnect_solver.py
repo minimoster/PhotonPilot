@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import cmath
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -732,9 +733,6 @@ def _dataset_attr(res: Any, *preferred: str) -> Any:
     for key in preferred:
         if key in res:
             return res[key]
-    attrs = (res.get("Lumerical_dataset") or {}).get("attributes") or []
-    if attrs and attrs[0] in res:
-        return res[attrs[0]]
     return None
 
 
@@ -790,9 +788,17 @@ def _extract_native_interconnect(
         if raw_gd is not None:
             gd_ps = abs(raw_gd) * 1e12 if abs(raw_gd) < 1e-6 else abs(raw_gd)
 
+    if isinstance(tr, dict):
+        # Fail closed if ONA dataset declares a conflicting non-TE0 mode attribute (e.g. TM1 transmission).
+        declared_attrs = (tr.get("Lumerical_dataset") or {}).get("attributes") or ()
+        for attr_name in (*declared_attrs, *(k for k in tr if isinstance(k, str) and "transmission" in k.lower())):
+            if isinstance(attr_name, str) and re.search(r"(?<![A-Za-z0-9])(TM\d*|TE[1-9]\d*)(?![A-Za-z0-9])", attr_name, re.I):
+                raise ValueError(
+                    f"INTERCONNECT ONA returned unsupported non-TE0 mode attribute '{attr_name}'; expected fundamental TE0 transmission"
+                )
     tr_arr = _dataset_attr(tr, "transmission", "TE0 transmission", "TE transmission")
     if tr_arr is None:
-        raise ValueError("Incomplete INTERCONNECT ONA transmission evidence")
+        raise ValueError("Incomplete INTERCONNECT ONA transmission evidence: missing verified TE0/TE transmission attribute")
     arr = tr_arr.ravel().tolist() if hasattr(tr_arr, "ravel") else (tr_arr.tolist() if hasattr(tr_arr, "tolist") else list(tr_arr))
     if len(arr) != len(wavelengths_nm):
         raise ValueError(f"INTERCONNECT ONA transmission length mismatch ({len(arr)} != {len(wavelengths_nm)})")

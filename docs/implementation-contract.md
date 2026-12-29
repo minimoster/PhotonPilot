@@ -409,7 +409,7 @@ un-deembedded `reference_planes_um`. For parameterized MMI cases (`fdtd`,
 `mode_varfdtd`, `mode_eme`), `reference_planes` normalizes candidate units to
 `µm` and records both body-relative offsets (`2.0 µm` for FDTD, `2.3 µm` left /
 `2.0 µm` right expansion monitors for varFDTD, `4.0 µm` group boundaries for
-EME) and per-trial coordinates (`trial_planes_um`) without fabricating
+EME) and two-level nested per-trial coordinates (`trial_planes_um[candidate_id][corner_id]`) without fabricating
 de-embedding; cross-plane pairing is rejected. For `mmi_2x2` (`fdtd` / `mode_eme`), ports (`p1`/`p2`
 left, `p3`/`p4` right), `p1` fundamental TE0 excitation, `p3`/`p4` signal ports,
 and `IL_max_db` / `modal_excess_loss_max_db` formulas are aligned across tiers;

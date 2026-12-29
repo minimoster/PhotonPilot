@@ -23,8 +23,8 @@ _VARFDTD_SOURCE_SHIFT_UM = 0.4
 _EME_TAPER_SPAN_UM = 4.0
 
 
-def _mmi_trial_lengths_um(spec: dict[str, Any], builder_id: str | None) -> dict[str, float]:
-    """Return unit-normalized MMI length in um for every (candidate_id, corner_id) trial."""
+def _mmi_trial_lengths_um(spec: dict[str, Any], builder_id: str | None) -> dict[str, dict[str, float]]:
+    """Return unit-normalized MMI length in um nested by {candidate_id: {corner_id: length_um}}."""
     default_um = 128.0 if builder_id == "mmi_2x2" else 32.5
     norm_spec = normalize_spec_for_execution(spec) if spec.get("parameters") else spec
     params = norm_spec.get("parameters") or ()
@@ -33,10 +33,11 @@ def _mmi_trial_lengths_um(spec: dict[str, Any], builder_id: str | None) -> dict[
     mmi_unit = mmi_param.get("unit", "um") if mmi_param else "um"
     candidates = norm_spec.get("candidates") or ()
     corners = norm_spec.get("corners") or ({"id": "nominal", "offsets": {}},)
-    out: dict[str, float] = {}
+    out: dict[str, dict[str, float]] = {}
     for cand in candidates:
         cid = str(cand.get("id", "baseline"))
         vals = cand.get("values") or {}
+        by_corner = out.setdefault(cid, {})
         for corner in corners:
             kid = str(corner.get("id", "nominal"))
             offsets = corner.get("offsets") or {}
@@ -45,9 +46,9 @@ def _mmi_trial_lengths_um(spec: dict[str, Any], builder_id: str | None) -> dict[
                 length_um = float(convert_unit(raw_val, mmi_unit, "um"))
             else:
                 length_um = default_um
-            out[f"{cid}:{kid}"] = round(length_um, 9)
+            by_corner[kid] = round(length_um, 9)
     if not out:
-        out["baseline:nominal"] = default_um
+        out["baseline"] = {"nominal": default_um}
     return out
 
 
@@ -65,7 +66,7 @@ def mmi_reference_planes(spec: dict[str, Any], engine: str | None = None) -> dic
             "deembedded_to_common_plane": False,
         }
     trial_lengths = _mmi_trial_lengths_um(spec, builder_id)
-    first_len_um = next(iter(trial_lengths.values()))
+    first_len_um = next(iter(next(iter(trial_lengths.values())).values()))
     sample_layout = _port_layout(ports, (first_len_um + 12.0) * 1e-6, builder_id, mmi_len=first_len_um * 1e-6)
     y_map = {pid: round(y_m * 1e6, 6) for pid, _x_m, y_m, _side in sample_layout}
     offsets_um: dict[str, float] = {}
@@ -85,30 +86,35 @@ def mmi_reference_planes(spec: dict[str, Any], engine: str | None = None) -> dic
             offsets_um[pid] = _FDTD_PORT_OFFSET_UM
         definition = "fdtd_access_waveguide_ports"
 
-    trial_planes_um: dict[str, dict[str, Any]] = {}
-    for tkey, length_um in trial_lengths.items():
-        half_len_um = 0.5 * length_um
-        layout = _port_layout(ports, (length_um + 12.0) * 1e-6, builder_id, mmi_len=length_um * 1e-6)
-        x_map: dict[str, float] = {}
-        t_entry: dict[str, Any] = {"mmi_length_um": round(length_um, 6)}
-        if eng == "mode_eme":
-            for pid, _x_m, _y_m, side in layout:
-                x_map[pid] = round((-half_len_um - _EME_TAPER_SPAN_UM) if side == "left" else (half_len_um + _EME_TAPER_SPAN_UM), 6)
-        elif eng == "mode_varfdtd":
-            in_x_um = layout[0][1] * 1e6
-            t_entry["source_x_um"] = round(in_x_um + _VARFDTD_SOURCE_SHIFT_UM, 6)
-            for pid, x_m, _y_m, side in layout:
-                mx_um = (x_m * 1e6 - _VARFDTD_LEFT_MONITOR_SHIFT_UM) if side == "left" else (x_m * 1e6)
-                x_map[pid] = round(mx_um, 6)
-        else:
-            for pid, x_m, _y_m, _side in layout:
-                x_map[pid] = round(x_m * 1e6, 6)
-        t_entry["port_x_um"] = x_map
-        trial_planes_um[tkey] = t_entry
+    trial_planes_um: dict[str, dict[str, dict[str, Any]]] = {}
+    all_entries: list[dict[str, Any]] = []
+    for cid, corners_map in trial_lengths.items():
+        c_entries: dict[str, dict[str, Any]] = {}
+        for kid, length_um in corners_map.items():
+            half_len_um = 0.5 * length_um
+            layout = _port_layout(ports, (length_um + 12.0) * 1e-6, builder_id, mmi_len=length_um * 1e-6)
+            x_map: dict[str, float] = {}
+            t_entry: dict[str, Any] = {"mmi_length_um": round(length_um, 6)}
+            if eng == "mode_eme":
+                for pid, _x_m, _y_m, side in layout:
+                    x_map[pid] = round((-half_len_um - _EME_TAPER_SPAN_UM) if side == "left" else (half_len_um + _EME_TAPER_SPAN_UM), 6)
+            elif eng == "mode_varfdtd":
+                in_x_um = layout[0][1] * 1e6
+                t_entry["source_x_um"] = round(in_x_um + _VARFDTD_SOURCE_SHIFT_UM, 6)
+                for pid, x_m, _y_m, side in layout:
+                    mx_um = (x_m * 1e6 - _VARFDTD_LEFT_MONITOR_SHIFT_UM) if side == "left" else (x_m * 1e6)
+                    x_map[pid] = round(mx_um, 6)
+            else:
+                for pid, x_m, _y_m, _side in layout:
+                    x_map[pid] = round(x_m * 1e6, 6)
+            t_entry["port_x_um"] = x_map
+            c_entries[kid] = t_entry
+            all_entries.append(t_entry)
+        trial_planes_um[cid] = c_entries
 
-    unique_lengths = {entry["mmi_length_um"] for entry in trial_planes_um.values()}
+    unique_lengths = {entry["mmi_length_um"] for entry in all_entries}
     if len(unique_lengths) == 1:
-        sole = next(iter(trial_planes_um.values()))
+        sole = all_entries[0]
         extra["port_x_um"] = dict(sole["port_x_um"])
         if "source_x_um" in sole:
             extra["source_x_um"] = sole["source_x_um"]
@@ -183,7 +189,7 @@ def _configure_broadband_globals(app: Any, wl: dict[str, Any]) -> None:
 
 def _mmi_nominal_length(spec: dict[str, Any], builder_id: str | None) -> float:
     lengths = _mmi_trial_lengths_um(spec, builder_id)
-    return next(iter(lengths.values())) * 1e-6
+    return next(iter(next(iter(lengths.values())).values())) * 1e-6
 
 
 def _setup_solver_region(
