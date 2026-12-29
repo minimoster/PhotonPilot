@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 import math
+import re
 from pathlib import Path
 from time import monotonic
 
@@ -223,6 +224,10 @@ def violation(spec):
         backend_key(spec)
     except UnsupportedBackend as exc:
         return str(exc)
+    if "fidelity_tier" in spec:
+        from .solvers.base import TIERS
+        if spec["max_trials"] * TIERS[spec["fidelity_tier"]] > spec["max_cost_units"]:
+            return "Insufficient max_cost_units"
     if limits["min_wavelength_nm"] > limits["max_wavelength_nm"]:
         return "PDK band"
     band = spec.get("wavelength_nm")
@@ -281,7 +286,8 @@ def preflight_guardrails(spec):
     start = monotonic()
     try:
         validator = Draft202012Validator(contract("experiment.v2.schema.json"))
-        if not validator.is_valid(spec):
+        if not validator.is_valid(spec) or ("solver_backend" in spec and not re.fullmatch(
+                validator.schema["properties"]["solver_backend"]["pattern"], spec["solver_backend"])):
             raise ValueError("Invalid schema")
         json.dumps(spec, allow_nan=False)
         band = spec.get("wavelength_nm")

@@ -111,6 +111,10 @@ def format_sparam(
         f"# max_column_power: {max_col_power:.9f}",
     ]
 
+    for key in ("backend_id", "fidelity_tier"):
+        if meta.get(key):
+            lines.append(f"# {key}: {meta[key]}")
+
     # Emit blocks for all available (port_in, port_out) pairs in canonical port order.
     present_inputs = [p for p in port_order if any(k[0] == p for k in by_in_wl)]
     for p_in in present_inputs:

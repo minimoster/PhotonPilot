@@ -78,6 +78,7 @@ def _solve_2d_fvm_demo(
     stack_id: str,
     dn_dt_override: float | None = None,
     ambient_k: float = AMBIENT_K,
+    thermal_margin_um: float = 0.0,
 ) -> dict[str, Any]:
     """Deterministic 2D cell-centred FVM steady-state thermal solve (NumPy direct or pure-Python SOR fallback).
 
@@ -105,7 +106,7 @@ def _solve_2d_fvm_demo(
     eff_heater_w = min(heater_width_um, waveguide_width_um + 1.2) if is_doped else heater_width_um
     dn_dt = float(dn_dt_override) if dn_dt_override is not None else DN_DT_BY_STACK.get(stack_id, DN_DT_BY_STACK["custom"])
 
-    margin = THERMAL["demo_margin_um"] + trench_width_um
+    margin = max(THERMAL["demo_margin_um"], thermal_margin_um) + trench_width_um
     if eff_heater_w / 2 > min(margin, pitch_um - waveguide_width_um / 2):
         raise ValueError("heater_width_um extends outside the domain or into the adjacent waveguide")
     clearance = max(0.5 * waveguide_width_um, 0.5 * eff_heater_w) + 0.45
@@ -497,6 +498,7 @@ class HeatSolverAdapter(RegisteredAdapter):
 
         def offline(use_l1: bool):
             trial_outputs = []
+            margin = spec.get("solver_settings", {}).get("thermal_margin_um", 0.0)
             if use_l1:
                 from ..solvers.l1_fdms import thermal as l1_thermal
                 solver_adapter = "l1-fdms-tmm"
@@ -529,6 +531,7 @@ class HeatSolverAdapter(RegisteredAdapter):
                             heater_power_mw=power_mw,
                             dn_dt=float(stack["dn_dt"]),
                             return_field=True,
+                            thermal_margin_um=margin,
                         )
                     )
                     data["crosstalk_pct"] = 100.0 * data["crosstalk_ratio"]
@@ -549,6 +552,7 @@ class HeatSolverAdapter(RegisteredAdapter):
                         builder_id=builder_id,
                         stack_id=stack_id,
                         dn_dt_override=float(stack["dn_dt"]),
+                        thermal_margin_um=margin,
                     )
                 trial_outputs.append((cid, kid, data))
             return trial_outputs, solver_adapter, assumptions
@@ -681,6 +685,7 @@ class HeatSolverAdapter(RegisteredAdapter):
                     "orientation": "2D_y_normal_cross_section",
                     "length_unit": "m",
                     "temperature_unit": "K",
+                    "domain_ok": all_domain_ok,
                     "fixed_drive_mw": float(mdata["heater_power_mw"]),
                     "candidate_id": mcid,
                     "corner_id": mkid,

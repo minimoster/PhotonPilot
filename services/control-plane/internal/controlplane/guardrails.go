@@ -203,6 +203,11 @@ func resolveBackend(s Spec) (BackendID, error) {
 	if s.ProjectSource != nil && s.ProjectSource.StackID != "" {
 		stack = s.ProjectSource.StackID
 	}
+	if !member(s.Engine, engines...) || !member(s.ExecutionMode, "demo", "lumerical") ||
+		(s.FidelityTier != "" && tierCost(s.FidelityTier) == 0) ||
+		!member(stack, "soi_220nm", "sin_400nm", "custom") {
+		return "", fmt.Errorf("SCHEMA_ERROR: invalid engine, execution_mode, fidelity_tier or stack_id")
+	}
 	tier := effectiveTier(s)
 	var found BackendID
 	for id, cap := range pdk.Backends {

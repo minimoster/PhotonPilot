@@ -2,13 +2,16 @@
 from copy import deepcopy
 from hashlib import sha256
 import json
+import re
 from math import isfinite, log10
 from pathlib import Path
 from time import perf_counter
 
+from photonpilot_worker.device_packs import ports_for_pack
+from photonpilot_worker.engines.passive_common import _compute_spectral_metrics, wavelength_grid
 from photonpilot_worker.cli import MAX_FILE, no_constant
 from photonpilot_worker.guardrails import THERMAL, backend_key, normalize_spec_for_execution, preflight_guardrails
-from photonpilot_worker.physics_gates_v2 import attach_evidence_v2, tier_cost
+from photonpilot_worker.physics_gates_v2 import attach_evidence_v2, is_finite, tier_cost, verify_execution_evidence
 from photonpilot_worker.solvers import select
 
 OFFLINE = "offline_reference"
@@ -31,12 +34,99 @@ def checked_spec(spec):
     return backend_key(spec)
 
 
+def _samples(spec, result, key):
+    samples = sorted((s for s in (result.get("s_matrix") or [])
+                      if (s["candidate_id"], s["corner_id"]) == key), key=lambda s: s["wavelength_nm"])
+    grid = wavelength_grid(spec)
+    if len(samples) != len(grid) or any(
+        s["port_in"] != "p1" or abs(s["wavelength_nm"] - wl) > 1e-7 for s, wl in zip(samples, grid)
+    ):
+        raise ValueError("Reference needs a complete matched P1 modal grid")
+    return samples
+
+
+def _mmi_values(spec, samples):
+    builder = spec["project_source"].get("builder_id")
+    ports = ports_for_pack("mmi_splitter", builder, spec.get("port_mappings"))
+    if len(set(ports)) != len(ports) or set(ports) not in ({"p1", "p2", "p3"}, {"p1", "p2", "p3", "p4"}):
+        raise ValueError("Ambiguous MMI port mapping")
+    if any(set(s["outputs"]) != set(ports) for s in samples):
+        raise ValueError("MMI outputs do not match the approved port mapping")
+    pair = ("p3", "p4") if len(ports) == 4 else ("p2", "p3")
+    if builder in ("mmi_1x2", "mmi_2x2") and (builder == "mmi_2x2") != (len(ports) == 4):
+        raise ValueError("MMI builder conflicts with port mapping")
+    spectrum = [(s["wavelength_nm"], s["outputs"]) for s in samples]
+    values = {}
+    for goal in spec["goals_v2"]:
+        if goal["metric"] != "IL_max_db" or goal.get("port_in", "p1") != "p1":
+            raise ValueError("Unsupported MMI calibration metric or excitation")
+        port = goal.get("port_out") or pair[0]
+        band = goal.get("band_nm")
+        if port not in pair or (band and not any(band[0] <= wl <= band[1] for wl, _ in spectrum)):
+            raise ValueError("Missing MMI output or sub-band evidence")
+        # Reuse the worker's exact half-even rounding for the requested port and band.
+        values["IL_max_db"] = _compute_spectral_metrics(
+            "mmi_splitter", list(ports), spectrum, builder_id=builder,
+            port_in="p1", port_out=port, band_nm=band)["IL_max_db"]
+    power = min(sum(x*x for port in pair for x in outputs[port]) for _, outputs in spectrum)
+    if power <= 0:
+        raise ValueError("Undefined MMI excess loss")
+    return values, dict(modal_total_transmission_min=power, modal_excess_loss_max_db=-10 * log10(power))
+
+
+def _verified_values(spec, result, row):
+    engine = spec["engine"]
+    key = row["candidate_id"], row["corner_id"]
+    metrics = row["metrics_map"]
+    derived = {}
+    tolerance = 5.1e-7
+    if engine in ("mode_fde", "heat") and spec["max_trials"] != 1:
+        raise ValueError("A single mode table or thermal summary cannot verify multiple trials")
+    if engine == "mode_fde":
+        modes = [mode for mode in result.get("mode_table") or []
+                 if isinstance(mode, dict) and mode.get("mode_index") == 1]
+        if len(modes) != 1 or not is_finite(modes[0].get("neff")):
+            raise ValueError("Missing or ambiguous fundamental mode evidence")
+        raw = {"neff": modes[0]["neff"]}
+    elif engine == "heat":
+        thermal = result.get("thermal_summary") or {}
+        peak = thermal.get("max_k")
+        if thermal.get("domain_ok") is not True or not is_finite(peak):
+            raise ValueError("Missing valid thermal extrema")
+        raw = {"max_t_heater_k": peak}
+        tolerance = 5.1e-5  # thermal_summary rounds to four decimal places
+        derived["peak_delta_t_k"] = peak - THERMAL["ambient_k"]
+    elif spec["device_pack"] == "mmi_splitter":
+        raw, derived = _mmi_values(spec, _samples(spec, result, key))
+    elif engine == "interconnect" and spec["project_source"].get("builder_id") == "thermo_optic_mzi_switch":
+        samples = _samples(spec, result, key)
+        native = spec["execution_mode"] == "lumerical"
+        outputs = ("p2",) if native else ("p3", "p4")
+        if any(not all(port in s["outputs"] for port in outputs) for s in samples):
+            raise ValueError("Missing circuit transmission evidence")
+        powers = [max(sum(x*x for x in s["outputs"][port]) for port in outputs) for s in samples]
+        power = max(powers) if native else min(powers)
+        raw = {"insertion_loss_db": -10 * log10(max(1e-12, power))}
+    else:
+        raise ValueError("No raw evidence verifier for this calibration case")
+    if any(goal["metric"] not in raw for goal in spec["goals_v2"]):
+        raise ValueError("No raw evidence verifier for goal")
+    for name, expected in raw.items():
+        if name not in metrics or abs(metrics[name] - expected) > tolerance:
+            raise ValueError(f"{name} inconsistent with raw evidence")
+    return {**raw, **derived}
+
+
 def measurements(record, tier):
     spec, result = record["spec"], record["result"]
     engine, actual, backend = checked_spec(spec)
-    verified = attach_evidence_v2(spec, deepcopy(result))
     if actual != tier or result.get("backend_id") != backend or result.get("fidelity_tier") != actual:
         raise ValueError("Reference tier or backend does not match the recorded solve")
+    verified = verify_execution_evidence(spec, result, source_sha256=record.get("source_sha256", ""))
+    if verified["physics_status"] == "physically_invalid" or result.get("physics_status") == "physically_invalid":
+        raise ValueError("physically_invalid records cannot supply calibration evidence")
+    if not isinstance(result.get("solver_adapter"), str) or not result["solver_adapter"].strip():
+        raise ValueError("Missing solver_adapter")
     elapsed, cost = record["elapsed_s"], record.get("actual_cost")
     for value in [elapsed] + ([] if cost is None else [cost["amount"]]):
         if type(value) not in (int, float) or not isfinite(value) or value < 0:
@@ -46,32 +136,9 @@ def measurements(record, tier):
     out = {}
     for row in result["candidate_results"]:
         key = row["candidate_id"], row["corner_id"]
-        metrics = row["metrics_map"]
-        values = {goal["metric"]: metrics[goal["metric"]] for goal in spec["goals_v2"]}
-        if engine == "mode_fde":
-            values["neff"] = metrics["neff"]
-        elif engine == "heat":
-            values["peak_delta_t_k"] = metrics["max_t_heater_k"] - THERMAL["ambient_k"]
-        elif spec["device_pack"] == "mmi_splitter":
-            # Use the same modal output pair on each wavelength. Never mix native T and modal S.
-            ports = ("p3", "p4") if spec["project_source"]["builder_id"] == "mmi_2x2" else ("p2", "p3")
-            samples = [s for s in result["s_matrix"] if (s["candidate_id"], s["corner_id"]) == key]
-            grid = spec["wavelength_nm"]
-            step = (grid["stop"] - grid["start"]) / max(grid["points"] - 1, 1)
-            if len(samples) != grid["points"] or any(
-                s["port_in"] != "p1" or abs(s["wavelength_nm"] - grid["start"] - i * step) > 1e-7
-                or not all(port in s["outputs"] for port in ports) for i, s in enumerate(samples)
-            ):
-                raise ValueError("MMI reference needs a complete matched P1 modal grid")
-            power = min(sum(x*x for port in ports for x in sample["outputs"][port]) for sample in samples)
-            values["modal_total_transmission_min"] = power
-            if power <= 0:
-                raise ValueError("Undefined MMI excess loss")
-            values["modal_excess_loss_max_db"] = -10 * log10(power)
-        if not all(isfinite(x) for x in values.values()):
-            raise ValueError("Non-finite physical metric")
-        out[key] = values
-    return out, dict(engine=engine, backend_id=backend, fidelity_tier=tier, elapsed_s=elapsed,
+        out[key] = _verified_values(spec, result, row)
+    return out, dict(engine=engine, solver_adapter=result["solver_adapter"], backend_id=backend,
+                     fidelity_tier=tier, elapsed_s=elapsed,
                      provenance=result["provenance"], validation_status=result["validation_status"],
                      physics_status=verified["physics_status"],
                      estimated_cost_units=tier_cost(tier) * spec["max_trials"], actual_cost=cost)
@@ -79,8 +146,18 @@ def measurements(record, tier):
 
 def reference_measurements(record, source):
     if source == LICENSED:
-        if record.get("mock_session", False) is not False:
+        if any(obj.get(flag, False) is not False for obj in (record, record["result"])
+               for flag in ("mock_session", "synthetic", "demo_only", "stub", "mock", "surrogate")):
             raise ValueError("A mock session cannot be a licensed reference")
+        result = record["result"]
+        expected = record["spec"]["engine"] + "_lumerical"
+        if result.get("solver_adapter") != expected:
+            raise ValueError("Licensed reference requires the engine's native solver_adapter")
+        declarations = [obj.get(field) for obj in (record, result, record["spec"])
+                        for field in ("summary", "assumptions", "model_assumptions", "provenance", "reference_source")]
+        if re.search(r"analytic|demo|surrogate|stub|mock|synthetic|simulated data|offline|l1_|scipy|open-numerical",
+                     json.dumps(declarations, ensure_ascii=False), re.I):
+            raise ValueError("Synthetic declaration contradicts licensed reference")
         return measurements(record, L2)
     if source != OFFLINE:
         raise ValueError("Unknown reference source")
@@ -118,7 +195,8 @@ def offline_run(spec, *, work_dir=None, upstream_files=None):
         options["upstream_files"] = upstream_files
     start = perf_counter()
     result = select(spec).run(normalize_spec_for_execution(spec), **options)
-    return dict(spec=spec, result=result, elapsed_s=perf_counter() - start)
+    elapsed = perf_counter() - start
+    return dict(spec=spec, result=attach_evidence_v2(spec, result), elapsed_s=elapsed)
 
 
 def paired_report(path, *, backends=None):

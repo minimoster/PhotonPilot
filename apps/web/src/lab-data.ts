@@ -1046,7 +1046,10 @@ export function validateSpecV2Draft(draft: SpecV2, original: SpecV2, budget: Bud
   if (draft.fidelity_tier) {
     const unitCost = TIER_COSTS[draft.fidelity_tier];
     estimatedCostUnits = trials * unitCost;
-    const costCap = draft.max_cost_units ?? budget.max_cost_units;
+    const costCap = draft.max_cost_units;
+    if (costCap !== undefined && budget.max_cost_units !== undefined && costCap > budget.max_cost_units) {
+      errors.push('计划成本上限超过本轮授权预算。');
+    }
     if (costCap !== undefined && estimatedCostUnits > costCap) {
       errors.push(`预计消耗 ${estimatedCostUnits} 成本单位（${trials} × ${unitCost}），超过成本上限 ${costCap}。`);
     }

@@ -317,3 +317,52 @@ func TestBackendContract(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDispatchSchemaAndBudget(t *testing.T) {
+	b := Budget{MaxTrials: 1, MaxCostUnits: 100}
+	for _, field := range []string{"engine", "execution_mode", "fidelity_tier", "stack_id", "solver_backend"} {
+		for _, value := range []any{nil, "", "BAD", "l0_analytic\n"} {
+			encoded, _ := json.Marshal(universalSpec())
+			var payload map[string]any
+			if err := json.Unmarshal(encoded, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if field == "stack_id" {
+				payload["project_source"].(map[string]any)[field] = value
+			} else {
+				payload[field] = value
+			}
+			raw, _ := json.Marshal(payload)
+			var decoded Spec
+			err := json.Unmarshal(raw, &decoded)
+			if err == nil {
+				err = ValidateSpecV2(decoded, b)
+			}
+			if err == nil || !strings.Contains(err.Error(), "SCHEMA_ERROR") {
+				t.Fatalf("%s=%q: %v", field, value, err)
+			}
+		}
+	}
+	s := universalSpec()
+	s.ProjectSource.StackID = ""
+	raw, _ := json.Marshal(s)
+	var implicit Spec
+	if err := json.Unmarshal(raw, &implicit); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateSpecV2(implicit, b); err != nil {
+		t.Fatal(err)
+	}
+	s.SolverBackend, s.FidelityTier = "l1_scipy_fdms", "L1_fast_physics"
+	if err := ValidateSpecV2(s, b); err == nil || !strings.Contains(err.Error(), "SCHEMA_ERROR") {
+		t.Fatal(err)
+	}
+	s.MaxCostUnits = 9
+	if err := ValidateSpecV2(s, b); err == nil || !strings.Contains(err.Error(), "GUARDRAIL_REJECTED") {
+		t.Fatal(err)
+	}
+	s.MaxCostUnits = 10
+	if err := ValidateSpecV2(s, b); err != nil {
+		t.Fatal(err)
+	}
+}

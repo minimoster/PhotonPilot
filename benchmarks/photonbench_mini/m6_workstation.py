@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Callable
 
 from photonpilot_worker.device_packs import get_pack
+from photonpilot_worker.engines import read_thermal_mat
 from photonpilot_worker.solvers.l1_fdms import DependencyMissing
 from .l2_reference import L2, LICENSED, OFFLINE, checked_spec, reference_measurements, offline_run
 
@@ -53,6 +54,8 @@ def case_spec(case, *, licensed=False, mesh=None):
                                comparator="gte" if case.metric == "neff" else "lte")])
     if case.engine != "heat":
         spec["wavelength_nm"] = dict(start=1545, stop=1555, points=5)
+    else:
+        spec["solver_settings"] = dict(thermal_margin_um=16)
     if mesh is not None:
         spec["solver_settings"] = dict(mesh_accuracy=mesh)
     return spec
@@ -132,11 +135,18 @@ def run_suite(output, *, runner=None, licensed=False, authorized=False, workstat
             record = runner(deepcopy(spec), work_dir=work, upstream_files=upstream)
             if record["spec"] != spec:
                 raise ValueError("Runner changed the requested experiment")
+            # Verify the worker binding and gates before publishing any upstream artifact.
             values, _ = reference_measurements(record, source)
             cases[name] = record
             if case.name in ARTIFACTS:
                 _, suffix = ARTIFACTS[case.name]
-                raw = (work / "artifacts" / (case.pack + suffix)).read_bytes()
+                artifact = work / "artifacts" / (case.pack + suffix)
+                if suffix == ".mat":
+                    field = read_thermal_mat(artifact)
+                    if (field["metadata"].get("domain_ok") is not True or
+                            round(field["max_k"], 4) != record["result"]["thermal_summary"]["max_k"]):
+                        raise ValueError("Unverified upstream HEAT domain or peak temperature")
+                raw = artifact.read_bytes()
                 target = root / (sha256(raw).hexdigest() + suffix)
                 with target.open("xb") as f:
                     f.write(raw)

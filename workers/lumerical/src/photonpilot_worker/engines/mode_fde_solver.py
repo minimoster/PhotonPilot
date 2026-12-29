@@ -254,6 +254,16 @@ class ModeFDESolverAdapter(RegisteredAdapter):
             else []
         )
 
+        def with_thermal_evidence(result):
+            if tmap is not None:
+                result["thermal_summary"] = {
+                    "min_k": round(float(tmap["min_k"]), 4),
+                    "max_k": round(float(tmap["max_k"]), 4),
+                    "domain_ok": (tmap["metadata"].get("domain_ok") is True
+                                  and float(tmap["max_k"]) <= max_temp_cap_k(spec)),
+                }
+            return result
+
         def offline(use_l1: bool):
             tuples, nominals = resolve_trial_tuples(spec)
             trial_outputs = []
@@ -279,13 +289,7 @@ class ModeFDESolverAdapter(RegisteredAdapter):
                 work_dir=work_dir,
                 emit_sparam=emit_sparam,
             )
-            if tmap is not None:
-                res["thermal_summary"] = {
-                    "min_k": round(float(tmap["min_k"]), 4),
-                    "max_k": round(float(tmap["max_k"]), 4),
-                    "domain_ok": float(tmap["max_k"]) <= max_temp_cap_k(spec),
-                }
-            return res
+            return with_thermal_evidence(res)
 
         # Native Lumerical MODE FDE path
         def native():
@@ -327,12 +331,6 @@ class ModeFDESolverAdapter(RegisteredAdapter):
                 work_dir=work_dir,
                 emit_sparam=emit_sparam,
             )
-            if tmap is not None:
-                res["thermal_summary"] = {
-                    "min_k": round(float(tmap["min_k"]), 4),
-                    "max_k": round(float(tmap["max_k"]), 4),
-                    "domain_ok": float(tmap["max_k"]) <= max_temp_cap_k(spec),
-                }
-            return res
+            return with_thermal_evidence(res)
 
         return dispatch(offline, native)

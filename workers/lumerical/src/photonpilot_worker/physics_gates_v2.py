@@ -1,6 +1,7 @@
 """Universal v2 physics gate evaluator with exact parity to Go reviewPhysicsV2."""
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import json
 import math
@@ -423,3 +424,14 @@ def attach_evidence_v2(
         "verdict": verdict,
     }
     return result
+
+
+def verify_execution_evidence(spec: dict, result: dict, *, source_sha256: str = "") -> dict:
+    """Check the original worker digest before using any recalculated gate status."""
+    original = result.get("evidence_bundle") or {}
+    if original.get("rubric_version") != RUBRIC_V2 or not original.get("artifact_sha256"):
+        raise ValueError("Missing worker execution evidence")
+    verified = attach_evidence_v2(spec, deepcopy(result), source_sha256)
+    if original["artifact_sha256"] != verified["evidence_bundle"]["artifact_sha256"]:
+        raise ValueError("Spec or result differs from worker execution evidence")
+    return verified

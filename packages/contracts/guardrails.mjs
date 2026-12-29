@@ -97,10 +97,11 @@ export function resolveBackend(s) {
       !experiment.properties.fidelity_tier.enum.includes(tier) ||
       !experiment.properties.engine.enum.includes(s.engine)) return schema;
   const id = s.solver_backend;
-  if (Object.hasOwn(s, 'solver_backend') &&
+  if (id !== undefined &&
       (typeof id !== 'string' || !/^[a-z][a-z0-9_]{0,63}$/.test(id))) return schema;
   const source = s.project_source ?? {};
   const stack = source.stack_id === undefined ? 'soi_220nm' : source.stack_id;
+  if (!experiment.properties.project_source.properties.stack_id.enum.includes(stack)) return schema;
   const matches = Object.entries(catalog.solver_backends).filter(([key, entry]) =>
     (id === undefined ? entry.default : key === id) && entry.enabled &&
     entry.tier === tier && entry.engines.includes(s.engine) && entry.stacks.includes(stack) &&
@@ -144,8 +145,15 @@ export function preflight(s) {
     l = pdk;
   }
 
+  if ((s.fidelity_tier === undefined) !== (s.max_cost_units === undefined)) return schema;
   const issue = resolveBackend(s);
   if (issue.code) return issue;
+  const cap = s.max_cost_units;
+  if (cap !== undefined) {
+    if (!Number.isInteger(cap) || cap < 1 || cap > 1000000) return schema;
+    const rate = { L0_analytic: 1, L1_fast_physics: 10, L2_high_fidelity_lumerical: 100 }[issue.fidelity_tier];
+    if (s.max_trials * rate > cap) return reject('Insufficient max_cost_units for fidelity tier');
+  }
 
   const w = s.wavelength_nm;
   if (l.min_wavelength_nm > l.max_wavelength_nm ||

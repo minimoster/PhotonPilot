@@ -255,7 +255,16 @@ test('solver_backend is optional, stack-aware and never silently replaced', () =
   const spec = base();
   const validate = () => validateV2(spec, request);
   const rejects = (pattern: RegExp) => assert.throws(validate, pattern);
+  spec.solver_backend = undefined;
+  assert.equal(validate().solver_backend, undefined);
+  spec.solver_backend = 'l0_analytic\n';
+  rejects(/SCHEMA_ERROR/);
+  spec.solver_backend = 'l1_scipy_fdms';
   spec.fidelity_tier = 'L1_fast_physics';
+  delete spec.max_cost_units;
+  rejects(/SCHEMA_ERROR/);
+  spec.max_cost_units = 9;
+  rejects(/GUARDRAIL_REJECTED/);
   spec.max_cost_units = 10;
   spec.solver_backend = 'l1_scipy_fdms';
   assert.equal(validate().solver_backend, spec.solver_backend);

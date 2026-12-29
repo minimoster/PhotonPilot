@@ -109,7 +109,16 @@ test('solver_backend is optional, stack-aware and never silently replaced', () =
   delete spec.solver_settings;
   const validate = () => validateSpecV2Draft(spec, spec, {max_trials: 1, timeout_seconds: 300, max_cost_units: 100});
   const rejects = (pattern: RegExp) => assert.match(validate().errors.join(' '), pattern);
+  spec.solver_backend = undefined;
+  assert.deepEqual(validate().errors, []);
+  spec.solver_backend = 'l0_analytic\n';
+  rejects(/SCHEMA_ERROR/);
+  spec.solver_backend = 'l1_scipy_fdms';
   spec.fidelity_tier = 'L1_fast_physics';
+  delete spec.max_cost_units;
+  rejects(/SCHEMA_ERROR/);
+  spec.max_cost_units = 9;
+  rejects(/GUARDRAIL_REJECTED/);
   spec.max_cost_units = 10;
   spec.solver_backend = 'l1_scipy_fdms';
   assert.deepEqual(validate().errors, []);

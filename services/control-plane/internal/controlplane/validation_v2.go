@@ -13,6 +13,25 @@ var packs = strings.Fields("strip_waveguide rib_waveguide waveguide_bend wavegui
 var artifactKinds = map[string]string{"temperature_map": "mat", "sparam_compact_model": "sparam", "project_manifest": "json"}
 var digestPattern = regexp.MustCompile("^[0-9a-f]{64}$")
 
+// Optional dispatch fields may be omitted. JSON null and "" are not defaults.
+func (s *Spec) UnmarshalJSON(data []byte) error {
+	type plain Spec
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	if err := d.Decode((*plain)(s)); err != nil {
+		return fmt.Errorf("SCHEMA_ERROR: %w", err)
+	}
+	if s.Version == "2.0" && s.FidelityTier == "" {
+		var fields struct {
+			Tier json.RawMessage `json:"fidelity_tier"`
+		}
+		if err := json.Unmarshal(data, &fields); err != nil || fields.Tier != nil {
+			return fmt.Errorf("SCHEMA_ERROR: invalid fidelity_tier")
+		}
+	}
+	return nil
+}
+
 // The original field order and even zero values are part of v1 evidence.
 func (s Spec) MarshalJSON() ([]byte, error) {
 	type wire Spec
@@ -71,11 +90,14 @@ func (id *BackendID) UnmarshalJSON(data []byte) error {
 }
 
 func ValidateSpecV2(s Spec, b Budget) error {
+	if (s.FidelityTier == "") != (s.MaxCostUnits == 0) {
+		return fmt.Errorf("SCHEMA_ERROR: fidelity_tier and max_cost_units must be supplied together")
+	}
 	if _, err := resolveBackend(s); err != nil {
 		return err
 	}
 	if err := validateCost(s, b); err != nil {
-		return err
+		return rejectPDK(err.Error())
 	}
 	if s.Version != "2.0" || s.Template != "universal-lumerical-v2" || !member(s.Engine, engines...) || !member(s.DevicePack, packs...) || !member(s.ExecutionMode, "demo", "lumerical") {
 		return fmt.Errorf("invalid v2 template, engine, device or execution mode")
@@ -285,7 +307,18 @@ func (c *CandidateResult) UnmarshalJSON(data []byte) error {
 
 func (p *ProjectSource) UnmarshalJSON(data []byte) error {
 	type plain ProjectSource
-	return decodeRecord(data, (*plain)(p), "mode")
+	if err := decodeRecord(data, (*plain)(p), "mode"); err != nil {
+		return fmt.Errorf("SCHEMA_ERROR: %w", err)
+	}
+	if p.StackID == "" {
+		var fields struct {
+			Stack json.RawMessage `json:"stack_id"`
+		}
+		if err := json.Unmarshal(data, &fields); err != nil || fields.Stack != nil {
+			return fmt.Errorf("SCHEMA_ERROR: invalid stack_id")
+		}
+	}
+	return nil
 }
 func (p *PDKConfig) UnmarshalJSON(data []byte) error {
 	type plain PDKConfig
