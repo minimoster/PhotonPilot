@@ -46,6 +46,8 @@ type fixture struct {
 	server  *httptest.Server
 	harness *httptest.Server
 	project Project
+	leaseMu sync.Mutex
+	leases  map[string]string
 }
 
 func newFixture(t *testing.T, mutate func(*Spec, *string)) *fixture {
@@ -72,7 +74,7 @@ func newFixture(t *testing.T, mutate func(*Spec, *string)) *fixture {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(api.Handler())
-	f := &fixture{t: t, api: api, server: server, harness: h}
+	f := &fixture{t: t, api: api, server: server, harness: h, leases: map[string]string{}}
 	t.Cleanup(func() { server.Close(); api.Close(); h.Close() })
 	code, b := f.do("POST", "/api/projects", map[string]any{"name": "MZI tests", "description": "fixture"}, testUserToken)
 	if code != 201 {
@@ -167,6 +169,11 @@ func (f *fixture) register(id, mode string) {
 		f.t.Fatalf("register: %d %s", code, b)
 	}
 }
+func (f *fixture) leaseID(token string) string {
+	f.leaseMu.Lock()
+	defer f.leaseMu.Unlock()
+	return f.leases[token]
+}
 func (f *fixture) claim(id, mode string) (*Run, string) {
 	f.t.Helper()
 	code, b := f.do("POST", "/api/worker/claim", map[string]any{"worker_id": id, "mode": mode}, testWorkerToken)
@@ -175,13 +182,25 @@ func (f *fixture) claim(id, mode string) (*Run, string) {
 	}
 	var out struct {
 		Run        *Run   `json:"run"`
+		LeaseID    string `json:"lease_id"`
 		LeaseToken string `json:"lease_token"`
 	}
 	_ = json.Unmarshal(b, &out)
+	if out.LeaseToken != "" && out.LeaseID != "" {
+		f.leaseMu.Lock()
+		if f.leases == nil {
+			f.leases = map[string]string{}
+		}
+		f.leases[out.LeaseToken] = out.LeaseID
+		f.leaseMu.Unlock()
+	}
 	return out.Run, out.LeaseToken
 }
-func completePayload(workerID, lease string, run Run, result Result) map[string]any {
+func (f *fixture) completePayload(workerID, lease string, run Run, result Result) map[string]any {
 	payload := map[string]any{"worker_id": workerID, "lease_token": lease, "result": result}
+	if lid := f.leaseID(lease); lid != "" {
+		payload["lease_id"] = lid
+	}
 	if run.RequiredCapabilities != nil {
 		payload["backend_id"] = run.RequiredCapabilities.BackendID
 		payload["fidelity_tier"] = run.RequiredCapabilities.FidelityTier
@@ -229,13 +248,13 @@ func TestCancellationFencesCompletion(t *testing.T) {
 	if code != 200 {
 		t.Fatal(code)
 	}
-	payload := completePayload("worker-a", lease, run, validResult(*run.Spec))
+	payload := f.completePayload("worker-a", lease, run, validResult(*run.Spec))
 	code, b := f.do("POST", "/api/worker/runs/"+run.ID+"/complete", payload, testWorkerToken)
 	if code != 409 {
 		t.Fatalf("late complete: %d %s", code, b)
 	}
-	code, b = f.do("POST", "/api/worker/runs/"+run.ID+"/heartbeat", map[string]string{"worker_id": "worker-a", "lease_token": lease}, testWorkerToken)
-	if code != 200 || !bytes.Contains(b, []byte(`"cancelled":true`)) {
+	code, b = f.do("POST", "/api/worker/runs/"+run.ID+"/heartbeat", map[string]string{"worker_id": "worker-a", "lease_id": f.leaseID(lease), "lease_token": lease}, testWorkerToken)
+	if code != 200 || !bytes.Contains(b, []byte(`"cancelled":true`)) || !bytes.Contains(b, []byte(`"renewed":false`)) {
 		t.Fatalf("heartbeat %d %s", code, b)
 	}
 	code, _ = f.do("POST", "/api/runs/"+run.ID+"/cancel", nil, testUserToken)
@@ -276,7 +295,7 @@ func TestValidatedCompletionAndSSEReplay(t *testing.T) {
 	f.register("one", "demo")
 	_, lease := f.claim("one", "demo")
 	result := validResult(*run.Spec)
-	payload := completePayload("one", lease, run, result)
+	payload := f.completePayload("one", lease, run, result)
 	code, b := f.do("POST", "/api/worker/runs/"+run.ID+"/complete", payload, testWorkerToken)
 	if code != 200 {
 		t.Fatalf("completion %d %s", code, b)
@@ -392,6 +411,7 @@ func TestAssetScopeAndSafeStorage(t *testing.T) {
 	req, _ := http.NewRequest("GET", f.server.URL+"/api/worker/runs/"+run.ID+"/source", nil)
 	req.Header.Set("Authorization", "Bearer "+testWorkerToken)
 	req.Header.Set("X-Worker-Id", "real")
+	req.Header.Set("X-Lease-Id", f.leaseID(lease))
 	req.Header.Set("X-Lease-Token", lease)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -569,7 +589,7 @@ func TestExpiredLeaseCannotCompleteOrBeReclaimed(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	code, body := f.do("POST", "/api/worker/runs/"+run.ID+"/complete", completePayload("original", token, run, validResult(*run.Spec)), testWorkerToken)
+	code, body := f.do("POST", "/api/worker/runs/"+run.ID+"/complete", f.completePayload("original", token, run, validResult(*run.Spec)), testWorkerToken)
 	if code != 409 {
 		t.Fatalf("expired lease completion: %d %s", code, body)
 	}

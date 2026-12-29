@@ -7,11 +7,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/minimoster/photonpilot/packages/contracts"
 )
@@ -41,10 +43,18 @@ var (
 		return hex.EncodeToString(sum[:])
 	}()
 
-	workerVersionPattern = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
+	// SemVer 2.0 pattern: major.minor.patch[-prerelease][+build], optional leading v.
+	workerVersionPattern = regexp.MustCompile(`^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$`)
 	winDrivePathPattern  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])[a-z]:[\\/]`)
 	winUNCPathPattern    = regexp.MustCompile(`(?:^|[\s"'=(\[,;])\\\\(?:[A-Za-z0-9_.-]+\\|[?.]\\)`)
 	licenseLeakPattern   = regexp.MustCompile(`(?i)\b(?:lm_license_file|ansyslmd_license_file|ansysli_servers|ansys_license|lumerical_python_path|lumerical_mapping_file|flexlm_license|lumapi)\b`)
+
+	remoteAllowedTextKinds = map[string]bool{
+		"sparam": true,
+		"json":   true,
+		"txt":    true,
+		"csv":    true,
+	}
 )
 
 // ContractDigest returns the canonical SHA-256 hex digest of packages/contracts/pdk-guardrails.v1.json
@@ -53,6 +63,29 @@ func ContractDigest() string {
 	return contractDigestValue
 }
 
+func validSemVerPrerelease(pre string) bool {
+	if pre == "" {
+		return true
+	}
+	for _, ident := range strings.Split(pre, ".") {
+		if ident == "" {
+			return false
+		}
+		allDigits := true
+		for i := 0; i < len(ident); i++ {
+			if ident[i] < '0' || ident[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits && len(ident) > 1 && ident[0] == '0' {
+			return false
+		}
+	}
+	return true
+}
+
+// validWorkerVersion enforces SemVer 2.0 >= 0.3.0 (rejecting pre-releases like 0.3.0-rc.1 < 0.3.0).
 func validWorkerVersion(v string) bool {
 	if len(v) == 0 || len(v) > 80 {
 		return false
@@ -63,10 +96,26 @@ func validWorkerVersion(v string) bool {
 	}
 	major, err1 := strconv.Atoi(m[1])
 	minor, err2 := strconv.Atoi(m[2])
-	if err1 != nil || err2 != nil {
+	patch, err3 := strconv.Atoi(m[3])
+	pre := m[4]
+	if err1 != nil || err2 != nil || err3 != nil || !validSemVerPrerelease(pre) {
 		return false
 	}
-	return major > 0 || (major == 0 && minor >= 3)
+	if major > 0 {
+		return true
+	}
+	if minor > 3 {
+		return true
+	}
+	if minor < 3 {
+		return false
+	}
+	// major == 0 && minor == 3:
+	// patch > 0 (e.g. 0.3.1-rc.1) is > 0.3.0; patch == 0 requires no prerelease suffix.
+	if patch > 0 {
+		return true
+	}
+	return pre == ""
 }
 
 func validRuntimeKind(v string) bool {
@@ -215,6 +264,88 @@ func containsForbiddenRemoteValue(v any) bool {
 	return walkForbiddenRemote(generic)
 }
 
+// validateRemoteAssetContent enforces host-path and license isolation on asset bodies
+// exchanged with remote/WSL2/open-source workers. Only whitelisted text formats are allowed;
+// unverified binary formats are rejected fail-closed.
+func validateRemoteAssetContent(kind string, data []byte) error {
+	kind = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(kind), "."))
+	if !remoteAllowedTextKinds[kind] {
+		return fmt.Errorf("asset kind %q is not an allowed remote text format", kind)
+	}
+	if !utf8.Valid(data) || bytes.Contains(data, []byte{0}) {
+		return fmt.Errorf("remote text asset contains non-UTF-8 or binary NUL bytes")
+	}
+	if containsForbiddenRemoteString(string(data)) {
+		return fmt.Errorf("remote asset content contains forbidden host path or commercial license marker")
+	}
+	if kind == "json" {
+		var parsed any
+		if err := json.Unmarshal(data, &parsed); err != nil {
+			return fmt.Errorf("remote json asset is not valid JSON")
+		}
+		if walkForbiddenRemote(parsed) {
+			return fmt.Errorf("remote json asset contains forbidden host path or commercial license marker")
+		}
+	}
+	return nil
+}
+
+// expectedV2SolverAdapter maps approval-frozen (engine, backend_id, fidelity_tier, execution_mode)
+// to the single canonical solver_adapter identity emitted by the Python worker.
+func expectedV2SolverAdapter(frozen FrozenCapabilities) (string, bool) {
+	if !member(frozen.Engine, engines...) {
+		return "", false
+	}
+	switch frozen.BackendID {
+	case "l0_analytic":
+		if frozen.ExecutionMode != "demo" || frozen.FidelityTier != "L0_analytic" {
+			return "", false
+		}
+		return frozen.Engine + "_analytic_demo", true
+	case "l1_scipy_fdms":
+		if frozen.ExecutionMode != "demo" || frozen.FidelityTier != "L1_fast_physics" {
+			return "", false
+		}
+		if frozen.Engine == "interconnect" {
+			return "interconnect_l1_network", true
+		}
+		if frozen.Engine == "heat" {
+			return "", false
+		}
+		return frozen.Engine + "_l1_fdms", true
+	case "l1_scipy_fvm":
+		if frozen.ExecutionMode != "demo" || frozen.FidelityTier != "L1_fast_physics" || frozen.Engine != "heat" {
+			return "", false
+		}
+		return "l1-fdms-tmm", true
+	case "l2_lumerical_native":
+		if frozen.ExecutionMode != "lumerical" || frozen.FidelityTier != "L2_high_fidelity_lumerical" {
+			return "", false
+		}
+		return frozen.Engine + "_lumerical", true
+	default:
+		return "", false
+	}
+}
+
+func validSolverAdapterForFrozen(specVersion string, frozen FrozenCapabilities, result Result) bool {
+	if specVersion == "2.0" {
+		want, ok := expectedV2SolverAdapter(frozen)
+		return ok && result.SolverAdapter != "" && result.SolverAdapter == want
+	}
+	// Spec v1.0 legacy adapter checks.
+	if frozen.FidelityTier == "L1_fast_physics" {
+		return result.SolverAdapter == "l1-fdms-tmm"
+	}
+	if frozen.ExecutionMode == "demo" {
+		if result.Provenance == "compact-physics-l0" {
+			return result.SolverAdapter == "compact_mzi_v1"
+		}
+		return result.SolverAdapter == ""
+	}
+	return result.SolverAdapter == "" || result.SolverAdapter == "fdtd_lumerical" || result.SolverAdapter == "lumerical"
+}
+
 func resolveRequiredCapabilities(s Spec) (FrozenCapabilities, error) {
 	if s.Version == "2.0" {
 		backendID, err := resolveBackend(s)
@@ -325,26 +456,86 @@ func countActiveLeases(s *State, workerID string, now time.Time) int {
 	return n
 }
 
-func runAssetsReadyForRemote(s *State, run Run) bool {
-	if run.SourceAssetID != "" {
-		if !validAssetFileID(run.SourceAssetID) {
-			return false
+func (a *API) verifyAssetOnDisk(asset Asset, remoteCheck bool) error {
+	if !validAssetFileID(asset.ID) || !digestPattern.MatchString(asset.SHA256) {
+		return fmt.Errorf("invalid asset identity or digest")
+	}
+	f, _, err := a.openAssetFile(asset.ID)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if remoteCheck {
+		limit := a.Config.MaxAssetBytes
+		if limit <= 0 {
+			limit = 256 << 20
 		}
+		data, err := io.ReadAll(io.LimitReader(f, limit+1))
+		if err != nil {
+			return err
+		}
+		if int64(len(data)) > limit {
+			return fmt.Errorf("asset exceeds MAX_ASSET_BYTES")
+		}
+		sum := sha256.Sum256(data)
+		if !constantEqual(hex.EncodeToString(sum[:]), asset.SHA256) {
+			return fmt.Errorf("asset digest mismatch on disk")
+		}
+		return validateRemoteAssetContent(asset.Kind, data)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	if !constantEqual(hex.EncodeToString(h.Sum(nil)), asset.SHA256) {
+		return fmt.Errorf("asset digest mismatch on disk")
+	}
+	return nil
+}
+
+// pinUpstreamArtifactDigests validates every upstream artifact reference against the
+// store and on-disk file digest, filling any omitted sha256 so the approved spec pins
+// immutable content hashes before execution.
+func (a *API) pinUpstreamArtifactDigests(s *State, run Run, spec *Spec) error {
+	if spec == nil {
+		return nil
+	}
+	for i := range spec.UpstreamArtifacts {
+		ref := &spec.UpstreamArtifacts[i]
+		asset, ok := s.Assets[ref.AssetID]
+		if !ok || asset.ProjectID != run.ProjectID || asset.Kind != artifactKinds[ref.Role] || !digestPattern.MatchString(asset.SHA256) {
+			return fmt.Errorf("invalid upstream artifact ownership, type or digest")
+		}
+		if ref.SHA256 != "" && !constantEqual(ref.SHA256, asset.SHA256) {
+			return fmt.Errorf("upstream artifact digest does not match stored asset")
+		}
+		if err := a.verifyAssetOnDisk(asset, false); err != nil {
+			return fmt.Errorf("upstream artifact integrity check failed: %w", err)
+		}
+		if ref.SHA256 == "" {
+			ref.SHA256 = asset.SHA256
+		}
+	}
+	return nil
+}
+
+func (a *API) runAssetsReadyForRemote(s *State, run Run) bool {
+	if run.SourceAssetID != "" {
 		asset, ok := s.Assets[run.SourceAssetID]
-		if !ok || asset.ProjectID != run.ProjectID || !digestPattern.MatchString(asset.SHA256) {
+		if !ok || asset.ProjectID != run.ProjectID || a.verifyAssetOnDisk(asset, true) != nil {
 			return false
 		}
 	}
 	if run.Spec != nil {
 		for _, ref := range run.Spec.UpstreamArtifacts {
-			if !validAssetFileID(ref.AssetID) {
+			if !validAssetFileID(ref.AssetID) || !digestPattern.MatchString(ref.SHA256) {
 				return false
 			}
 			asset, ok := s.Assets[ref.AssetID]
-			if !ok || asset.ProjectID != run.ProjectID || !digestPattern.MatchString(asset.SHA256) {
+			if !ok || asset.ProjectID != run.ProjectID || !constantEqual(ref.SHA256, asset.SHA256) {
 				return false
 			}
-			if ref.SHA256 != "" && !constantEqual(ref.SHA256, asset.SHA256) {
+			if a.verifyAssetOnDisk(asset, true) != nil {
 				return false
 			}
 		}

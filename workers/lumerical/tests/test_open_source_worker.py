@@ -12,9 +12,11 @@ import sys
 import tempfile
 import threading
 import unittest
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
+import venv
 
 from photonpilot_worker import __version__
 from photonpilot_worker.guardrails import CATALOG, ROOT, contract_digest
@@ -23,8 +25,9 @@ from photonpilot_worker.open_source_worker import (
     contains_forbidden_host_content,
     main as open_source_main,
     probe_open_source_capabilities,
+    validate_remote_artifact_bytes,
 )
-from photonpilot_worker.worker import APIError, Client
+from photonpilot_worker.worker import APIError, Client, Worker
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -312,6 +315,227 @@ class OpenSourceWorkerProtocolTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+    def test_l1_probe_targets_photonpilot_l1_python_empty_venv_h3(self):
+        client = Client("http://127.0.0.1:8080", "worker-token-test-00000000")
+        with tempfile.TemporaryDirectory() as tmp:
+            venv_dir = Path(tmp) / "empty-venv"
+            venv.create(venv_dir, with_pip=False, system_site_packages=False)
+            venv_python = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            self.assertTrue(venv_python.is_file(), f"missing venv python at {venv_python}")
+
+            worker = Worker(client, "l1-probe-worker", "demo", Path(tmp) / "work")
+            # Even when the main process has numpy & scipy, pointing PHOTONPILOT_L1_PYTHON
+            # to an empty venv MUST report missing_dependencies and MUST NOT advertise SciPy L1.
+            with patch("photonpilot_worker.worker._has_module", return_value=True), \
+                 patch.dict(os.environ, {"PHOTONPILOT_L1_PYTHON": str(venv_python)}):
+                caps = worker.capabilities()
+            self.assertNotIn("l1_scipy_fdms", caps["backends"])
+            self.assertNotIn("l1_scipy_fvm", caps["backends"])
+            self.assertNotIn("L1_fast_physics", caps["tiers"])
+            self.assertEqual(caps["missing_dependencies"]["l1_scipy_fdms"], ["numpy", "scipy"])
+            self.assertEqual(caps["missing_dependencies"]["l1_scipy_fvm"], ["numpy", "scipy"])
+
+            # Non-existent PHOTONPILOT_L1_PYTHON also fails closed.
+            with patch("photonpilot_worker.worker._has_module", return_value=True), \
+                 patch.dict(os.environ, {"PHOTONPILOT_L1_PYTHON": str(Path(tmp) / "does-not-exist-python")}):
+                caps_missing = worker.capabilities()
+            self.assertNotIn("l1_scipy_fdms", caps_missing["backends"])
+            self.assertEqual(caps_missing["missing_dependencies"]["l1_scipy_fdms"], ["numpy", "scipy"])
+
+    def test_open_source_worker_blocks_poisoned_body_before_disk_write_h4(self):
+        poison_bytes = b"('p1','TE',1,'p2',1,'transmission')\n# D:/demo LM_LICENSE_FILE=1055@host\n"
+        poison_sha = hashlib.sha256(poison_bytes).hexdigest()
+        client = Client("http://127.0.0.1:8080", "open-source-token-0123456789")
+
+        def fake_open(req, timeout=30):
+            if req.full_url.endswith("/fail"):
+                return io.BytesIO(b'{"id":"run_h4","status":"failed"}')
+            resp = io.BytesIO(poison_bytes)
+            resp.headers = Message()
+            resp.headers["X-Asset-Id"] = "asset_poison_1"
+            resp.headers["X-Content-SHA256"] = poison_sha
+            resp.headers["Content-Disposition"] = 'attachment; filename="clean.sparam"'
+            return resp
+
+        run = {
+            "id": "run_h4",
+            "execution_mode": "demo",
+            "budget": {"max_trials": 1, "timeout_seconds": 30},
+            "required_capabilities": {"backend_id": "l1_sax_jax"},
+            "spec": {
+                "version": "2.0",
+                "engine": "interconnect",
+                "upstream_artifacts": [
+                    {"role": "sparam_compact_model", "asset_id": "asset_poison_1", "sha256": poison_sha}
+                ],
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root = Path(tmp) / "work"
+            worker = OpenSourceWorker(client, "wsl-h4-py", work_root, reject_host_paths=False)
+            with patch.object(client.opener, "open", side_effect=fake_open):
+                with self.assertRaisesRegex(ValueError, "forbidden host path"):
+                    worker.handle_job(run, "lease_h4", "lid_h4")
+            # Poisoned body must NEVER be written to disk anywhere under work_root.
+            written_files = [p for p in work_root.rglob("*") if p.is_file()]
+            self.assertEqual(written_files, [])
+
+        # Non-whitelisted binary (.mat) also refused in memory.
+        with self.assertRaisesRegex(ValueError, "not an allowed remote text format"):
+            validate_remote_artifact_bytes(".mat", b"MATLAB 5.0 MAT-file")
+
+    def test_upstream_artifact_rejects_symlink_escape_h5_and_missing_asset_id_m2(self):
+        payload = b"('p1','TE',1,'p2',1,'transmission')\n"
+        digest = hashlib.sha256(payload).hexdigest()
+        client = Client("http://127.0.0.1:8080", "worker-token-test-00000000")
+
+        def make_resp(*, include_asset_id: bool = True, asset_id: str = "asset_ok"):
+            resp = io.BytesIO(payload)
+            resp.headers = Message()
+            if include_asset_id:
+                resp.headers["X-Asset-Id"] = asset_id
+            resp.headers["X-Content-SHA256"] = digest
+            resp.headers["Content-Disposition"] = 'attachment; filename="ok.sparam"'
+            return resp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_dir = root / "job"
+            work_dir.mkdir()
+            outside = root / "outside"
+            outside.mkdir()
+
+            # M2: missing or mismatched X-Asset-Id must be rejected and write nothing.
+            for kwargs in ({"include_asset_id": False}, {"include_asset_id": True, "asset_id": "asset_other"}):
+                with patch.object(client.opener, "open", return_value=make_resp(**kwargs)):
+                    with self.assertRaisesRegex(ValueError, "X-Asset-Id"):
+                        client.upstream_artifact(
+                            "run_m2", "w1", "lease", "asset_ok", "sparam_compact_model",
+                            work_dir / "upstream_m2", expected_sha256=digest, trusted_root=work_dir,
+                        )
+            self.assertEqual([p for p in (work_dir / "upstream_m2").glob("*") if p.is_file()], [])
+
+            # H5: symlink upstream directory pointing outside job dir must be rejected.
+            symlink_dir = work_dir / "upstream"
+            created_real_symlink = False
+            try:
+                os.symlink(outside, symlink_dir, target_is_directory=True)
+                created_real_symlink = True
+            except OSError:
+                created_real_symlink = False
+
+            if created_real_symlink:
+                with patch.object(client.opener, "open", return_value=make_resp()):
+                    with self.assertRaisesRegex(ValueError, "symlink"):
+                        client.upstream_artifact(
+                            "run_h5", "w1", "lease", "asset_ok", "sparam_compact_model",
+                            symlink_dir, expected_sha256=digest, trusted_root=work_dir,
+                        )
+                self.assertEqual(list(outside.iterdir()), [])
+            else:
+                # Fallback check on Windows environments without symlink creation privileges.
+                symlink_dir.mkdir()
+                orig_is_symlink = Path.is_symlink
+
+                def fake_is_symlink(p: Path) -> bool:
+                    return p.name == "upstream" or orig_is_symlink(p)
+
+                with patch.object(Path, "is_symlink", fake_is_symlink), \
+                     patch.object(client.opener, "open", return_value=make_resp()):
+                    with self.assertRaisesRegex(ValueError, "symlink"):
+                        client.upstream_artifact(
+                            "run_h5", "w1", "lease", "asset_ok", "sparam_compact_model",
+                            symlink_dir, expected_sha256=digest, trusted_root=work_dir,
+                        )
+                self.assertEqual(list(outside.iterdir()), [])
+
+    def test_cross_process_env_isolation_dev_and_wsl2_launcher_h6(self):
+        # H6 part 1: scripts/service-env.mjs strips all *WORKER_TOKEN* vars from pi-harness.
+        node_bin = shutil.which("node")
+        if node_bin:
+            script = (
+                "import { filterServiceEnv } from './scripts/service-env.mjs';"
+                "const src = {"
+                "  API_TOKEN: 'u', WORKER_TOKEN: 'w', OPEN_SOURCE_WORKER_TOKEN: 'os1',"
+                "  PHOTONPILOT_OPEN_SOURCE_WORKER_TOKEN: 'os2', HARNESS_TOKEN: 'h',"
+                "  PI_API_KEY: 'llm', PATH: '/usr/bin'"
+                "};"
+                "console.log(JSON.stringify({"
+                "  api: filterServiceEnv(src, 'api'),"
+                "  harness: filterServiceEnv(src, 'pi-harness'),"
+                "  worker: filterServiceEnv(src, 'worker'),"
+                "  web: filterServiceEnv(src, 'web')"
+                "}));"
+            )
+            proc = subprocess.run(
+                [node_bin, "--input-type=module", "-e", script],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            filtered = json.loads(proc.stdout)
+            self.assertNotIn("WORKER_TOKEN", filtered["harness"])
+            self.assertNotIn("OPEN_SOURCE_WORKER_TOKEN", filtered["harness"])
+            self.assertNotIn("PHOTONPILOT_OPEN_SOURCE_WORKER_TOKEN", filtered["harness"])
+            self.assertNotIn("API_TOKEN", filtered["harness"])
+            self.assertEqual(filtered["harness"]["HARNESS_TOKEN"], "h")
+            self.assertEqual(filtered["harness"]["PI_API_KEY"], "llm")
+            self.assertEqual(filtered["api"]["OPEN_SOURCE_WORKER_TOKEN"], "os1")
+            self.assertEqual(filtered["api"]["PHOTONPILOT_OPEN_SOURCE_WORKER_TOKEN"], "os2")
+            self.assertEqual(set(filtered["worker"].keys()), {"WORKER_TOKEN", "PATH"})
+            self.assertEqual(set(filtered["web"].keys()), {"PATH"})
+
+        # H6 part 2: scripts/start-wsl2-open-source-worker.sh uses env -i allowlist,
+        # stripping ANSYS_LICENSE, FLEXLM_LICENSE, LM_LICENSE_FILE, WORKER_TOKEN, etc.
+        if os.name != "nt":
+            with tempfile.TemporaryDirectory() as tmp:
+                spy = Path(tmp) / "spy_python.sh"
+                spy.write_text("#!/usr/bin/env bash\nenv\n", encoding="utf-8")
+                spy.chmod(0o755)
+                poisoned_env = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "HOME": os.environ.get("HOME", tmp),
+                    "PYTHON_BIN": str(spy),
+                    "PHOTONPILOT_OPEN_SOURCE_WORKER_TOKEN": "os-token-allowlisted-12345678",
+                    "PHOTONPILOT_CONTROL_PLANE_URL": "http://127.0.0.1:8080",
+                    "ANSYS_LICENSE": "secret-ansys",
+                    "FLEXLM_LICENSE": "1055@secret",
+                    "ANSYSLMD_LICENSE_FILE": "1055@secret",
+                    "LM_LICENSE_FILE": "1055@secret",
+                    "LUMERICAL_PYTHON_PATH": "/opt/lumerical",
+                    "WORKER_TOKEN": "commercial-worker-secret",
+                    "API_TOKEN": "user-api-secret",
+                    "HARNESS_TOKEN": "harness-secret",
+                    "OPENAI_API_KEY": "sk-secret",
+                }
+                proc = subprocess.run(
+                    ["bash", str(REPO_ROOT / "scripts" / "start-wsl2-open-source-worker.sh"), "--probe-only"],
+                    env=poisoned_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=True,
+                )
+                child_env = dict(
+                    line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line
+                )
+                self.assertEqual(child_env.get("PHOTONPILOT_OPEN_SOURCE_WORKER_TOKEN"), "os-token-allowlisted-12345678")
+                self.assertEqual(child_env.get("PHOTONPILOT_CONTROL_PLANE_URL"), "http://127.0.0.1:8080")
+                for forbidden in (
+                    "ANSYS_LICENSE",
+                    "FLEXLM_LICENSE",
+                    "ANSYSLMD_LICENSE_FILE",
+                    "LM_LICENSE_FILE",
+                    "LUMERICAL_PYTHON_PATH",
+                    "WORKER_TOKEN",
+                    "API_TOKEN",
+                    "HARNESS_TOKEN",
+                    "OPENAI_API_KEY",
+                ):
+                    self.assertNotIn(forbidden, child_env, f"{forbidden} leaked through launcher")
 
 
 if __name__ == "__main__":

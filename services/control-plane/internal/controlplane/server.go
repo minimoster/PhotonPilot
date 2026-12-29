@@ -138,13 +138,36 @@ func New(c Config) (*API, error) {
 		planning: map[string]context.CancelFunc{},
 	}
 	err = st.Update(func(s *State) error {
+		now := time.Now().UTC()
 		for id, r := range s.Runs {
 			if r.Status == "planning" {
 				r.Status = "failed"
 				r.Error = "Control plane restarted during planning; create a new run to retry."
-				r.UpdatedAt = time.Now().UTC()
+				r.UpdatedAt = now
 				s.Runs[id] = r
 				addEvent(s, id, "failed", r.Error, nil)
+				continue
+			}
+			if r.Status == "queued" && r.RequiredCapabilities == nil {
+				if r.Spec != nil && ValidateSpec(*r.Spec, r.Budget) == nil && validateAssets(s, r, *r.Spec) == nil {
+					specCopy := *r.Spec
+					if err := a.pinUpstreamArtifactDigests(s, r, &specCopy); err == nil {
+						if frozen, err := resolveRequiredCapabilities(specCopy); err == nil {
+							r.Spec = &specCopy
+							r.RequiredCapabilities = &frozen
+							r.UpdatedAt = now
+							s.Runs[id] = r
+							addEvent(s, id, "migrated", "Froze execution capabilities for legacy queued run on startup", map[string]any{"required_capabilities": frozen})
+							continue
+						}
+					}
+				}
+				r.Status = "failed"
+				r.Error = "Legacy queued run could not be safely migrated to frozen capabilities; review and resubmit."
+				r.Diagnostic = diagnostic("GUARDRAIL_REJECTED", "Legacy queued run migration failed")
+				r.UpdatedAt = now
+				s.Runs[id] = r
+				addEvent(s, id, "failed", r.Error, diagnosticData(r.Diagnostic))
 			}
 		}
 		return nil
@@ -402,13 +425,15 @@ func (a *API) reaper() {
 						r.UpdatedAt = now
 						s.Runs[id] = r
 						if w, ok := s.Workers[l.WorkerID]; ok {
-							w.ActiveJobs = countActiveLeases(s, w.ID, now)
+							w.ActiveJobs = countActiveLeases(s, w.ID, now) + w.ExternalActiveJobs
 							if w.ActiveJobs == 0 {
 								if now.Sub(w.LastSeen) > a.workerHeartbeatTTL() {
 									w.Status = "offline"
 								} else {
 									w.Status = "idle"
 								}
+							} else {
+								w.Status = "busy"
 							}
 							s.Workers[w.ID] = w
 						}

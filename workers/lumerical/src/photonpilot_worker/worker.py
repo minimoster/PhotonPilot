@@ -20,7 +20,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 from . import __version__
@@ -56,6 +56,83 @@ def _has_module(name: str) -> bool:
         return importlib.util.find_spec(name) is not None
     except (ValueError, ModuleNotFoundError):
         return False
+
+
+def resolve_l1_python() -> str:
+    """Resolve the host-controlled Python interpreter used for L1 execution and probing."""
+    override = os.environ.get("PHOTONPILOT_L1_PYTHON", "").strip()
+    return override if override else sys.executable
+
+
+def _ensure_safe_dir_within(trusted_root: Path, target_dir: Path) -> Path:
+    """Create/validate target_dir strictly inside trusted_root without traversing symlinks."""
+    if trusted_root.is_symlink():
+        raise ValueError("Refusing symlink trusted_root directory")
+    root_real = trusted_root.resolve()
+    if not root_real.is_dir():
+        raise ValueError("Trusted root directory does not exist")
+    try:
+        rel = target_dir.relative_to(trusted_root)
+    except ValueError:
+        try:
+            rel = target_dir.relative_to(root_real)
+        except ValueError as exc:
+            raise ValueError("Target directory escapes trusted job root") from exc
+    cur = root_real
+    for part in rel.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise ValueError("Parent traversal is forbidden inside trusted job root")
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing symlink directory segment '{part}'")
+        if cur.exists():
+            if not cur.is_dir():
+                raise ValueError(f"Expected directory at '{part}'")
+        else:
+            cur.mkdir(mode=0o700)
+        if cur.is_symlink():
+            raise ValueError(f"Refusing symlink directory segment '{part}'")
+    resolved = cur.resolve()
+    try:
+        resolved.relative_to(root_real)
+    except ValueError as exc:
+        raise ValueError("Resolved target directory escapes trusted job root") from exc
+    return resolved
+
+
+def _safe_write_bytes_no_symlink(trusted_root: Path, target_dir: Path, filename: str, data: bytes) -> Path:
+    """Atomically write bytes inside a verified non-symlink directory without following symlinks."""
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,200}", filename) or filename in (".", ".."):
+        raise ValueError("Unsafe artifact filename")
+    safe_dir = _ensure_safe_dir_within(trusted_root, target_dir)
+    target = safe_dir / filename
+    part = safe_dir / f".{filename}.{os.urandom(8).hex()}.part"
+    if target.is_symlink() or part.is_symlink():
+        raise ValueError("Refusing to write through a symbolic link")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    fd = os.open(str(part), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+    try:
+        if safe_dir.is_symlink() or target.is_symlink() or part.is_symlink():
+            raise ValueError("Refusing symlink during artifact finalization")
+        safe_dir.resolve().relative_to(trusted_root.resolve())
+        part.replace(target)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+    return target
 
 
 class APIError(RuntimeError):
@@ -252,12 +329,17 @@ class Client:
         destination_dir: Path,
         expected_sha256: str = "",
         lease_id: str = "",
+        trusted_root: Path | None = None,
+        content_validator: Callable[[str, bytes], None] | None = None,
     ) -> tuple[str, Path]:
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", asset_id):
             raise ValueError("Unsafe upstream asset identifier")
         expected_suffix = {"temperature_map": ".mat", "sparam_compact_model": ".sparam", "project_manifest": ".json"}.get(role)
         if not expected_suffix:
             raise ValueError(f"Unsupported upstream artifact role '{role}'")
+        root = trusted_root if trusted_root is not None else destination_dir.parent
+        # Validate target directory containment & symlink safety BEFORE downloading or writing.
+        _ensure_safe_dir_within(root, destination_dir)
         req_headers = {"Authorization": f"Bearer {self.token}", "X-Worker-Id": worker_id, "X-Lease-Token": lease_token}
         if lease_id:
             req_headers["X-Lease-Id"] = lease_id
@@ -267,16 +349,15 @@ class Client:
             self.base + f"/api/worker/runs/{run_id}/upstream/{asset_id}",
             headers=req_headers,
         )
-        destination_dir.mkdir(parents=True, exist_ok=True)
-        part = destination_dir / f"{asset_id}.part"
         hasher = hashlib.sha256()
         total = 0
         limit = int(os.environ.get("MAX_ASSET_BYTES", 256 << 20))
+        chunks = bytearray()
         try:
-            with self.opener.open(request, timeout=30) as response, part.open("wb") as output:
+            with self.opener.open(request, timeout=30) as response:
                 header_asset = response.headers.get("X-Asset-Id", "")
-                if header_asset and header_asset != asset_id:
-                    raise ValueError("Upstream artifact X-Asset-Id does not match requested asset_id")
+                if header_asset != asset_id:
+                    raise ValueError("Upstream artifact response is missing or mismatched X-Asset-Id")
                 header_hash = response.headers.get("X-Content-SHA256", "")
                 if not re.fullmatch(r"[a-fA-F0-9]{64}", header_hash):
                     raise ValueError("Upstream artifact response is missing its SHA-256 integrity header")
@@ -285,29 +366,24 @@ class Client:
                     if total > limit:
                         raise ValueError("Upstream artifact exceeds MAX_ASSET_BYTES")
                     hasher.update(chunk)
-                    output.write(chunk)
+                    chunks.extend(chunk)
                 headers = Message()
                 headers["Content-Disposition"] = response.headers.get("Content-Disposition", "")
                 suffix = Path(headers.get_filename() or f"{asset_id}{expected_suffix}").suffix.lower()
         except urllib.error.HTTPError as exc:
-            part.unlink(missing_ok=True)
             raw = exc.read(2000).decode(errors="replace")
             raise APIError(exc.code, f"Control plane returned {exc.code}: {raw}") from exc
-        except BaseException:
-            part.unlink(missing_ok=True)
-            raise
         digest = hasher.hexdigest()
         if digest != header_hash.lower():
-            part.unlink(missing_ok=True)
             raise ValueError("Downloaded upstream artifact does not match X-Content-SHA256")
         if expected_sha256 and digest != expected_sha256.lower():
-            part.unlink(missing_ok=True)
             raise ValueError("Downloaded upstream artifact does not match spec pinned SHA-256")
         if suffix != expected_suffix:
-            part.unlink(missing_ok=True)
             raise ValueError(f"Upstream artifact extension '{suffix}' does not match role '{role}'")
-        target = destination_dir / f"{asset_id}{suffix}"
-        part.replace(target)
+        data = bytes(chunks)
+        if content_validator is not None:
+            content_validator(suffix, data)
+        target = _safe_write_bytes_no_symlink(root, destination_dir, f"{asset_id}{suffix}", data)
         return digest, target
 
 
@@ -375,23 +451,40 @@ class Worker:
         self.active: subprocess.Popen | None = None
 
     def _probe_l1_scipy_missing(self) -> list[str]:
-        missing = [mod for mod in ("numpy", "scipy") if not _has_module(mod)]
-        if not missing:
-            return []
-        l1_python = os.environ.get("PHOTONPILOT_L1_PYTHON", "").strip()
-        if l1_python and Path(l1_python).is_file():
-            try:
-                proc = subprocess.run(
-                    [l1_python, "-c", "import importlib.util,sys;sys.exit(0 if all(importlib.util.find_spec(m) for m in ('numpy','scipy')) else 1)"],
-                    capture_output=True,
-                    timeout=10,
-                    check=False,
-                )
-                if proc.returncode == 0:
-                    return []
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        return missing
+        target_python = resolve_l1_python()
+        try:
+            same_interpreter = Path(target_python).resolve() == Path(sys.executable).resolve()
+        except OSError:
+            same_interpreter = target_python == sys.executable
+        if same_interpreter:
+            return [mod for mod in ("numpy", "scipy") if not _has_module(mod)]
+        if not Path(target_python).is_file():
+            return ["numpy", "scipy"]
+        probe_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "LD_LIBRARY_PATH")
+        }
+        probe_code = (
+            "import importlib.util, json; "
+            "print(json.dumps([m for m in ('numpy', 'scipy') if importlib.util.find_spec(m) is None]))"
+        )
+        try:
+            proc = subprocess.run(
+                [target_python, "-c", probe_code],
+                env=probe_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0:
+                parsed = json.loads(proc.stdout.strip())
+                if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
+                    return parsed
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, ValueError):
+            pass
+        return ["numpy", "scipy"]
 
     def capabilities(self, active_jobs: int = 0) -> dict[str, Any]:
         from .engines import ALL_V2_ENGINES
@@ -558,7 +651,7 @@ class Worker:
                 upstream_dir = work_dir / "upstream"
                 manifest: list[dict[str, str]] = []
                 for ref in spec["upstream_artifacts"]:
-                    up_kwargs = {"expected_sha256": ref.get("sha256", "")}
+                    up_kwargs = {"expected_sha256": ref.get("sha256", ""), "trusted_root": work_dir}
                     if lease_id:
                         up_kwargs["lease_id"] = lease_id
                     digest, local_path = self.client.upstream_artifact(
@@ -584,10 +677,10 @@ class Worker:
             result_file.unlink(missing_ok=True)
             job_file.write_text(json.dumps(run, allow_nan=False, ensure_ascii=False), encoding="utf-8")
             self.client.post(endpoint + "/events", {**credentials, "type": "progress", "message": "Starting isolated analytic demonstration" if self.mode == "demo" else "Starting native experiment"})
-            python_bin=sys.executable
-            if run.get("spec",{}).get("fidelity_tier")=="L1_fast_physics" and run["spec"]["execution_mode"]=="demo":
+            python_bin = sys.executable
+            if run.get("spec", {}).get("fidelity_tier") == "L1_fast_physics" and run["spec"]["execution_mode"] == "demo":
                 # Host-controlled path, never supplied by user spec or model.
-                python_bin=os.environ.get("PHOTONPILOT_L1_PYTHON") or python_bin
+                python_bin = resolve_l1_python()
             command = [python_bin, "-m", "photonpilot_worker.execute", "--job-file", str(job_file), "--result-file", str(result_file), "--work-dir", str(work_dir), "--source-file", str(source.resolve())]
             # Provider and control-plane tokens are not passed to the solver child.
             child_env = solver_environment()

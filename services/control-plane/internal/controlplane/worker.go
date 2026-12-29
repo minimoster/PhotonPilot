@@ -32,6 +32,7 @@ func (a *API) registerWorker(w http.ResponseWriter, r *http.Request) {
 		ContractDigest      string              `json:"contract_digest"`
 		MaxConcurrency      int                 `json:"max_concurrency"`
 		ActiveJobs          int                 `json:"active_jobs"`
+		ExternalActiveJobs  int                 `json:"external_active_jobs"`
 		MissingDependencies map[string][]string `json:"missing_dependencies"`
 		RuntimeKind         string              `json:"runtime_kind"`
 		Platform            string              `json:"platform"`
@@ -55,7 +56,8 @@ func (a *API) registerWorker(w http.ResponseWriter, r *http.Request) {
 		in.WorkerVersion == "" || len(in.WorkerVersion) > 80 ||
 		(in.ContractDigest != "" && !digestPattern.MatchString(in.ContractDigest)) ||
 		in.MaxConcurrency < 0 || in.MaxConcurrency > 256 ||
-		in.ActiveJobs < 0 || in.ActiveJobs > 256 {
+		in.ActiveJobs < 0 || in.ActiveJobs > 256 ||
+		in.ExternalActiveJobs < 0 || in.ExternalActiveJobs > 256 {
 		writeError(w, 400, "invalid_worker", "Valid worker id, name, mode, version, contract_digest and capabilities are required")
 		return
 	}
@@ -74,6 +76,7 @@ func (a *API) registerWorker(w http.ResponseWriter, r *http.Request) {
 		ContractDigest:      in.ContractDigest,
 		MaxConcurrency:      in.MaxConcurrency,
 		ActiveJobs:          in.ActiveJobs,
+		ExternalActiveJobs:  in.ExternalActiveJobs,
 		MissingDependencies: in.MissingDependencies,
 		RuntimeKind:         in.RuntimeKind,
 		Platform:            in.Platform,
@@ -99,10 +102,13 @@ func (a *API) registerWorker(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		ownedActive := countActiveLeases(s, in.ID, now)
-		if ownedActive > out.ActiveJobs {
-			out.ActiveJobs = ownedActive
+		held := countActiveLeases(s, in.ID, now)
+		ext := in.ExternalActiveJobs
+		if reportedExt := in.ActiveJobs - held; reportedExt > ext {
+			ext = reportedExt
 		}
+		out.ExternalActiveJobs = ext
+		out.ActiveJobs = held + ext
 		if out.ActiveJobs > 0 {
 			out.Status = "busy"
 		}
@@ -125,29 +131,53 @@ func (a *API) workerHeartbeat(w http.ResponseWriter, r *http.Request) {
 		Tiers               []string            `json:"tiers,omitempty"`
 		Stacks              []string            `json:"stacks,omitempty"`
 		Packs               []string            `json:"packs,omitempty"`
-		WorkerVersion       string              `json:"worker_version,omitempty"`
-		ContractDigest      string              `json:"contract_digest,omitempty"`
+		WorkerVersion       *string             `json:"worker_version,omitempty"`
+		ContractDigest      *string             `json:"contract_digest,omitempty"`
 		MaxConcurrency      *int                `json:"max_concurrency,omitempty"`
 		ActiveJobs          *int                `json:"active_jobs,omitempty"`
+		ExternalActiveJobs  *int                `json:"external_active_jobs,omitempty"`
 		MissingDependencies map[string][]string `json:"missing_dependencies,omitempty"`
-		RuntimeKind         string              `json:"runtime_kind,omitempty"`
-		Platform            string              `json:"platform,omitempty"`
+		RuntimeKind         *string             `json:"runtime_kind,omitempty"`
+		Platform            *string             `json:"platform,omitempty"`
 	}
 	if !decode(w, r, &in, 32768) {
 		return
 	}
-	in.WorkerVersion = strings.TrimSpace(in.WorkerVersion)
-	in.ContractDigest = strings.ToLower(strings.TrimSpace(in.ContractDigest))
-	in.RuntimeKind = strings.TrimSpace(in.RuntimeKind)
-	in.Platform = strings.TrimSpace(in.Platform)
+	var parsedVer, parsedDigest, parsedRuntime, parsedPlatform string
+	if in.WorkerVersion != nil {
+		parsedVer = strings.TrimSpace(*in.WorkerVersion)
+		if !validWorkerVersion(parsedVer) {
+			writeError(w, 400, "invalid_worker", "Invalid or unsupported worker_version in heartbeat")
+			return
+		}
+	}
+	if in.ContractDigest != nil {
+		parsedDigest = strings.ToLower(strings.TrimSpace(*in.ContractDigest))
+		if !digestPattern.MatchString(parsedDigest) {
+			writeError(w, 400, "invalid_worker", "Invalid contract_digest in heartbeat")
+			return
+		}
+	}
+	if in.RuntimeKind != nil {
+		parsedRuntime = strings.TrimSpace(*in.RuntimeKind)
+		if !validRuntimeKind(parsedRuntime) {
+			writeError(w, 400, "invalid_worker", "Invalid runtime_kind in heartbeat")
+			return
+		}
+	}
+	if in.Platform != nil {
+		parsedPlatform = strings.TrimSpace(*in.Platform)
+		if len(parsedPlatform) > 120 {
+			writeError(w, 400, "invalid_worker", "Invalid platform in heartbeat")
+			return
+		}
+	}
 	if strings.TrimSpace(in.WorkerID) == "" ||
 		!validEngines(in.Engines) || !validBackends(in.Backends) || !validTiers(in.Tiers) ||
 		!validStacks(in.Stacks) || !validPacks(in.Packs) || !validMissingDependencies(in.MissingDependencies) ||
-		!validRuntimeKind(in.RuntimeKind) || len(in.Platform) > 120 ||
-		len(in.WorkerVersion) > 80 ||
-		(in.ContractDigest != "" && !digestPattern.MatchString(in.ContractDigest)) ||
 		(in.MaxConcurrency != nil && (*in.MaxConcurrency < 0 || *in.MaxConcurrency > 256)) ||
-		(in.ActiveJobs != nil && (*in.ActiveJobs < 0 || *in.ActiveJobs > 256)) {
+		(in.ActiveJobs != nil && (*in.ActiveJobs < 0 || *in.ActiveJobs > 256)) ||
+		(in.ExternalActiveJobs != nil && (*in.ExternalActiveJobs < 0 || *in.ExternalActiveJobs > 256)) {
 		writeError(w, 400, "invalid_worker", "Invalid worker heartbeat payload")
 		return
 	}
@@ -183,11 +213,11 @@ func (a *API) workerHeartbeat(w http.ResponseWriter, r *http.Request) {
 		if in.Packs != nil {
 			worker.Packs = in.Packs
 		}
-		if in.WorkerVersion != "" {
-			worker.WorkerVersion = in.WorkerVersion
+		if in.WorkerVersion != nil {
+			worker.WorkerVersion = parsedVer
 		}
-		if in.ContractDigest != "" {
-			worker.ContractDigest = in.ContractDigest
+		if in.ContractDigest != nil {
+			worker.ContractDigest = parsedDigest
 		}
 		if in.MaxConcurrency != nil {
 			worker.MaxConcurrency = *in.MaxConcurrency
@@ -195,18 +225,23 @@ func (a *API) workerHeartbeat(w http.ResponseWriter, r *http.Request) {
 		if in.MissingDependencies != nil {
 			worker.MissingDependencies = in.MissingDependencies
 		}
-		if in.RuntimeKind != "" {
-			worker.RuntimeKind = in.RuntimeKind
+		if in.RuntimeKind != nil {
+			worker.RuntimeKind = parsedRuntime
 		}
-		if in.Platform != "" {
-			worker.Platform = in.Platform
+		if in.Platform != nil {
+			worker.Platform = parsedPlatform
 		}
-		ownedActive := countActiveLeases(s, worker.ID, now)
-		active := ownedActive
-		if in.ActiveJobs != nil && *in.ActiveJobs > active {
-			active = *in.ActiveJobs
+		held := countActiveLeases(s, worker.ID, now)
+		if in.ExternalActiveJobs != nil {
+			worker.ExternalActiveJobs = *in.ExternalActiveJobs
+		} else if in.ActiveJobs != nil {
+			ext := *in.ActiveJobs - held
+			if ext < 0 {
+				ext = 0
+			}
+			worker.ExternalActiveJobs = ext
 		}
-		worker.ActiveJobs = active
+		worker.ActiveJobs = held + worker.ExternalActiveJobs
 		worker.LastSeen = now
 		if worker.ActiveJobs > 0 {
 			worker.Status = "busy"
@@ -236,6 +271,7 @@ func (a *API) claim(w http.ResponseWriter, r *http.Request) {
 		ContractDigest      string              `json:"contract_digest"`
 		MaxConcurrency      *int                `json:"max_concurrency"`
 		ActiveJobs          *int                `json:"active_jobs"`
+		ExternalActiveJobs  *int                `json:"external_active_jobs"`
 		MissingDependencies map[string][]string `json:"missing_dependencies"`
 		WorkerID            string              `json:"worker_id"`
 		Mode                string              `json:"mode"`
@@ -249,7 +285,8 @@ func (a *API) claim(w http.ResponseWriter, r *http.Request) {
 		!validStacks(in.Stacks) || !validPacks(in.Packs) || !validMissingDependencies(in.MissingDependencies) ||
 		(in.ContractDigest != "" && !digestPattern.MatchString(in.ContractDigest)) ||
 		(in.MaxConcurrency != nil && (*in.MaxConcurrency < 0 || *in.MaxConcurrency > 256)) ||
-		(in.ActiveJobs != nil && (*in.ActiveJobs < 0 || *in.ActiveJobs > 256)) {
+		(in.ActiveJobs != nil && (*in.ActiveJobs < 0 || *in.ActiveJobs > 256)) ||
+		(in.ExternalActiveJobs != nil && (*in.ExternalActiveJobs < 0 || *in.ExternalActiveJobs > 256)) {
 		writeError(w, 400, "invalid_engine", "Invalid capability filter in claim request")
 		return
 	}
@@ -288,11 +325,11 @@ func (a *API) claim(w http.ResponseWriter, r *http.Request) {
 			return httpError{400, "forbidden_host_path", "Remote or open-source worker claim cannot contain host paths or commercial license markers"}
 		}
 		now := time.Now().UTC()
-		ownedActive := countActiveLeases(s, worker.ID, now)
+		held := countActiveLeases(s, worker.ID, now)
 		// Enforce heartbeat freshness before updating LastSeen: stale workers must re-register/heartbeat first.
 		if worker.LastSeen.IsZero() || now.Sub(worker.LastSeen) > a.workerHeartbeatTTL() {
 			worker.Status = "offline"
-			worker.ActiveJobs = ownedActive
+			worker.ActiveJobs = held + worker.ExternalActiveJobs
 			s.Workers[worker.ID] = worker
 			return nil
 		}
@@ -301,14 +338,16 @@ func (a *API) claim(w http.ResponseWriter, r *http.Request) {
 		if in.MaxConcurrency != nil && *in.MaxConcurrency < maxConc {
 			maxConc = *in.MaxConcurrency
 		}
-		effectiveActive := ownedActive
-		if worker.ActiveJobs > effectiveActive {
-			effectiveActive = worker.ActiveJobs
+		ext := worker.ExternalActiveJobs
+		if in.ExternalActiveJobs != nil && *in.ExternalActiveJobs > ext {
+			ext = *in.ExternalActiveJobs
 		}
-		if in.ActiveJobs != nil && *in.ActiveJobs > effectiveActive {
-			effectiveActive = *in.ActiveJobs
+		if in.ActiveJobs != nil && *in.ActiveJobs-held > ext {
+			ext = *in.ActiveJobs - held
 		}
+		effectiveActive := held + ext
 		if maxConc <= 0 || effectiveActive >= maxConc {
+			worker.ExternalActiveJobs = ext
 			worker.ActiveJobs = effectiveActive
 			if effectiveActive > 0 {
 				worker.Status = "busy"
@@ -322,6 +361,7 @@ func (a *API) claim(w http.ResponseWriter, r *http.Request) {
 			(in.WorkerVersion != "" && (!validWorkerVersion(in.WorkerVersion) || in.WorkerVersion != worker.WorkerVersion)) ||
 			!constantEqual(worker.ContractDigest, ContractDigest()) ||
 			(in.ContractDigest != "" && !constantEqual(in.ContractDigest, ContractDigest())) {
+			worker.ExternalActiveJobs = ext
 			worker.ActiveJobs = effectiveActive
 			if effectiveActive > 0 {
 				worker.Status = "busy"
@@ -347,7 +387,7 @@ func (a *API) claim(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if remoteRestricted {
-				if containsForbiddenRemoteValue(run) || !runAssetsReadyForRemote(s, run) {
+				if containsForbiddenRemoteValue(run) || !a.runAssetsReadyForRemote(s, run) {
 					continue
 				}
 			}
@@ -360,6 +400,7 @@ func (a *API) claim(w http.ResponseWriter, r *http.Request) {
 			return candidates[i].ID < candidates[j].ID
 		})
 		if len(candidates) == 0 {
+			worker.ExternalActiveJobs = ext
 			worker.ActiveJobs = effectiveActive
 			if effectiveActive > 0 {
 				worker.Status = "busy"
@@ -382,7 +423,8 @@ func (a *API) claim(w http.ResponseWriter, r *http.Request) {
 		}
 		leaseExpiresAt = expires
 		s.Leases[run.ID] = Lease{ID: leaseID, WorkerID: in.WorkerID, Token: token, ExpiresAt: expires, Deadline: deadline}
-		worker.ActiveJobs = effectiveActive + 1
+		worker.ExternalActiveJobs = ext
+		worker.ActiveJobs = held + 1 + ext
 		worker.Status = "busy"
 		s.Workers[worker.ID] = worker
 		addEvent(s, run.ID, "started", "Worker claimed the validated experiment", map[string]string{
@@ -414,8 +456,11 @@ func checkLease(s *State, id string, auth workerAuth, scope string, active bool)
 		return Run{}, Lease{}, notFound()
 	}
 	lease, ok := s.Leases[id]
-	if !ok || auth.WorkerID == "" || auth.LeaseToken == "" || lease.WorkerID != auth.WorkerID || !constantEqual(lease.Token, auth.LeaseToken) || (auth.LeaseID != "" && lease.ID != "" && lease.ID != auth.LeaseID) {
+	if !ok || auth.WorkerID == "" || auth.LeaseToken == "" || lease.WorkerID != auth.WorkerID || !constantEqual(lease.Token, auth.LeaseToken) {
 		return Run{}, Lease{}, httpError{403, "invalid_lease", "Lease does not belong to this worker"}
+	}
+	if lease.ID != "" && auth.LeaseID != lease.ID {
+		return Run{}, Lease{}, httpError{409, "invalid_lease", "Active lease requires matching lease_id"}
 	}
 	if scope != "" {
 		if worker, exists := s.Workers[lease.WorkerID]; exists && worker.CredentialScope != "" && worker.CredentialScope != scope {
@@ -430,9 +475,7 @@ func checkLease(s *State, id string, auth workerAuth, scope string, active bool)
 	}
 	now := time.Now().UTC()
 	if now.After(lease.ExpiresAt) || now.After(lease.Deadline) {
-		if active || run.Status != "completed" {
-			return Run{}, Lease{}, httpError{409, "lease_expired", "Worker lease or run time budget expired"}
-		}
+		return Run{}, Lease{}, httpError{409, "lease_expired", "Worker lease or run time budget expired"}
 	}
 	if active && run.Status != "running" {
 		return Run{}, Lease{}, conflict("Run is no longer running")
@@ -450,18 +493,18 @@ func (a *API) heartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cancelled := false
+	renewed := false
 	var leaseExpiresAt time.Time
 	err := a.Store.Update(func(s *State) error {
 		run, lease, err := checkLease(s, r.PathValue("id"), in.workerAuth, scope, false)
 		if err != nil {
 			return err
 		}
+		// Post-cancel heartbeat is an explicit stop notification: return 200 cancelled=true
+		// without extending the lease; all other write/download endpoints return 409.
 		if run.Status == "cancelled" {
 			cancelled = true
-			return nil
-		}
-		if run.Status == "completed" {
-			cancelled = false
+			renewed = false
 			return nil
 		}
 		if _, _, err = checkLease(s, run.ID, in.workerAuth, scope, true); err != nil {
@@ -477,9 +520,10 @@ func (a *API) heartbeat(w http.ResponseWriter, r *http.Request) {
 			lease.ExpiresAt = lease.Deadline
 		}
 		leaseExpiresAt = lease.ExpiresAt
+		renewed = true
 		s.Leases[run.ID] = lease
 		worker.LastSeen = now
-		worker.ActiveJobs = countActiveLeases(s, worker.ID, now)
+		worker.ActiveJobs = countActiveLeases(s, worker.ID, now) + worker.ExternalActiveJobs
 		if worker.ActiveJobs > 0 {
 			worker.Status = "busy"
 		}
@@ -490,7 +534,7 @@ func (a *API) heartbeat(w http.ResponseWriter, r *http.Request) {
 		handleError(w, err)
 		return
 	}
-	resp := map[string]any{"cancelled": cancelled}
+	resp := map[string]any{"cancelled": cancelled, "renewed": renewed}
 	if !leaseExpiresAt.IsZero() {
 		resp["lease_expires_at"] = leaseExpiresAt
 	}
@@ -590,6 +634,9 @@ func (a *API) complete(w http.ResponseWriter, r *http.Request) {
 				return httpError{400, "identity_mismatch", "Result provenance does not match approval-frozen backend"}
 			}
 		}
+		if !validSolverAdapterForFrozen(run.Spec.Version, frozen, in.Result) {
+			return httpError{400, "identity_mismatch", "Result solver_adapter does not match approval-frozen engine and backend"}
+		}
 		if err = ValidateResult(in.Result, *run.Spec); err != nil {
 			return httpError{400, "invalid_result", err.Error()}
 		}
@@ -615,7 +662,7 @@ func (a *API) complete(w http.ResponseWriter, r *http.Request) {
 		s.Runs[run.ID] = run
 		saveLessons(s, run)
 		worker := s.Workers[in.WorkerID]
-		worker.ActiveJobs = countActiveLeases(s, worker.ID, now)
+		worker.ActiveJobs = countActiveLeases(s, worker.ID, now) + worker.ExternalActiveJobs
 		if worker.ActiveJobs == 0 {
 			worker.Status = "idle"
 		} else {
@@ -675,7 +722,7 @@ func (a *API) fail(w http.ResponseWriter, r *http.Request) {
 		run.UpdatedAt = now
 		s.Runs[run.ID] = run
 		worker := s.Workers[in.WorkerID]
-		worker.ActiveJobs = countActiveLeases(s, worker.ID, now)
+		worker.ActiveJobs = countActiveLeases(s, worker.ID, now) + worker.ExternalActiveJobs
 		if worker.ActiveJobs == 0 {
 			worker.Status = "idle"
 		} else {
@@ -698,7 +745,7 @@ func (a *API) workerSource(w http.ResponseWriter, r *http.Request) {
 	st := a.Store.Snapshot()
 	scope := workerScopeFromContext(r.Context())
 	auth := workerAuth{WorkerID: r.Header.Get("X-Worker-Id"), LeaseID: r.Header.Get("X-Lease-Id"), LeaseToken: r.Header.Get("X-Lease-Token")}
-	run, _, err := checkLease(&st, r.PathValue("id"), auth, scope, true)
+	run, lease, err := checkLease(&st, r.PathValue("id"), auth, scope, true)
 	if err != nil {
 		handleError(w, err)
 		return
@@ -724,14 +771,15 @@ func (a *API) workerSource(w http.ResponseWriter, r *http.Request) {
 	if expectedSHA == "" {
 		expectedSHA = r.URL.Query().Get("sha256")
 	}
-	a.serveAssetChecked(w, r, asset, true, expectedSHA)
+	remoteCheck := isRemoteOrOpenSource(scope, st.Workers[lease.WorkerID])
+	a.serveAssetChecked(w, r, asset, true, expectedSHA, remoteCheck)
 }
 
 func (a *API) workerUpstream(w http.ResponseWriter, r *http.Request) {
 	st := a.Store.Snapshot()
 	scope := workerScopeFromContext(r.Context())
 	auth := workerAuth{WorkerID: r.Header.Get("X-Worker-Id"), LeaseID: r.Header.Get("X-Lease-Id"), LeaseToken: r.Header.Get("X-Lease-Token")}
-	run, _, err := checkLease(&st, r.PathValue("id"), auth, scope, true)
+	run, lease, err := checkLease(&st, r.PathValue("id"), auth, scope, true)
 	if err != nil {
 		handleError(w, err)
 		return
@@ -766,7 +814,8 @@ func (a *API) workerUpstream(w http.ResponseWriter, r *http.Request) {
 	if expectedSHA == "" {
 		expectedSHA = authorized.SHA256
 	}
-	a.serveAssetChecked(w, r, asset, true, expectedSHA)
+	remoteCheck := isRemoteOrOpenSource(scope, st.Workers[lease.WorkerID])
+	a.serveAssetChecked(w, r, asset, true, expectedSHA, remoteCheck)
 }
 
 func completionData(run Run) any {

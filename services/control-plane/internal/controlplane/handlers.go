@@ -160,8 +160,8 @@ func (a *API) storeUpload(w http.ResponseWriter, r *http.Request, projectID, run
 		return
 	}
 	expectedSHA := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Content-SHA256")))
-	if runID != "" && expectedSHA != "" && !digestPattern.MatchString(expectedSHA) {
-		writeError(w, 400, "artifact_digest_mismatch", "Invalid X-Content-SHA256 header")
+	if runID != "" && !digestPattern.MatchString(expectedSHA) {
+		writeError(w, 400, "artifact_digest_mismatch", "Worker artifact uploads require a valid X-Content-SHA256 header")
 		return
 	}
 	name := filepath.Base(strings.ReplaceAll(header.Filename, "\\", "/"))
@@ -203,12 +203,28 @@ func (a *API) storeUpload(w http.ResponseWriter, r *http.Request, projectID, run
 		return
 	}
 	actualSHA := hex.EncodeToString(hash.Sum(nil))
-	if runID != "" && expectedSHA != "" && !constantEqual(expectedSHA, actualSHA) {
+	if runID != "" && !constantEqual(expectedSHA, actualSHA) {
 		_ = assetsRoot.Remove(id)
 		writeError(w, 400, "artifact_digest_mismatch", "Uploaded artifact bytes do not match X-Content-SHA256")
 		return
 	}
-	asset := Asset{RunID: runID, ID: id, ProjectID: projectID, Name: name, Kind: strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), "."), Size: n, SHA256: actualSHA, CreatedAt: time.Now().UTC()}
+	kind := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
+	if remoteRestricted {
+		checkFile, openErr := assetsRoot.Open(id)
+		if openErr != nil {
+			_ = assetsRoot.Remove(id)
+			writeError(w, 500, "upload_failed", "Could not inspect uploaded artifact")
+			return
+		}
+		data, readErr := io.ReadAll(io.LimitReader(checkFile, maxBytes+1))
+		_ = checkFile.Close()
+		if readErr != nil || validateRemoteAssetContent(kind, data) != nil {
+			_ = assetsRoot.Remove(id)
+			writeError(w, 400, "forbidden_host_path", "Remote or open-source worker artifact content failed host-path, license, or format isolation checks")
+			return
+		}
+	}
+	asset := Asset{RunID: runID, ID: id, ProjectID: projectID, Name: name, Kind: kind, Size: n, SHA256: actualSHA, CreatedAt: time.Now().UTC()}
 	if err = a.Store.Update(func(s *State) error {
 		if runID != "" {
 			if _, _, err := checkLease(s, runID, auth, scope, true); err != nil {
@@ -226,9 +242,9 @@ func (a *API) storeUpload(w http.ResponseWriter, r *http.Request, projectID, run
 	writeJSON(w, 201, asset)
 }
 func (a *API) serveAsset(w http.ResponseWriter, r *http.Request, asset Asset) {
-	a.serveAssetChecked(w, r, asset, false, "")
+	a.serveAssetChecked(w, r, asset, false, "", false)
 }
-func (a *API) serveAssetChecked(w http.ResponseWriter, r *http.Request, asset Asset, verifyDigest bool, expectedSHA string) {
+func (a *API) serveAssetChecked(w http.ResponseWriter, r *http.Request, asset Asset, verifyDigest bool, expectedSHA string, remoteCheck bool) {
 	if expectedSHA != "" {
 		expectedSHA = strings.ToLower(strings.TrimSpace(expectedSHA))
 		if !digestPattern.MatchString(expectedSHA) || !constantEqual(expectedSHA, asset.SHA256) {
@@ -242,16 +258,37 @@ func (a *API) serveAssetChecked(w http.ResponseWriter, r *http.Request, asset As
 		return
 	}
 	defer f.Close()
-	if verifyDigest {
-		h := sha256.New()
-		if _, err := io.Copy(h, f); err != nil {
-			writeError(w, 500, "asset_read_error", "Could not verify stored asset integrity")
-			return
+	if verifyDigest || remoteCheck {
+		limit := a.Config.MaxAssetBytes
+		if limit <= 0 {
+			limit = 256 << 20
 		}
-		actual := hex.EncodeToString(h.Sum(nil))
-		if !constantEqual(actual, asset.SHA256) {
-			writeError(w, 409, "artifact_digest_mismatch", "Stored asset content does not match recorded SHA-256")
-			return
+		if remoteCheck {
+			data, err := io.ReadAll(io.LimitReader(f, limit+1))
+			if err != nil || int64(len(data)) > limit {
+				writeError(w, 500, "asset_read_error", "Could not verify stored asset integrity")
+				return
+			}
+			sum := sha256.Sum256(data)
+			if !constantEqual(hex.EncodeToString(sum[:]), asset.SHA256) {
+				writeError(w, 409, "artifact_digest_mismatch", "Stored asset content does not match recorded SHA-256")
+				return
+			}
+			if validateRemoteAssetContent(asset.Kind, data) != nil {
+				writeError(w, 403, "forbidden_host_path", "Asset content or format is forbidden for remote or open-source workers")
+				return
+			}
+		} else {
+			h := sha256.New()
+			if _, err := io.Copy(h, f); err != nil {
+				writeError(w, 500, "asset_read_error", "Could not verify stored asset integrity")
+				return
+			}
+			actual := hex.EncodeToString(h.Sum(nil))
+			if !constantEqual(actual, asset.SHA256) {
+				writeError(w, 409, "artifact_digest_mismatch", "Stored asset content does not match recorded SHA-256")
+				return
+			}
 		}
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			writeError(w, 500, "asset_read_error", "Could not rewind verified asset")
@@ -508,6 +545,9 @@ func (a *API) plan(run Run, version string) {
 			r.Status = "awaiting_review"
 			r.RequiredCapabilities = nil
 		} else {
+			if err := a.pinUpstreamArtifactDigests(s, r, &out.Spec); err != nil {
+				return err
+			}
 			frozen, err := resolveRequiredCapabilities(out.Spec)
 			if err != nil {
 				return err
@@ -567,7 +607,7 @@ func (a *API) cancelRun(w http.ResponseWriter, r *http.Request) {
 			s.Runs[id] = run
 			if l, ok := s.Leases[id]; ok {
 				if w, exists := s.Workers[l.WorkerID]; exists {
-					w.ActiveJobs = countActiveLeases(s, w.ID, now)
+					w.ActiveJobs = countActiveLeases(s, w.ID, now) + w.ExternalActiveJobs
 					if w.ActiveJobs == 0 && w.Status == "busy" {
 						w.Status = "idle"
 					}

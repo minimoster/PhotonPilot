@@ -365,6 +365,7 @@ type WorkerStatus struct {
 	ContractDigest      string              `json:"contract_digest,omitempty"`
 	MaxConcurrency      int                 `json:"max_concurrency"`
 	ActiveJobs          int                 `json:"active_jobs"`
+	ExternalActiveJobs  int                 `json:"external_active_jobs,omitempty"`
 	MissingDependencies map[string][]string `json:"missing_dependencies,omitempty"`
 	RuntimeKind         string              `json:"runtime_kind,omitempty"`
 	Platform            string              `json:"platform,omitempty"`

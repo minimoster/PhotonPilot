@@ -330,6 +330,7 @@ class GoPythonV2ParityHTTPTest(unittest.TestCase):
                 bad_result = _sample_result()
                 bad_result["backend_id"] = "l0_analytic"
                 bad_result["fidelity_tier"] = "L0_analytic"
+                bad_result["solver_adapter"] = "mode_fde_analytic_demo"
                 bad_result["solver_telemetry"] = {"status": "converged", "residual": 0.05, "diverged": False}
                 bad_result["mode_table"] = [{"mode_index": 1, "neff": 2.4, "overlap": 1.25}]
                 bad_result["thermal_summary"] = {"min_k": 300, "max_k": 900, "domain_ok": True}

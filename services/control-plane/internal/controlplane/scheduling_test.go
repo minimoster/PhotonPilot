@@ -52,7 +52,7 @@ func newScopedFixture(t *testing.T, mutate func(*Spec, *string), heartbeatTTL ti
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(api.Handler())
-	f := &fixture{t: t, api: api, server: server, harness: h}
+	f := &fixture{t: t, api: api, server: server, harness: h, leases: map[string]string{}}
 	t.Cleanup(func() { server.Close(); api.Close(); h.Close() })
 	code, b := f.do("POST", "/api/projects", map[string]any{"name": "P2b-2 tests", "description": "fixture"}, testUserToken)
 	if code != 201 {
@@ -223,6 +223,7 @@ func TestFreezeOnApprovalAndCompletionIdentityVerification(t *testing.T) {
 	validRes.Provenance = "open-numerical"
 	validRes.ValidationStatus = "needs_review"
 	validRes.EstimatedUnitCost = 10
+	validRes.SolverAdapter = "mode_fde_l1_fdms"
 
 	basePayload := func() map[string]any {
 		return map[string]any{
@@ -237,14 +238,19 @@ func TestFreezeOnApprovalAndCompletionIdentityVerification(t *testing.T) {
 		}
 	}
 
-	// Wrong lease_id rejected with 403.
+	// Wrong or omitted lease_id rejected with 409 (M4).
 	wrongLeaseID := basePayload()
 	wrongLeaseID["lease_id"] = "lid_wrong"
-	if code, _ := f.do("POST", "/api/worker/runs/"+run.ID+"/complete", wrongLeaseID, testWorkerToken); code != 403 {
-		t.Fatalf("wrong lease_id got %d want 403", code)
+	if code, _ := f.do("POST", "/api/worker/runs/"+run.ID+"/complete", wrongLeaseID, testWorkerToken); code != 409 {
+		t.Fatalf("wrong lease_id got %d want 409", code)
+	}
+	missingLeaseID := basePayload()
+	delete(missingLeaseID, "lease_id")
+	if code, _ := f.do("POST", "/api/worker/runs/"+run.ID+"/complete", missingLeaseID, testWorkerToken); code != 409 {
+		t.Fatalf("missing lease_id got %d want 409", code)
 	}
 
-	// Tampering any identity field must be rejected with 400 identity_mismatch.
+	// Tampering any identity field (including solver_adapter per H1) must be rejected with 400 identity_mismatch.
 	tamperCases := []struct {
 		name   string
 		mutate func(map[string]any)
@@ -267,6 +273,21 @@ func TestFreezeOnApprovalAndCompletionIdentityVerification(t *testing.T) {
 		{"empty_result_backend", func(p map[string]any) {
 			r := validRes
 			r.BackendID = ""
+			p["result"] = r
+		}},
+		{"h1_adapter_heat_lumerical", func(p map[string]any) {
+			r := validRes
+			r.SolverAdapter = "heat_lumerical"
+			p["result"] = r
+		}},
+		{"h1_adapter_analytic_demo", func(p map[string]any) {
+			r := validRes
+			r.SolverAdapter = "mode_fde_analytic_demo"
+			p["result"] = r
+		}},
+		{"h1_adapter_empty", func(p map[string]any) {
+			r := validRes
+			r.SolverAdapter = ""
 			p["result"] = r
 		}},
 	}
@@ -379,7 +400,10 @@ func TestRevokedExpiredLeaseFencesAllWorkerWrites(t *testing.T) {
 	r := universalResult()
 	r.BackendID = "l0_analytic"
 	r.FidelityTier = "L0_analytic"
-	if code, b := f.do("POST", base+"/complete", completePayload("w-stale", claimed.LeaseToken, run, r), testWorkerToken); code != 409 {
+	r.SolverAdapter = "mode_fde_analytic_demo"
+	staleComp := f.completePayload("w-stale", claimed.LeaseToken, run, r)
+	staleComp["lease_id"] = claimed.LeaseID
+	if code, b := f.do("POST", base+"/complete", staleComp, testWorkerToken); code != 409 {
 		t.Fatalf("stale complete got %d %s want 409", code, b)
 	}
 	// 6. Stale fail -> 409 (must not overwrite reaper error)
@@ -610,8 +634,23 @@ func TestOpenSourceCredentialScopeAndHostPathIsolation(t *testing.T) {
 	if code := uploadWithHeader(`C:\temp\out.sparam`, "abc", ""); code != 400 {
 		t.Fatalf("Windows path upload filename got %d want 400", code)
 	}
+	// M2: omitting X-Content-SHA256 on worker artifact upload is rejected with 400.
+	if code := uploadWithHeader("nohash.sparam", "abc", ""); code != 400 {
+		t.Fatalf("missing X-Content-SHA256 upload got %d want 400", code)
+	}
 	if code := uploadWithHeader("out.sparam", "abc", strings.Repeat("f", 64)); code != 400 {
 		t.Fatalf("tampered X-Content-SHA256 upload got %d want 400", code)
+	}
+	// H4: clean filename whose body contains D:/demo LM_LICENSE_FILE is rejected with 400 even with valid SHA-256.
+	poisonBody := "header\nD:/demo LM_LICENSE_FILE=1055@host\n"
+	poisonSum := sha256.Sum256([]byte(poisonBody))
+	if code := uploadWithHeader("clean_name.sparam", poisonBody, hex.EncodeToString(poisonSum[:])); code != 400 {
+		t.Fatalf("poisoned body upload got %d want 400", code)
+	}
+	// H4: non-whitelisted binary (.mat) upload by remote WSL2 worker is rejected with 400.
+	matSum := sha256.Sum256([]byte("binary-mat-bytes"))
+	if code := uploadWithHeader("thermal.mat", "binary-mat-bytes", hex.EncodeToString(matSum[:])); code != 400 {
+		t.Fatalf("binary .mat upload by WSL2 worker got %d want 400", code)
 	}
 	goodSum := sha256.Sum256([]byte("abc"))
 	if code := uploadWithHeader("out.sparam", "abc", hex.EncodeToString(goodSum[:])); code != 201 {
@@ -630,6 +669,343 @@ func TestOpenSourceCredentialScopeAndHostPathIsolation(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 409 {
 		t.Fatalf("corrupted on-disk asset got %d want 409", resp.StatusCode)
+	}
+}
+
+func TestExternalOccupancyPreservedAcrossLeaseRenewalH2(t *testing.T) {
+	s := universalSpec()
+	f := newScopedFixture(t, func(sp *Spec, _ *string) { *sp = s }, time.Minute)
+	run1 := f.createAndApproveV2(s, Budget{MaxTrials: 1, TimeoutSeconds: 300})
+	run2 := f.createAndApproveV2(s, Budget{MaxTrials: 1, TimeoutSeconds: 300})
+	_ = f.createAndApproveV2(s, Budget{MaxTrials: 1, TimeoutSeconds: 300})
+
+	cap := defaultWorkerCapabilities("w-h2", "demo")
+	cap["max_concurrency"] = 2
+	cap["active_jobs"] = 1
+	if code, b := f.do("POST", "/api/worker/register", cap, testWorkerToken); code != 200 {
+		t.Fatalf("register w-h2: %d %s", code, b)
+	}
+
+	// Claim #1 succeeds -> active_jobs=2 (1 held + 1 external).
+	got1, tok1 := f.claim("w-h2", "demo")
+	if got1 == nil || got1.ID != run1.ID {
+		t.Fatalf("expected run1 %s, got %+v", run1.ID, got1)
+	}
+	wSnap := f.api.Store.Snapshot().Workers["w-h2"]
+	if wSnap.ActiveJobs != 2 || wSnap.ExternalActiveJobs != 1 {
+		t.Fatalf("expected active=2 external=1 after claim #1, got %+v", wSnap)
+	}
+
+	// Renew lease on run1: MUST NOT drop external occupancy!
+	code, b := f.do("POST", "/api/worker/runs/"+run1.ID+"/heartbeat", map[string]any{
+		"worker_id":   "w-h2",
+		"lease_id":    f.leaseID(tok1),
+		"lease_token": tok1,
+	}, testWorkerToken)
+	if code != 200 {
+		t.Fatalf("heartbeat run1: %d %s", code, b)
+	}
+	wSnap = f.api.Store.Snapshot().Workers["w-h2"]
+	if wSnap.ActiveJobs != 2 || wSnap.ExternalActiveJobs != 1 {
+		t.Fatalf("renewal dropped external occupancy: %+v", wSnap)
+	}
+
+	// Claim #2 MUST be rejected (run: null) even under concurrent claims — zero over-dispatch!
+	var wg sync.WaitGroup
+	claimedCount := make(chan int, 4)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r, _ := f.claim("w-h2", "demo")
+			if r != nil {
+				claimedCount <- 1
+			}
+		}()
+	}
+	wg.Wait()
+	close(claimedCount)
+	if len(claimedCount) != 0 {
+		t.Fatalf("over-dispatched %d runs while external+held == max_concurrency", len(claimedCount))
+	}
+
+	// Complete run1 -> active drops to 1 (external=1 preserved) -> claim run2 succeeds, run3 rejected.
+	res := universalResult()
+	res.BackendID = "l0_analytic"
+	res.FidelityTier = "L0_analytic"
+	res.SolverAdapter = "mode_fde_analytic_demo"
+	if code, b := f.do("POST", "/api/worker/runs/"+run1.ID+"/complete", f.completePayload("w-h2", tok1, *got1, res), testWorkerToken); code != 200 {
+		t.Fatalf("complete run1: %d %s", code, b)
+	}
+	got2, _ := f.claim("w-h2", "demo")
+	if got2 == nil || got2.ID != run2.ID {
+		t.Fatalf("expected run2 after run1 completed, got %+v", got2)
+	}
+	if got3, _ := f.claim("w-h2", "demo"); got3 != nil {
+		t.Fatalf("expected run3 rejected at capacity, got %s", got3.ID)
+	}
+}
+
+func TestRemoteAssetBodyIsolationOutboundAndDownloadH4(t *testing.T) {
+	s := universalSpec()
+	f := newScopedFixture(t, func(sp *Spec, _ *string) { *sp = s }, time.Minute)
+
+	wslCap := defaultWorkerCapabilities("wsl-h4", "demo")
+	wslCap["runtime_kind"] = "wsl2-linux"
+	wslCap["platform"] = "linux-wsl2"
+	if code, b := f.do("POST", "/api/worker/register", wslCap, testOpenSourceToken); code != 200 {
+		t.Fatalf("register wsl-h4: %d %s", code, b)
+	}
+
+	// Clean filename, poisoned body containing Windows drive path + LM_LICENSE_FILE.
+	poisoned := f.upload("clean_splitter.sparam", "('p1','TE',1,'p2',1,'transmission')\n# D:/demo LM_LICENSE_FILE=1055@host\n")
+	sPoison := universalSpec()
+	sPoison.UpstreamArtifacts = []Artifact{{Role: "sparam_compact_model", AssetID: poisoned.ID, SHA256: poisoned.SHA256}}
+	poisonRun := f.createAndApproveV2(sPoison, Budget{MaxTrials: 1, TimeoutSeconds: 300})
+
+	// Non-whitelisted binary (.mat) upstream must not be dispatched to WSL2 open-source worker.
+	binMat := f.upload("thermal.mat", "MATLAB 5.0 MAT-file binary bytes")
+	sBin := universalSpec()
+	sBin.UpstreamArtifacts = []Artifact{{Role: "temperature_map", AssetID: binMat.ID, SHA256: binMat.SHA256}}
+	_ = f.createAndApproveV2(sBin, Budget{MaxTrials: 1, TimeoutSeconds: 300})
+
+	// Outbound claim must refuse both poisoned text asset and unverified binary asset.
+	code, b := f.do("POST", "/api/worker/claim", map[string]any{"worker_id": "wsl-h4", "mode": "demo"}, testOpenSourceToken)
+	if code != 200 || !bytes.Contains(b, []byte(`"run":null`)) {
+		t.Fatalf("WSL2 worker claimed run with poisoned/binary upstream asset: %d %s", code, b)
+	}
+
+	// Even if a WSL2 worker somehow holds a lease on poisonRun, direct GET /upstream/{asset} must return 403.
+	cleanAsset := f.upload("ok.sparam", "('p1','TE',1,'p2',1,'transmission')\n")
+	sClean := universalSpec()
+	sClean.UpstreamArtifacts = []Artifact{{Role: "sparam_compact_model", AssetID: cleanAsset.ID, SHA256: cleanAsset.SHA256}}
+	cleanRun := f.createAndApproveV2(sClean, Budget{MaxTrials: 1, TimeoutSeconds: 300})
+	code, b = f.do("POST", "/api/worker/claim", map[string]any{"worker_id": "wsl-h4", "mode": "demo"}, testOpenSourceToken)
+	if code != 200 {
+		t.Fatalf("claim clean: %d %s", code, b)
+	}
+	var claimed struct {
+		Run        *Run   `json:"run"`
+		LeaseID    string `json:"lease_id"`
+		LeaseToken string `json:"lease_token"`
+	}
+	_ = json.Unmarshal(b, &claimed)
+	if claimed.Run == nil || claimed.Run.ID != cleanRun.ID {
+		t.Fatalf("expected cleanRun %s, got %s", cleanRun.ID, b)
+	}
+	// Inject poisonRun's asset reference into cleanRun in store to test download-time body defense directly.
+	if err := f.api.Store.Update(func(st *State) error {
+		r := st.Runs[cleanRun.ID]
+		r.Spec.UpstreamArtifacts = append(r.Spec.UpstreamArtifacts, Artifact{Role: "sparam_compact_model", AssetID: poisoned.ID, SHA256: poisoned.SHA256})
+		st.Runs[cleanRun.ID] = r
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = poisonRun
+	req, _ := http.NewRequest("GET", f.server.URL+"/api/worker/runs/"+cleanRun.ID+"/upstream/"+poisoned.ID+"?sha256="+poisoned.SHA256, nil)
+	req.Header.Set("Authorization", "Bearer "+testOpenSourceToken)
+	req.Header.Set("X-Worker-Id", "wsl-h4")
+	req.Header.Set("X-Lease-Id", claimed.LeaseID)
+	req.Header.Set("X-Lease-Token", claimed.LeaseToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 403 {
+		t.Fatalf("direct download of poisoned body to WSL2 worker got %d want 403", resp.StatusCode)
+	}
+}
+
+func TestLegacyQueuedSnapshotMigrationM1(t *testing.T) {
+	f := newScopedFixture(t, nil, time.Minute)
+	up := f.upload("legacy.sparam", "clean-sparam")
+	validLegacySpec := universalSpec()
+	validLegacySpec.UpstreamArtifacts = []Artifact{{Role: "sparam_compact_model", AssetID: up.ID}} // omitted sha256 to verify M1+M2 pinning
+
+	badLegacySpec := universalSpec()
+	badLegacySpec.UpstreamArtifacts = []Artifact{{Role: "sparam_compact_model", AssetID: "asset_missing_999"}}
+
+	now := time.Now().UTC()
+	if err := f.api.Store.Update(func(st *State) error {
+		st.Runs["run_legacy_ok"] = Run{
+			ID: "run_legacy_ok", ProjectID: f.project.ID, Title: "Legacy valid", Request: "test",
+			Workflow: "design", Runtime: "demo", ExecutionMode: "demo", Status: "queued",
+			Budget: Budget{MaxTrials: 1, TimeoutSeconds: 300}, RequireReview: true,
+			Spec: &validLegacySpec, RequiredCapabilities: nil, CreatedAt: now, UpdatedAt: now,
+		}
+		st.Runs["run_legacy_bad"] = Run{
+			ID: "run_legacy_bad", ProjectID: f.project.ID, Title: "Legacy broken", Request: "test",
+			Workflow: "design", Runtime: "demo", ExecutionMode: "demo", Status: "queued",
+			Budget: Budget{MaxTrials: 1, TimeoutSeconds: 300}, RequireReview: true,
+			Spec: &badLegacySpec, RequiredCapabilities: nil, CreatedAt: now, UpdatedAt: now,
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := f.api.Config
+	f.server.Close()
+	f.api.Close()
+	restarted, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(restarted.Handler())
+	t.Cleanup(func() { srv.Close(); restarted.Close() })
+	f.api, f.server = restarted, srv
+
+	snap := restarted.Store.Snapshot()
+	migrated := snap.Runs["run_legacy_ok"]
+	if migrated.Status != "queued" || migrated.RequiredCapabilities == nil || migrated.RequiredCapabilities.BackendID != "l0_analytic" {
+		t.Fatalf("valid legacy queued run not migrated: %+v", migrated)
+	}
+	if migrated.Spec.UpstreamArtifacts[0].SHA256 != up.SHA256 {
+		t.Fatalf("legacy migration did not pin upstream sha256: %+v", migrated.Spec.UpstreamArtifacts)
+	}
+	rejected := snap.Runs["run_legacy_bad"]
+	if rejected.Status != "failed" || rejected.Diagnostic == nil || rejected.Diagnostic.Code != "GUARDRAIL_REJECTED" {
+		t.Fatalf("unmigratable legacy queued run left stuck or missing diagnostic: %+v", rejected)
+	}
+
+	// Matching worker can now claim the migrated legacy run.
+	f.register("w-legacy-ok", "demo")
+	got, _ := f.claim("w-legacy-ok", "demo")
+	if got == nil || got.ID != "run_legacy_ok" {
+		t.Fatalf("migrated legacy run not claimable: %+v", got)
+	}
+}
+
+func TestApprovalPinsOmittedUpstreamSHA256M2(t *testing.T) {
+	s := universalSpec()
+	f := newScopedFixture(t, func(sp *Spec, _ *string) { *sp = s }, time.Minute)
+	up := f.upload("pinme.sparam", "pinned-bytes")
+	s.UpstreamArtifacts = []Artifact{{Role: "sparam_compact_model", AssetID: up.ID}} // intentionally omit SHA256
+	approved := f.createAndApproveV2(s, Budget{MaxTrials: 1, TimeoutSeconds: 300})
+	if len(approved.Spec.UpstreamArtifacts) != 1 || approved.Spec.UpstreamArtifacts[0].SHA256 != up.SHA256 {
+		t.Fatalf("approval did not pin upstream sha256: %+v", approved.Spec.UpstreamArtifacts)
+	}
+}
+
+func TestSemVerPrereleaseAndHeartbeatExplicitEmptyM3(t *testing.T) {
+	// SemVer 2.0 unit check: 0.3.0-rc.1 < 0.3.0 < 0.3.1-rc.1 < 0.3.2
+	for _, bad := range []string{"0.2.9", "0.3.0-rc.1", "0.3.0-alpha.1", "0.3.0-01", "0.03.0", "bad", ""} {
+		if validWorkerVersion(bad) {
+			t.Fatalf("accepted invalid/prerelease version %q", bad)
+		}
+	}
+	for _, good := range []string{"0.3.0", "0.3.0+build.1", "0.3.1-rc.1", "0.3.2", "v1.0.0"} {
+		if !validWorkerVersion(good) {
+			t.Fatalf("rejected valid version %q", good)
+		}
+	}
+
+	s := universalSpec()
+	f := newScopedFixture(t, func(sp *Spec, _ *string) { *sp = s }, 100*time.Millisecond)
+	_ = f.createAndApproveV2(s, Budget{MaxTrials: 1, TimeoutSeconds: 300})
+
+	// Worker with 0.3.0-rc.1 cannot claim.
+	rcCap := defaultWorkerCapabilities("w-rc", "demo")
+	rcCap["worker_version"] = "0.3.0-rc.1"
+	if code, b := f.do("POST", "/api/worker/register", rcCap, testWorkerToken); code != 200 {
+		t.Fatalf("register rc worker: %d %s", code, b)
+	}
+	if got, _ := f.claim("w-rc", "demo"); got != nil {
+		t.Fatalf("0.3.0-rc.1 worker claimed run %s", got.ID)
+	}
+
+	// Heartbeat with explicit empty worker_version or contract_digest returns 400 and MUST NOT refresh LastSeen.
+	f.register("w-hb", "demo")
+	beforeSeen := f.api.Store.Snapshot().Workers["w-hb"].LastSeen
+	time.Sleep(30 * time.Millisecond)
+	for _, body := range []map[string]any{
+		{"worker_id": "w-hb", "worker_version": ""},
+		{"worker_id": "w-hb", "worker_version": "0.3.0-rc.1"},
+		{"worker_id": "w-hb", "contract_digest": ""},
+		{"worker_id": "w-hb", "contract_digest": "not-a-digest"},
+	} {
+		code, resp := f.do("POST", "/api/worker/heartbeat", body, testWorkerToken)
+		if code != 400 {
+			t.Fatalf("heartbeat %+v: got %d %s want 400", body, code, resp)
+		}
+		afterSeen := f.api.Store.Snapshot().Workers["w-hb"].LastSeen
+		if !afterSeen.Equal(beforeSeen) {
+			t.Fatalf("invalid heartbeat %+v mutated LastSeen from %v to %v", body, beforeSeen, afterSeen)
+		}
+	}
+}
+
+func TestLeaseIDFencingExpiredCompletedAndCancelStopContractM4L1(t *testing.T) {
+	s := universalSpec()
+	f := newScopedFixture(t, func(sp *Spec, _ *string) { *sp = s }, time.Minute)
+	run := f.createAndApproveV2(s, Budget{MaxTrials: 1, TimeoutSeconds: 300})
+	f.register("w-m4", "demo")
+	got, tok := f.claim("w-m4", "demo")
+	lid := f.leaseID(tok)
+	base := "/api/worker/runs/" + run.ID
+
+	// M4: omitting lease_id on active lease heartbeat/events/fail returns 409.
+	if code, _ := f.do("POST", base+"/heartbeat", map[string]any{"worker_id": "w-m4", "lease_token": tok}, testWorkerToken); code != 409 {
+		t.Fatalf("heartbeat missing lease_id got %d want 409", code)
+	}
+	if code, _ := f.do("POST", base+"/events", map[string]any{"worker_id": "w-m4", "lease_token": tok, "type": "progress", "message": "x"}, testWorkerToken); code != 409 {
+		t.Fatalf("events missing lease_id got %d want 409", code)
+	}
+	if code, _ := f.do("POST", base+"/fail", map[string]any{"worker_id": "w-m4", "lease_token": tok, "error": "x"}, testWorkerToken); code != 409 {
+		t.Fatalf("fail missing lease_id got %d want 409", code)
+	}
+
+	// Complete run normally with valid lease_id.
+	res := universalResult()
+	res.BackendID = "l0_analytic"
+	res.FidelityTier = "L0_analytic"
+	res.SolverAdapter = "mode_fde_analytic_demo"
+	compPayload := f.completePayload("w-m4", tok, *got, res)
+	if code, b := f.do("POST", base+"/complete", compPayload, testWorkerToken); code != 200 {
+		t.Fatalf("complete: %d %s", code, b)
+	}
+	// While lease is still unexpired: repeat complete is idempotent 200, heartbeat returns 409.
+	if code, _ := f.do("POST", base+"/complete", compPayload, testWorkerToken); code != 200 {
+		t.Fatalf("unexpired repeat complete got %d want 200", code)
+	}
+	if code, _ := f.do("POST", base+"/heartbeat", map[string]any{"worker_id": "w-m4", "lease_id": lid, "lease_token": tok}, testWorkerToken); code != 409 {
+		t.Fatalf("heartbeat on completed run got %d want 409", code)
+	}
+
+	// Expire lease on completed run -> BOTH heartbeat AND repeat complete MUST return 409!
+	if err := f.api.Store.Update(func(st *State) error {
+		l := st.Leases[run.ID]
+		l.ExpiresAt = time.Now().Add(-time.Second)
+		st.Leases[run.ID] = l
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := f.do("POST", base+"/heartbeat", map[string]any{"worker_id": "w-m4", "lease_id": lid, "lease_token": tok}, testWorkerToken); code != 409 {
+		t.Fatalf("expired completed heartbeat got %d want 409", code)
+	}
+	if code, _ := f.do("POST", base+"/complete", compPayload, testWorkerToken); code != 409 {
+		t.Fatalf("expired completed repeat complete got %d want 409", code)
+	}
+
+	// L1: cancelled run heartbeat returns 200 cancelled=true, renewed=false without extending lease.
+	runCancel := f.createAndApproveV2(s, Budget{MaxTrials: 1, TimeoutSeconds: 300})
+	_, tokC := f.claim("w-m4", "demo")
+	lidC := f.leaseID(tokC)
+	expBefore := f.api.Store.Snapshot().Leases[runCancel.ID].ExpiresAt
+	if code, _ := f.do("POST", "/api/runs/"+runCancel.ID+"/cancel", nil, testUserToken); code != 200 {
+		t.Fatalf("cancel: %d", code)
+	}
+	time.Sleep(20 * time.Millisecond)
+	code, b := f.do("POST", "/api/worker/runs/"+runCancel.ID+"/heartbeat", map[string]any{"worker_id": "w-m4", "lease_id": lidC, "lease_token": tokC}, testWorkerToken)
+	if code != 200 || !bytes.Contains(b, []byte(`"cancelled":true`)) || !bytes.Contains(b, []byte(`"renewed":false`)) {
+		t.Fatalf("cancelled heartbeat got %d %s", code, b)
+	}
+	expAfter := f.api.Store.Snapshot().Leases[runCancel.ID].ExpiresAt
+	if !expAfter.Equal(expBefore) {
+		t.Fatalf("cancelled heartbeat extended lease expiry from %v to %v", expBefore, expAfter)
 	}
 }
 

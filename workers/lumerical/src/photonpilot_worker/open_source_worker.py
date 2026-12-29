@@ -44,6 +44,26 @@ _LICENSE_LEAK_RE = re.compile(
     r"(?i)\b(?:lm_license_file|ansyslmd_license_file|ansysli_servers|ansys_license|"
     r"lumerical_python_path|lumerical_mapping_file|flexlm_license|lumapi)\b"
 )
+ALLOWED_REMOTE_TEXT_SUFFIXES = frozenset({".sparam", ".json", ".txt", ".csv"})
+
+
+def validate_remote_artifact_bytes(suffix: str, data: bytes) -> None:
+    """Validate remote artifact body in memory before writing to disk (H4)."""
+    ext = suffix.lower()
+    if ext not in ALLOWED_REMOTE_TEXT_SUFFIXES:
+        raise ValueError(f"Artifact extension '{ext}' is not an allowed remote text format")
+    if b"\x00" in data:
+        raise ValueError("Remote text artifact contains binary NUL bytes")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Remote text artifact is not valid UTF-8") from exc
+    if contains_forbidden_host_content(text):
+        raise ValueError("Remote artifact content contains forbidden host path or commercial license marker")
+    if ext == ".json":
+        parsed = json.loads(text)
+        if contains_forbidden_host_content(parsed):
+            raise ValueError("Remote JSON artifact contains forbidden host path or commercial license marker")
 
 
 def contains_forbidden_host_content(value: Any) -> bool:
@@ -270,6 +290,8 @@ class OpenSourceWorker:
                 upstream_dir,
                 expected_sha256=pinned_sha,
                 lease_id=lease_id,
+                trusted_root=work_dir,
+                content_validator=validate_remote_artifact_bytes,
             )
             manifest.append(
                 {
@@ -385,12 +407,18 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("PHOTONPILOT_OPEN_SOURCE_WORKER_TOKEN (or OPEN_SOURCE_WORKER_TOKEN) is required")
     worker_id = (
         os.environ.get("PHOTONPILOT_OPEN_SOURCE_WORKER_ID")
+        or os.environ.get("PHOTONPILOT_WORKER_ID")
         or os.environ.get("WORKER_ID")
         or "wsl2-open-source-worker"
     )
+    runtime_kind = (
+        os.environ.get("PHOTONPILOT_RUNTIME_KIND")
+        or os.environ.get("PHOTONPILOT_WORKER_RUNTIME")
+        or ""
+    ).strip() or None
     work_dir = os.environ.get("PHOTONPILOT_WORK_DIR", ".data/open-source-worker")
     client = Client(control_url, token)
-    worker = OpenSourceWorker(client, worker_id, work_dir, max_concurrency=max_conc)
+    worker = OpenSourceWorker(client, worker_id, work_dir, max_concurrency=max_conc, runtime_kind=runtime_kind)
     signal.signal(signal.SIGINT, worker.stop)
     signal.signal(signal.SIGTERM, worker.stop)
     print(f"PhotonPilot WSL2/Linux idle open-source worker id={worker_id} url={control_url}", flush=True)

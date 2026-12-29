@@ -67,6 +67,9 @@ func (a *API) approveRun(w http.ResponseWriter, r *http.Request) {
 		if err := validateAssets(s, run, approved); err != nil {
 			return httpError{400, "invalid_source", err.Error()}
 		}
+		if err := a.pinUpstreamArtifactDigests(s, run, &approved); err != nil {
+			return httpError{400, "invalid_source", err.Error()}
+		}
 		frozen, err := resolveRequiredCapabilities(approved)
 		if err != nil {
 			return httpError{400, "invalid_spec", err.Error()}

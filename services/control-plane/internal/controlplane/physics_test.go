@@ -51,7 +51,7 @@ func TestEnergyIsStoredRatherThanLost(t *testing.T) {
 		t.Fatal(r.Evidence)
 	}
 	r.Evidence.Verdict = "supported"
-	payload := completePayload("worker-new", lease, run, r)
+	payload := f.completePayload("worker-new", lease, run, r)
 	path := "/api/worker/runs/" + run.ID + "/complete"
 	if code, _ := f.do("POST", path, payload, testWorkerToken); code != 400 {
 		t.Fatal(code)

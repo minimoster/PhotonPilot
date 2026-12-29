@@ -2,6 +2,8 @@ package controlplane
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"mime/multipart"
@@ -461,11 +463,14 @@ func TestUniversalHTTP(t *testing.T) {
 		}
 		io.WriteString(p, "sample")
 		m.Close()
+		sum := sha256.Sum256([]byte("sample"))
 		req, _ := http.NewRequest("POST", f.server.URL+base+"/artifacts", &buf)
 		req.Header.Set("Content-Type", m.FormDataContentType())
 		req.Header.Set("Authorization", "Bearer "+testWorkerToken)
 		req.Header.Set("X-Worker-Id", "w")
+		req.Header.Set("X-Lease-Id", f.leaseID(lease))
 		req.Header.Set("X-Lease-Token", lease)
+		req.Header.Set("X-Content-SHA256", hex.EncodeToString(sum[:]))
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -487,6 +492,7 @@ func TestUniversalHTTP(t *testing.T) {
 		req, _ := http.NewRequest("GET", f.server.URL+base+"/artifacts/"+id, nil)
 		req.Header.Set("Authorization", "Bearer "+testWorkerToken)
 		req.Header.Set("X-Worker-Id", "w")
+		req.Header.Set("X-Lease-Id", f.leaseID(token))
 		req.Header.Set("X-Lease-Token", token)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -502,6 +508,7 @@ func TestUniversalHTTP(t *testing.T) {
 		req, _ := http.NewRequest("GET", f.server.URL+base+"/upstream/"+id, nil)
 		req.Header.Set("Authorization", "Bearer "+testWorkerToken)
 		req.Header.Set("X-Worker-Id", "w")
+		req.Header.Set("X-Lease-Id", f.leaseID(token))
 		req.Header.Set("X-Lease-Token", token)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -539,8 +546,9 @@ func TestUniversalHTTP(t *testing.T) {
 	r := universalResult()
 	r.BackendID = "l0_analytic"
 	r.FidelityTier = "L0_analytic"
+	r.SolverAdapter = "mode_fde_analytic_demo"
 	complete := func(want int) {
-		code, data := f.do("POST", base+"/complete", completePayload("w", token, *got, r), testWorkerToken)
+		code, data := f.do("POST", base+"/complete", f.completePayload("w", token, *got, r), testWorkerToken)
 		if code != want {
 			t.Fatalf("completion %d %s", code, data)
 		}

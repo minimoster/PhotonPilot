@@ -938,12 +938,12 @@ class CrossEngineDAGHTTPTest(unittest.TestCase):
                     token=worker_token,
                 )
                 self.assertEqual(claim2["run"]["id"], run2["id"])
-                lease2 = claim2["lease_token"]
+                lease2 = claim2["lease_token"]; lease_id2 = claim2["lease_id"]
 
                 # Unauthorized same-project asset -> MUST return 403!
                 bad_req = urllib.request.Request(
                     f"{api_base}/api/worker/runs/{run2['id']}/upstream/{unauth_asset['id']}",
-                    headers={"Authorization": f"Bearer {worker_token}", "X-Worker-Id": "m3-dag-worker", "X-Lease-Token": lease2},
+                    headers={"Authorization": f"Bearer {worker_token}", "X-Worker-Id": "m3-dag-worker", "X-Lease-Id": lease_id2, "X-Lease-Token": lease2},
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
                     urllib.request.urlopen(bad_req, timeout=10)
@@ -961,7 +961,7 @@ class CrossEngineDAGHTTPTest(unittest.TestCase):
                 ctx2.exception.close()
 
                 # Now execute claimed run2 through real Worker.run_job (downloads .sparam via /upstream, verifies SHA-256, runs INTERCONNECT!)
-                worker.run_job(claim2["run"], lease2)
+                worker.run_job(claim2["run"], lease2, lease_id=lease_id2)
                 done2 = api_req("GET", f"/runs/{run2['id']}")
                 self.assertEqual(done2["status"], "completed", msg=done2.get("error"))
                 self.assertEqual(done2["parent_run_id"], run1["id"])
