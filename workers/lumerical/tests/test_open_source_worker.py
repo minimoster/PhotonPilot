@@ -16,7 +16,6 @@ from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
-import venv
 
 from photonpilot_worker import __version__
 from photonpilot_worker.guardrails import CATALOG, ROOT, contract_digest
@@ -320,13 +319,23 @@ class OpenSourceWorkerProtocolTests(unittest.TestCase):
         client = Client("http://127.0.0.1:8080", "worker-token-test-00000000")
         with tempfile.TemporaryDirectory() as tmp:
             venv_dir = Path(tmp) / "empty-venv"
-            venv.create(venv_dir, with_pip=False, system_site_packages=False)
+            # Use default `python -m venv --without-pip` (no --copies) so Linux creates a
+            # symlink to the base interpreter whose .resolve() matches sys.executable.resolve().
+            subprocess.run(
+                [sys.executable, "-m", "venv", "--without-pip", str(venv_dir)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
             venv_python = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
             self.assertTrue(venv_python.is_file(), f"missing venv python at {venv_python}")
+            if os.name != "nt":
+                self.assertTrue(venv_python.is_symlink(), "expected default Linux symlink venv")
 
             worker = Worker(client, "l1-probe-worker", "demo", Path(tmp) / "work")
             # Even when the main process has numpy & scipy, pointing PHOTONPILOT_L1_PYTHON
-            # to an empty venv MUST report missing_dependencies and MUST NOT advertise SciPy L1.
+            # to a default symlink empty venv MUST probe the venv via subprocess and report missing deps.
             with patch("photonpilot_worker.worker._has_module", return_value=True), \
                  patch.dict(os.environ, {"PHOTONPILOT_L1_PYTHON": str(venv_python)}):
                 caps = worker.capabilities()
@@ -342,6 +351,77 @@ class OpenSourceWorkerProtocolTests(unittest.TestCase):
                 caps_missing = worker.capabilities()
             self.assertNotIn("l1_scipy_fdms", caps_missing["backends"])
             self.assertEqual(caps_missing["missing_dependencies"]["l1_scipy_fdms"], ["numpy", "scipy"])
+
+    def test_handle_job_and_run_job_reject_symlink_run_id_dir_h5(self):
+        payload = b"('p1','TE',1,'p2',1,'transmission')\n"
+        digest = hashlib.sha256(payload).hexdigest()
+        client = Client("http://127.0.0.1:8080", "open-source-token-0123456789")
+        fail_calls: list[dict] = []
+
+        def fake_open(req, timeout=30):
+            if req.full_url.endswith("/fail"):
+                fail_calls.append(json.loads(req.data))
+                return io.BytesIO(b'{"id":"run_h5_link","status":"failed"}')
+            resp = io.BytesIO(payload)
+            resp.headers = Message()
+            resp.headers["X-Asset-Id"] = "asset_ok"
+            resp.headers["X-Content-SHA256"] = digest
+            resp.headers["Content-Disposition"] = 'attachment; filename="ok.sparam"'
+            return resp
+
+        run = {
+            "id": "run_h5_link",
+            "execution_mode": "demo",
+            "budget": {"max_trials": 1, "timeout_seconds": 30},
+            "required_capabilities": {"backend_id": "l1_sax_jax"},
+            "spec": {
+                "version": "2.0",
+                "engine": "interconnect",
+                "upstream_artifacts": [
+                    {"role": "sparam_compact_model", "asset_id": "asset_ok", "sha256": digest}
+                ],
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root = root / "work_root"
+            work_root.mkdir()
+            outside = root / "outside"
+            outside.mkdir()
+            run_dir = work_root / "run_h5_link"
+
+            created_real_symlink = False
+            try:
+                os.symlink(outside, run_dir, target_is_directory=True)
+                created_real_symlink = True
+            except OSError:
+                created_real_symlink = False
+
+            os_worker = OpenSourceWorker(client, "wsl-h5-root", work_root, reject_host_paths=False)
+            std_worker = Worker(client, "std-h5-root", "demo", work_root)
+            if created_real_symlink:
+                with patch.object(client.opener, "open", side_effect=fake_open):
+                    with self.assertRaisesRegex(ValueError, "symlink"):
+                        os_worker.handle_job(run, "lease_h5", "lid_h5")
+                    std_worker.run_job(run, "lease_h5", lease_id="lid_h5")
+                self.assertEqual(list(outside.iterdir()), [])
+                self.assertEqual(len(fail_calls), 2)
+                self.assertIn("symlink", fail_calls[0]["error"].lower())
+                self.assertIn("symlink", fail_calls[1]["error"].lower())
+            else:
+                run_dir.mkdir()
+                orig_is_symlink = Path.is_symlink
+
+                def fake_is_symlink(p: Path) -> bool:
+                    return p.name == "run_h5_link" or orig_is_symlink(p)
+
+                with patch.object(Path, "is_symlink", fake_is_symlink), \
+                     patch.object(client.opener, "open", side_effect=fake_open):
+                    with self.assertRaisesRegex(ValueError, "symlink"):
+                        os_worker.handle_job(run, "lease_h5", "lid_h5")
+                    std_worker.run_job(run, "lease_h5", lease_id="lid_h5")
+                self.assertEqual(list(outside.iterdir()), [])
+                self.assertEqual(len(fail_calls), 2)
 
     def test_open_source_worker_blocks_poisoned_body_before_disk_write_h4(self):
         poison_bytes = b"('p1','TE',1,'p2',1,'transmission')\n# D:/demo LM_LICENSE_FILE=1055@host\n"

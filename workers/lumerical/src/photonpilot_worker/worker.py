@@ -283,7 +283,18 @@ class Client:
             raise ValueError("Artifact identity mismatch")
         return {"role": role, "asset_id": asset["id"], "sha256": asset["sha256"]}
 
-    def source(self, run_id: str, worker_id: str, lease_token: str, destination: Path, lease_id: str = "") -> tuple[str, Path]:
+    def source(
+        self,
+        run_id: str,
+        worker_id: str,
+        lease_token: str,
+        destination: Path,
+        lease_id: str = "",
+        expected_asset_id: str = "",
+        trusted_root: Path | None = None,
+    ) -> tuple[str, Path]:
+        root = trusted_root if trusted_root is not None else destination.parent
+        _ensure_safe_dir_within(root, destination.parent)
         req_headers = {"Authorization": f"Bearer {self.token}", "X-Worker-Id": worker_id, "X-Lease-Token": lease_token}
         if lease_id:
             req_headers["X-Lease-Id"] = lease_id
@@ -294,7 +305,11 @@ class Client:
         hasher = hashlib.sha256()
         total = 0
         limit = int(os.environ.get("MAX_ASSET_BYTES", 256 << 20))
-        with self.opener.open(request, timeout=20) as response, destination.open("wb") as output:
+        chunks = bytearray()
+        with self.opener.open(request, timeout=20) as response:
+            header_asset = response.headers.get("X-Asset-Id", "")
+            if not header_asset or (expected_asset_id and header_asset != expected_asset_id):
+                raise ValueError("Source response is missing or mismatched X-Asset-Id")
             expected_hash = response.headers.get("X-Content-SHA256", "")
             if not re.fullmatch(r"[a-fA-F0-9]{64}", expected_hash):
                 raise ValueError("Source response is missing its SHA-256 integrity header")
@@ -303,20 +318,17 @@ class Client:
                 if total > limit:
                     raise ValueError("Source project exceeds MAX_ASSET_BYTES")
                 hasher.update(chunk)
-                output.write(chunk)
+                chunks.extend(chunk)
+            headers = Message()
+            headers["Content-Disposition"] = response.headers.get("Content-Disposition", "")
+            suffix = Path(headers.get_filename() or "source.fsp").suffix.lower()
         digest = hasher.hexdigest()
         if digest != expected_hash.lower():
-            destination.unlink(missing_ok=True)
             raise ValueError("Downloaded source does not match its stored SHA-256")
-        headers = Message()
-        headers["Content-Disposition"] = response.headers.get("Content-Disposition", "")
-        suffix = Path(headers.get_filename() or "source.fsp").suffix.lower()
         if suffix not in {".fsp", ".lms", ".ldev", ".icp"}:
-            destination.unlink(missing_ok=True)
             raise ValueError("Unsupported project extension")
-        # Never trust the server filename as a local path.
-        source = destination.with_suffix(suffix)
-        destination.replace(source)
+        # Never trust the server filename as a local path; write safely without following symlinks.
+        source = _safe_write_bytes_no_symlink(root, destination.parent, f"{destination.stem}{suffix}", bytes(chunks))
         return digest, source
 
     def upstream_artifact(
@@ -443,6 +455,8 @@ class Worker:
             raise ValueError("Invalid WORKER_ID")
         if max_concurrency < 1:
             raise ValueError("max_concurrency must be >= 1")
+        if work_root.is_symlink():
+            raise ValueError("Refusing symlink work_root directory")
         self.client, self.id, self.mode = client, worker_id, mode
         self.max_concurrency = max_concurrency
         self.work_root = work_root.resolve()
@@ -451,14 +465,14 @@ class Worker:
         self.active: subprocess.Popen | None = None
 
     def _probe_l1_scipy_missing(self) -> list[str]:
+        override = os.environ.get("PHOTONPILOT_L1_PYTHON", "").strip()
         target_python = resolve_l1_python()
-        try:
-            same_interpreter = Path(target_python).resolve() == Path(sys.executable).resolve()
-        except OSError:
-            same_interpreter = target_python == sys.executable
-        if same_interpreter:
+        # Do NOT call Path.resolve() to compare interpreters: on Linux a default symlink
+        # venv (`python -m venv --without-pip`) symlinks to the base binary while isolating
+        # site-packages via pyvenv.cfg beside the un-dereferenced symlink path.
+        if not override and os.path.abspath(target_python) == os.path.abspath(sys.executable):
             return [mod for mod in ("numpy", "scipy") if not _has_module(mod)]
-        if not Path(target_python).is_file():
+        if not os.path.isfile(target_python):
             return ["numpy", "scipy"]
         probe_env = {
             k: v
@@ -630,8 +644,8 @@ class Worker:
         self._validate_job(run, lease)
         run_id = run["id"]
         # Lease-specific directories prevent an old attempt overwriting a new one.
-        work_dir = self.work_root / run_id / hashlib.sha256(lease.encode()).hexdigest()[:16]
-        work_dir.mkdir(parents=True, exist_ok=True)
+        # Validate every segment starting from top-level work_root (including run_id).
+        lease_dir = self.work_root / run_id / hashlib.sha256(lease.encode()).hexdigest()[:16]
         credentials = {"worker_id": self.id, "lease_token": lease}
         if lease_id:
             credentials["lease_id"] = lease_id
@@ -639,11 +653,17 @@ class Worker:
         submitting = False
         failure_data = {}
         try:
+            work_dir = _ensure_safe_dir_within(self.work_root, lease_dir)
             source = work_dir / "source.fsp"
             if self.mode == "lumerical" and run.get("spec", {}).get("project_source", {}).get("mode") != "parameterized_builder":
                 if not run.get("source_asset_id"):
                     raise ValueError("A real existing-project run needs an uploaded source asset")
-                source_kwargs = {"lease_id": lease_id} if lease_id else {}
+                source_kwargs: dict[str, Any] = {
+                    "expected_asset_id": str(run["source_asset_id"]),
+                    "trusted_root": self.work_root,
+                }
+                if lease_id:
+                    source_kwargs["lease_id"] = lease_id
                 source_hash, source = self.client.source(run_id, self.id, lease, work_dir / "source.part", **source_kwargs)
                 (work_dir / "source-sha256.txt").write_text(source_hash + "\n", encoding="utf-8")
             spec = run.get("spec") or {}
@@ -651,7 +671,7 @@ class Worker:
                 upstream_dir = work_dir / "upstream"
                 manifest: list[dict[str, str]] = []
                 for ref in spec["upstream_artifacts"]:
-                    up_kwargs = {"expected_sha256": ref.get("sha256", ""), "trusted_root": work_dir}
+                    up_kwargs = {"expected_sha256": ref.get("sha256", ""), "trusted_root": self.work_root}
                     if lease_id:
                         up_kwargs["lease_id"] = lease_id
                     digest, local_path = self.client.upstream_artifact(

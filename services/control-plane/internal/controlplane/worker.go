@@ -1,11 +1,54 @@
 package controlplane
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 )
+
+func decodeNoNullFields(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
+	reject := func(err error, message string) bool {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "invalid_json", "JSON body exceeds size limit")
+		} else {
+			writeError(w, 400, "invalid_json", message)
+		}
+		return false
+	}
+	if r.ContentLength > limit {
+		return reject(&http.MaxBytesError{Limit: limit}, "")
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return reject(err, "Invalid or oversized JSON body: "+err.Error())
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		return reject(err, "Invalid or oversized JSON body: "+err.Error())
+	}
+	if err := d.Decode(new(any)); err != io.EOF {
+		return reject(err, "Expected one JSON value")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return reject(err, "Expected a JSON object")
+	}
+	for k, val := range fields {
+		if bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
+			writeError(w, 400, "invalid_worker", "Explicit null value is not permitted for field "+k)
+			return false
+		}
+	}
+	return true
+}
 
 type workerAuth struct {
 	WorkerID   string `json:"worker_id"`
@@ -31,8 +74,8 @@ func (a *API) registerWorker(w http.ResponseWriter, r *http.Request) {
 		WorkerVersion       string              `json:"worker_version"`
 		ContractDigest      string              `json:"contract_digest"`
 		MaxConcurrency      int                 `json:"max_concurrency"`
-		ActiveJobs          int                 `json:"active_jobs"`
-		ExternalActiveJobs  int                 `json:"external_active_jobs"`
+		ActiveJobs          *int                `json:"active_jobs"`
+		ExternalActiveJobs  *int                `json:"external_active_jobs"`
 		MissingDependencies map[string][]string `json:"missing_dependencies"`
 		RuntimeKind         string              `json:"runtime_kind"`
 		Platform            string              `json:"platform"`
@@ -40,7 +83,7 @@ func (a *API) registerWorker(w http.ResponseWriter, r *http.Request) {
 		Name                string              `json:"name"`
 		Mode                string              `json:"mode"`
 	}
-	if !decode(w, r, &in, 32768) {
+	if !decodeNoNullFields(w, r, &in, 32768) {
 		return
 	}
 	in.WorkerVersion = strings.TrimSpace(in.WorkerVersion)
@@ -56,8 +99,8 @@ func (a *API) registerWorker(w http.ResponseWriter, r *http.Request) {
 		in.WorkerVersion == "" || len(in.WorkerVersion) > 80 ||
 		(in.ContractDigest != "" && !digestPattern.MatchString(in.ContractDigest)) ||
 		in.MaxConcurrency < 0 || in.MaxConcurrency > 256 ||
-		in.ActiveJobs < 0 || in.ActiveJobs > 256 ||
-		in.ExternalActiveJobs < 0 || in.ExternalActiveJobs > 256 {
+		(in.ActiveJobs != nil && (*in.ActiveJobs < 0 || *in.ActiveJobs > 256)) ||
+		(in.ExternalActiveJobs != nil && (*in.ExternalActiveJobs < 0 || *in.ExternalActiveJobs > 256)) {
 		writeError(w, 400, "invalid_worker", "Valid worker id, name, mode, version, contract_digest and capabilities are required")
 		return
 	}
@@ -75,8 +118,6 @@ func (a *API) registerWorker(w http.ResponseWriter, r *http.Request) {
 		WorkerVersion:       in.WorkerVersion,
 		ContractDigest:      in.ContractDigest,
 		MaxConcurrency:      in.MaxConcurrency,
-		ActiveJobs:          in.ActiveJobs,
-		ExternalActiveJobs:  in.ExternalActiveJobs,
 		MissingDependencies: in.MissingDependencies,
 		RuntimeKind:         in.RuntimeKind,
 		Platform:            in.Platform,
@@ -103,9 +144,18 @@ func (a *API) registerWorker(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		held := countActiveLeases(s, in.ID, now)
-		ext := in.ExternalActiveJobs
-		if reportedExt := in.ActiveJobs - held; reportedExt > ext {
-			ext = reportedExt
+		if in.ActiveJobs != nil && in.ExternalActiveJobs != nil {
+			if *in.ActiveJobs < *in.ExternalActiveJobs || *in.ActiveJobs != held+*in.ExternalActiveJobs {
+				return httpError{400, "invalid_worker", "Contradictory active_jobs and external_active_jobs in registration"}
+			}
+		}
+		ext := 0
+		if in.ExternalActiveJobs != nil {
+			ext = *in.ExternalActiveJobs
+		} else if in.ActiveJobs != nil {
+			if reportedExt := *in.ActiveJobs - held; reportedExt > 0 {
+				ext = reportedExt
+			}
 		}
 		out.ExternalActiveJobs = ext
 		out.ActiveJobs = held + ext
@@ -140,7 +190,7 @@ func (a *API) workerHeartbeat(w http.ResponseWriter, r *http.Request) {
 		RuntimeKind         *string             `json:"runtime_kind,omitempty"`
 		Platform            *string             `json:"platform,omitempty"`
 	}
-	if !decode(w, r, &in, 32768) {
+	if !decodeNoNullFields(w, r, &in, 32768) {
 		return
 	}
 	var parsedVer, parsedDigest, parsedRuntime, parsedPlatform string
@@ -232,6 +282,11 @@ func (a *API) workerHeartbeat(w http.ResponseWriter, r *http.Request) {
 			worker.Platform = parsedPlatform
 		}
 		held := countActiveLeases(s, worker.ID, now)
+		if in.ActiveJobs != nil && in.ExternalActiveJobs != nil {
+			if *in.ActiveJobs < *in.ExternalActiveJobs || *in.ActiveJobs != held+*in.ExternalActiveJobs {
+				return httpError{400, "invalid_worker", "Contradictory active_jobs and external_active_jobs in heartbeat"}
+			}
+		}
 		if in.ExternalActiveJobs != nil {
 			worker.ExternalActiveJobs = *in.ExternalActiveJobs
 		} else if in.ActiveJobs != nil {
@@ -276,7 +331,7 @@ func (a *API) claim(w http.ResponseWriter, r *http.Request) {
 		WorkerID            string              `json:"worker_id"`
 		Mode                string              `json:"mode"`
 	}
-	if !decode(w, r, &in, 32768) {
+	if !decodeNoNullFields(w, r, &in, 32768) {
 		return
 	}
 	in.WorkerVersion = strings.TrimSpace(in.WorkerVersion)
@@ -326,6 +381,11 @@ func (a *API) claim(w http.ResponseWriter, r *http.Request) {
 		}
 		now := time.Now().UTC()
 		held := countActiveLeases(s, worker.ID, now)
+		if in.ActiveJobs != nil && in.ExternalActiveJobs != nil {
+			if *in.ActiveJobs < *in.ExternalActiveJobs || *in.ActiveJobs != held+*in.ExternalActiveJobs {
+				return httpError{400, "invalid_worker", "Contradictory active_jobs and external_active_jobs in claim"}
+			}
+		}
 		// Enforce heartbeat freshness before updating LastSeen: stale workers must re-register/heartbeat first.
 		if worker.LastSeen.IsZero() || now.Sub(worker.LastSeen) > a.workerHeartbeatTTL() {
 			worker.Status = "offline"

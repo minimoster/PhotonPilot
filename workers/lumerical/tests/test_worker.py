@@ -351,25 +351,51 @@ class WorkerProtocolTests(unittest.TestCase):
             for ext in ("lms", "ldev", "icp", "fsp"):
                 response = io.BytesIO(b"verified")
                 response.headers = {
+                    "X-Asset-Id": "asset_src_1",
                     "X-Content-SHA256": hashlib.sha256(b"verified").hexdigest(),
                     "Content-Disposition": f'attachment; filename="../design.{ext}"',
                 }
                 with patch.object(client.opener, "open", return_value=response):
-                    _, path = client.source("run_a", "worker", "lease", Path(directory) / "source.part")
+                    _, path = client.source(
+                        "run_a", "worker", "lease", Path(directory) / "source.part",
+                        expected_asset_id="asset_src_1", trusted_root=Path(directory),
+                    )
                     self.assertEqual(path, Path(directory) / f"source.{ext}")
                     self.assertEqual(path.read_bytes(), b"verified")
 
     def test_source_integrity_is_checked(self):
         class Response(io.BytesIO):
-            headers = {"X-Content-SHA256": hashlib.sha256(b"expected").hexdigest()}
+            headers = {
+                "X-Asset-Id": "asset_src_1",
+                "X-Content-SHA256": hashlib.sha256(b"expected").hexdigest(),
+            }
 
         client = Client("http://127.0.0.1:8080", "worker-secret")
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "source.fsp"
             with patch.object(client.opener, "open", return_value=Response(b"corrupted")):
                 with self.assertRaisesRegex(ValueError, "SHA-256"):
-                    client.source("run_a", "worker", "lease", target)
+                    client.source("run_a", "worker", "lease", target, expected_asset_id="asset_src_1")
             self.assertFalse(target.exists())
+
+    def test_source_rejects_missing_or_mismatched_asset_id_m7(self):
+        client = Client("http://127.0.0.1:8080", "worker-secret")
+        body = b"lumerical-fsp-fixture"
+        digest = hashlib.sha256(body).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            for headers in (
+                {"X-Content-SHA256": digest, "Content-Disposition": 'attachment; filename="src.fsp"'},
+                {"X-Asset-Id": "asset_wrong", "X-Content-SHA256": digest, "Content-Disposition": 'attachment; filename="src.fsp"'},
+            ):
+                resp = io.BytesIO(body)
+                resp.headers = headers
+                with patch.object(client.opener, "open", return_value=resp):
+                    with self.assertRaisesRegex(ValueError, "X-Asset-Id"):
+                        client.source(
+                            "run_a", "worker", "lease", Path(directory) / "source.part",
+                            expected_asset_id="asset_approved", trusted_root=Path(directory),
+                        )
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_cancel_fences_completion_and_scrubs_child_environment(self):
         client = FakeClient(cancel=True)

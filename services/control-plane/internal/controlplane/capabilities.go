@@ -494,14 +494,15 @@ func (a *API) verifyAssetOnDisk(asset Asset, remoteCheck bool) error {
 }
 
 // pinUpstreamArtifactDigests validates every upstream artifact reference against the
-// store and on-disk file digest, filling any omitted sha256 so the approved spec pins
-// immutable content hashes before execution.
+// store and on-disk file digest, filling any omitted sha256 on a cloned slice so the
+// caller's pre-approval spec is never mutated in place.
 func (a *API) pinUpstreamArtifactDigests(s *State, run Run, spec *Spec) error {
-	if spec == nil {
+	if spec == nil || len(spec.UpstreamArtifacts) == 0 {
 		return nil
 	}
-	for i := range spec.UpstreamArtifacts {
-		ref := &spec.UpstreamArtifacts[i]
+	cloned := append([]Artifact(nil), spec.UpstreamArtifacts...)
+	for i := range cloned {
+		ref := &cloned[i]
 		asset, ok := s.Assets[ref.AssetID]
 		if !ok || asset.ProjectID != run.ProjectID || asset.Kind != artifactKinds[ref.Role] || !digestPattern.MatchString(asset.SHA256) {
 			return fmt.Errorf("invalid upstream artifact ownership, type or digest")
@@ -516,6 +517,7 @@ func (a *API) pinUpstreamArtifactDigests(s *State, run Run, spec *Spec) error {
 			ref.SHA256 = asset.SHA256
 		}
 	}
+	spec.UpstreamArtifacts = cloned
 	return nil
 }
 

@@ -710,6 +710,30 @@ func TestExternalOccupancyPreservedAcrossLeaseRenewalH2(t *testing.T) {
 		t.Fatalf("renewal dropped external occupancy: %+v", wSnap)
 	}
 
+	// High #3 (H2): contradictory heartbeat (active_jobs=2, external_active_jobs=0 while held=1)
+	// MUST return 400 and MUST NOT drop occupancy, refresh LastSeen, or permit over-dispatch.
+	beforeSeen := f.api.Store.Snapshot().Workers["w-h2"].LastSeen
+	time.Sleep(25 * time.Millisecond)
+	if code, b := f.do("POST", "/api/worker/heartbeat", map[string]any{
+		"worker_id":            "w-h2",
+		"active_jobs":          2,
+		"external_active_jobs": 0,
+	}, testWorkerToken); code != 400 {
+		t.Fatalf("contradictory heartbeat got %d %s want 400", code, b)
+	}
+	wSnap = f.api.Store.Snapshot().Workers["w-h2"]
+	if wSnap.ActiveJobs != 2 || wSnap.ExternalActiveJobs != 1 || !wSnap.LastSeen.Equal(beforeSeen) {
+		t.Fatalf("contradictory heartbeat mutated worker state: %+v (beforeSeen=%v)", wSnap, beforeSeen)
+	}
+	// Contradictory registration (active_jobs=2, external_active_jobs=0 with 0 held leases) also returns 400.
+	badReg := defaultWorkerCapabilities("w-h2-bad-reg", "demo")
+	badReg["max_concurrency"] = 2
+	badReg["active_jobs"] = 2
+	badReg["external_active_jobs"] = 0
+	if code, b := f.do("POST", "/api/worker/register", badReg, testWorkerToken); code != 400 {
+		t.Fatalf("contradictory register got %d %s want 400", code, b)
+	}
+
 	// Claim #2 MUST be rejected (run: null) even under concurrent claims — zero over-dispatch!
 	var wg sync.WaitGroup
 	claimedCount := make(chan int, 4)
@@ -827,6 +851,10 @@ func TestLegacyQueuedSnapshotMigrationM1(t *testing.T) {
 	badLegacySpec := universalSpec()
 	badLegacySpec.UpstreamArtifacts = []Artifact{{Role: "sparam_compact_model", AssetID: "asset_missing_999"}}
 
+	// Medium #6 (M1): legacy queued run with conflicting run.ExecutionMode ("lumerical") vs spec.ExecutionMode ("demo").
+	conflictModeSpec := universalSpec()
+	conflictModeSpec.ExecutionMode = "demo"
+
 	now := time.Now().UTC()
 	if err := f.api.Store.Update(func(st *State) error {
 		st.Runs["run_legacy_ok"] = Run{
@@ -840,6 +868,12 @@ func TestLegacyQueuedSnapshotMigrationM1(t *testing.T) {
 			Workflow: "design", Runtime: "demo", ExecutionMode: "demo", Status: "queued",
 			Budget: Budget{MaxTrials: 1, TimeoutSeconds: 300}, RequireReview: true,
 			Spec: &badLegacySpec, RequiredCapabilities: nil, CreatedAt: now, UpdatedAt: now,
+		}
+		st.Runs["run_legacy_mode_conflict"] = Run{
+			ID: "run_legacy_mode_conflict", ProjectID: f.project.ID, Title: "Legacy mode conflict", Request: "test",
+			Workflow: "design", Runtime: "demo", ExecutionMode: "lumerical", Status: "queued",
+			Budget: Budget{MaxTrials: 1, TimeoutSeconds: 300}, RequireReview: true,
+			Spec: &conflictModeSpec, RequiredCapabilities: nil, CreatedAt: now, UpdatedAt: now,
 		}
 		return nil
 	}); err != nil {
@@ -865,9 +899,11 @@ func TestLegacyQueuedSnapshotMigrationM1(t *testing.T) {
 	if migrated.Spec.UpstreamArtifacts[0].SHA256 != up.SHA256 {
 		t.Fatalf("legacy migration did not pin upstream sha256: %+v", migrated.Spec.UpstreamArtifacts)
 	}
-	rejected := snap.Runs["run_legacy_bad"]
-	if rejected.Status != "failed" || rejected.Diagnostic == nil || rejected.Diagnostic.Code != "GUARDRAIL_REJECTED" {
-		t.Fatalf("unmigratable legacy queued run left stuck or missing diagnostic: %+v", rejected)
+	for _, badID := range []string{"run_legacy_bad", "run_legacy_mode_conflict"} {
+		rejected := snap.Runs[badID]
+		if rejected.Status != "failed" || rejected.Diagnostic == nil || rejected.Diagnostic.Code != "GUARDRAIL_REJECTED" {
+			t.Fatalf("unmigratable legacy queued run %s left stuck or missing diagnostic: %+v", badID, rejected)
+		}
 	}
 
 	// Matching worker can now claim the migrated legacy run.
@@ -879,13 +915,85 @@ func TestLegacyQueuedSnapshotMigrationM1(t *testing.T) {
 }
 
 func TestApprovalPinsOmittedUpstreamSHA256M2(t *testing.T) {
-	s := universalSpec()
-	f := newScopedFixture(t, func(sp *Spec, _ *string) { *sp = s }, time.Minute)
-	up := f.upload("pinme.sparam", "pinned-bytes")
-	s.UpstreamArtifacts = []Artifact{{Role: "sparam_compact_model", AssetID: up.ID}} // intentionally omit SHA256
-	approved := f.createAndApproveV2(s, Budget{MaxTrials: 1, TimeoutSeconds: 300})
-	if len(approved.Spec.UpstreamArtifacts) != 1 || approved.Spec.UpstreamArtifacts[0].SHA256 != up.SHA256 {
-		t.Fatalf("approval did not pin upstream sha256: %+v", approved.Spec.UpstreamArtifacts)
+	// Medium #4 (M2 audit integrity): approving with {} OR resubmitting the unchanged spec
+	// must keep before_spec unmutated (empty sha256), pin after_spec sha256, and record edited=false.
+	for _, resubmitUnchanged := range []bool{false, true} {
+		name := "empty_approve"
+		if resubmitUnchanged {
+			name = "unchanged_spec_approve"
+		}
+		t.Run(name, func(t *testing.T) {
+			var planned Spec
+			f := newScopedFixture(t, func(sp *Spec, _ *string) { *sp = planned }, time.Minute)
+			up := f.upload("pinme.sparam", "pinned-bytes")
+			planned = universalSpec()
+			planned.UpstreamArtifacts = []Artifact{{Role: "sparam_compact_model", AssetID: up.ID}} // omitted sha256
+
+			code, b := f.do("POST", "/api/projects/"+f.project.ID+"/runs", map[string]any{
+				"title": "pin audit", "request": "test", "workflow": "design", "runtime": "demo",
+				"execution_mode": "demo", "spec_version": "2.0", "require_review": true,
+				"budget": Budget{MaxTrials: 1, TimeoutSeconds: 300},
+			}, testUserToken)
+			if code != 202 {
+				t.Fatalf("create run: %d %s", code, b)
+			}
+			var run Run
+			_ = json.Unmarshal(b, &run)
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				_, b = f.do("GET", "/api/runs/"+run.ID, nil, testUserToken)
+				_ = json.Unmarshal(b, &run)
+				if run.Status == "awaiting_review" {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if run.Status != "awaiting_review" {
+				t.Fatalf("expected awaiting_review, got %s", run.Status)
+			}
+			approveBody := map[string]any{}
+			if resubmitUnchanged {
+				approveBody["spec"] = run.Spec
+			}
+			code, b = f.do("POST", "/api/runs/"+run.ID+"/approve", approveBody, testUserToken)
+			if code != 200 {
+				t.Fatalf("approve: %d %s", code, b)
+			}
+			var approved Run
+			_ = json.Unmarshal(b, &approved)
+			if len(approved.Spec.UpstreamArtifacts) != 1 || approved.Spec.UpstreamArtifacts[0].SHA256 != up.SHA256 {
+				t.Fatalf("approval did not pin upstream sha256: %+v", approved.Spec.UpstreamArtifacts)
+			}
+			events, _, _ := f.api.Store.eventsAfter(run.ID, 0)
+			foundAudit := false
+			for _, ev := range events {
+				if ev.Type != "approved" {
+					continue
+				}
+				foundAudit = true
+				raw, _ := json.Marshal(ev.Data)
+				var audit struct {
+					Edited     bool `json:"edited"`
+					BeforeSpec Spec `json:"before_spec"`
+					AfterSpec  Spec `json:"after_spec"`
+				}
+				if err := json.Unmarshal(raw, &audit); err != nil {
+					t.Fatal(err)
+				}
+				if audit.Edited {
+					t.Fatalf("expected edited=false for %s, got true", name)
+				}
+				if len(audit.BeforeSpec.UpstreamArtifacts) != 1 || audit.BeforeSpec.UpstreamArtifacts[0].SHA256 != "" {
+					t.Fatalf("before_spec sha256 was mutated: %+v", audit.BeforeSpec.UpstreamArtifacts)
+				}
+				if len(audit.AfterSpec.UpstreamArtifacts) != 1 || audit.AfterSpec.UpstreamArtifacts[0].SHA256 != up.SHA256 {
+					t.Fatalf("after_spec sha256 not pinned: %+v", audit.AfterSpec.UpstreamArtifacts)
+				}
+			}
+			if !foundAudit {
+				t.Fatal("missing approved audit event")
+			}
+		})
 	}
 }
 
@@ -916,15 +1024,18 @@ func TestSemVerPrereleaseAndHeartbeatExplicitEmptyM3(t *testing.T) {
 		t.Fatalf("0.3.0-rc.1 worker claimed run %s", got.ID)
 	}
 
-	// Heartbeat with explicit empty worker_version or contract_digest returns 400 and MUST NOT refresh LastSeen.
+	// Heartbeat with explicit empty or explicit JSON null fields returns 400 and MUST NOT refresh LastSeen (M3 / Medium #5).
 	f.register("w-hb", "demo")
 	beforeSeen := f.api.Store.Snapshot().Workers["w-hb"].LastSeen
-	time.Sleep(30 * time.Millisecond)
+	time.Sleep(130 * time.Millisecond) // let heartbeat expire (>100ms TTL)
 	for _, body := range []map[string]any{
 		{"worker_id": "w-hb", "worker_version": ""},
 		{"worker_id": "w-hb", "worker_version": "0.3.0-rc.1"},
 		{"worker_id": "w-hb", "contract_digest": ""},
 		{"worker_id": "w-hb", "contract_digest": "not-a-digest"},
+		{"worker_id": "w-hb", "worker_version": nil},
+		{"worker_id": "w-hb", "contract_digest": nil},
+		{"worker_id": "w-hb", "backends": nil},
 	} {
 		code, resp := f.do("POST", "/api/worker/heartbeat", body, testWorkerToken)
 		if code != 400 {
@@ -934,6 +1045,10 @@ func TestSemVerPrereleaseAndHeartbeatExplicitEmptyM3(t *testing.T) {
 		if !afterSeen.Equal(beforeSeen) {
 			t.Fatalf("invalid heartbeat %+v mutated LastSeen from %v to %v", body, beforeSeen, afterSeen)
 		}
+	}
+	// Expired worker still cannot claim because invalid/null heartbeats did not refresh LastSeen.
+	if got, _ := f.claim("w-hb", "demo"); got != nil {
+		t.Fatalf("expired worker claimed run %s after null/empty heartbeats", got.ID)
 	}
 }
 

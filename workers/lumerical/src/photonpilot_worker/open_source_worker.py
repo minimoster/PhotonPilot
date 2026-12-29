@@ -23,7 +23,7 @@ from typing import Any, Callable
 
 from . import __version__
 from .guardrails import ALL_PACKS, CATALOG, contract_digest, diagnosis
-from .worker import CONTROL_ERRORS, Client, InvalidResponse, detect_runtime_kind
+from .worker import CONTROL_ERRORS, Client, InvalidResponse, _ensure_safe_dir_within, detect_runtime_kind
 
 # Optional open-source backend dependencies probed via importlib.util.find_spec.
 OPEN_SOURCE_BACKEND_MODULES: dict[str, tuple[str, ...]] = {
@@ -170,6 +170,8 @@ class OpenSourceWorker:
         enforce_paths = (runtime_kind == "wsl2-linux" or os.name != "nt") if reject_host_paths is None else reject_host_paths
         if enforce_paths and contains_forbidden_host_content(raw_root):
             raise ValueError("Open-source worker work_root must not reference Windows drive or UNC paths")
+        if Path(raw_root).is_symlink():
+            raise ValueError("Refusing symlink work_root directory")
         self.client = client
         self.id = worker_id
         self.mode = "demo"
@@ -290,7 +292,7 @@ class OpenSourceWorker:
                 upstream_dir,
                 expected_sha256=pinned_sha,
                 lease_id=lease_id,
-                trusted_root=work_dir,
+                trusted_root=self.work_root,
                 content_validator=validate_remote_artifact_bytes,
             )
             manifest.append(
@@ -317,14 +319,14 @@ class OpenSourceWorker:
         if lease_id:
             credentials["lease_id"] = lease_id
         endpoint = f"/worker/runs/{run_id}"
-        work_dir = self.work_root / run_id / hashlib.sha256(lease_token.encode()).hexdigest()[:16]
-        work_dir.mkdir(parents=True, exist_ok=True)
+        lease_dir = self.work_root / run_id / hashlib.sha256(lease_token.encode()).hexdigest()[:16]
         self.active_jobs += 1
         try:
             if run.get("execution_mode") != "demo":
                 raise ValueError("Open-source worker refuses commercial Lumerical runs")
             if contains_forbidden_host_content(run):
                 raise ValueError("Open-source worker refuses run payload containing host paths or license markers")
+            work_dir = _ensure_safe_dir_within(self.work_root, lease_dir)
             frozen = run.get("required_capabilities") or {}
             backend_id = str(frozen.get("backend_id") or (run.get("spec") or {}).get("solver_backend") or "")
             if backend_id == "l2_lumerical_native":

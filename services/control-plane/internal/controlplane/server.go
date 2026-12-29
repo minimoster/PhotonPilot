@@ -149,18 +149,30 @@ func New(c Config) (*API, error) {
 				continue
 			}
 			if r.Status == "queued" && r.RequiredCapabilities == nil {
-				if r.Spec != nil && ValidateSpec(*r.Spec, r.Budget) == nil && validateAssets(s, r, *r.Spec) == nil {
+				migrated := false
+				if r.Spec != nil &&
+					r.Spec.ExecutionMode == r.ExecutionMode &&
+					r.Spec.SourceAssetID == r.SourceAssetID &&
+					ValidateSpec(*r.Spec, r.Budget) == nil &&
+					validateAssets(s, r, *r.Spec) == nil {
+					sourceOK := true
+					if r.SourceAssetID != "" {
+						sourceOK = a.verifyAssetOnDisk(s.Assets[r.SourceAssetID], false) == nil
+					}
 					specCopy := *r.Spec
-					if err := a.pinUpstreamArtifactDigests(s, r, &specCopy); err == nil {
-						if frozen, err := resolveRequiredCapabilities(specCopy); err == nil {
+					if sourceOK && a.pinUpstreamArtifactDigests(s, r, &specCopy) == nil {
+						if frozen, err := resolveRequiredCapabilities(specCopy); err == nil && frozen.ExecutionMode == r.ExecutionMode {
 							r.Spec = &specCopy
 							r.RequiredCapabilities = &frozen
 							r.UpdatedAt = now
 							s.Runs[id] = r
 							addEvent(s, id, "migrated", "Froze execution capabilities for legacy queued run on startup", map[string]any{"required_capabilities": frozen})
-							continue
+							migrated = true
 						}
 					}
+				}
+				if migrated {
+					continue
 				}
 				r.Status = "failed"
 				r.Error = "Legacy queued run could not be safely migrated to frozen capabilities; review and resubmit."
