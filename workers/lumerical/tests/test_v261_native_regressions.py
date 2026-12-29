@@ -1144,6 +1144,62 @@ class V261NativeRegressionsTest(unittest.TestCase):
                         spec, work_dir=root / f"eme_{tag}"
                     )
 
+    def test_interconnect_l2_reference_worst_case_il_parity_and_tamper_rejection(self):
+        from benchmarks.photonbench_mini.l2_reference import L1, L2, OFFLINE, compare, measurements, offline_run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sp = root / "mmi.sparam"
+            write_sparam(
+                sp,
+                [
+                    {"candidate_id": "c0", "corner_id": "nominal", "wavelength_nm": wl, "port_in": "p1",
+                     "outputs": {"p1": [0.01, 0.0], "p2": [0.68, 0.0], "p3": [0.68, 0.0]}}
+                    for wl in (1545.0, 1550.0, 1555.0)
+                ],
+                ports=["p1", "p2", "p3"],
+            )
+            sp_sha = hashlib.sha256(sp.read_bytes()).hexdigest()
+            ona_tr = {
+                "wavelength_nm": [1545.0, 1550.0, 1555.0],
+                "TE0 transmission": [0.95 + 0j, 0.1 + 0j, 0.1 + 0j],
+            }
+
+            for tag, band in (("unscoped", None), ("band_1550_1555", [1550.0, 1555.0])):
+                with self.subTest(case=tag):
+                    spec = _icp_spec(sp_sha)
+                    goal = {"id": "g1", "metric": "insertion_loss_db", "comparator": "lte", "threshold": 4.0}
+                    if band is not None:
+                        goal["band_nm"] = band
+                    spec["goals_v2"] = [goal]
+
+                    raw_res = InterconnectSolverAdapter(api=_make_api(icp_tr=ona_tr)).run(
+                        spec, work_dir=root / f"l2_{tag}", upstream_files={"mmi": sp}
+                    )
+                    res = attach_evidence_v2(spec, raw_res)
+                    ref = dict(mock_session=True, spec=spec, result=res, elapsed_s=0.5)
+
+                    # l2_reference independently recomputes worst-case IL = 20.0 dB and accepts the honest record.
+                    vals, _info = measurements(ref, L2)
+                    self.assertAlmostEqual(vals[("c0", "nominal")]["insertion_loss_db"], 20.0, places=6)
+
+                    # Paired L1-vs-L2 calibration succeeds cleanly for both unscoped and sub-band specs.
+                    l1_spec = deepcopy(spec)
+                    l1_spec.update(execution_mode="demo", fidelity_tier=L1, solver_backend="l1_scipy_fdms", max_cost_units=10)
+                    proxy = offline_run(l1_spec, work_dir=root / f"l1_{tag}", upstream_files={"mmi": sp})
+                    pair = compare(proxy, ref, OFFLINE)
+                    il_row = next(e for e in pair["errors"] if e["metric"] == "insertion_loss_db")
+                    self.assertAlmostEqual(il_row["reference"], 20.0, places=6)
+
+                    # Tampering summary IL to out-of-band peak 0.445528 dB (even re-signed) MUST be rejected!
+                    tampered = deepcopy(ref)
+                    tampered["result"]["candidate_results"][0]["metrics_map"]["insertion_loss_db"] = 0.445528
+                    tampered["result"]["candidate_results"][0]["goal_verdicts"]["g1"] = True
+                    tampered["result"]["candidate_results"][0]["numeric_passes"] = True
+                    attach_evidence_v2(spec, tampered["result"])
+                    with self.assertRaisesRegex(ValueError, "insertion_loss_db inconsistent with raw evidence"):
+                        measurements(tampered, L2)
+
 
 if __name__ == "__main__":
     unittest.main()

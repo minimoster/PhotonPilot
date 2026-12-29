@@ -101,12 +101,23 @@ def _verified_values(spec, result, row):
     elif engine == "interconnect" and spec["project_source"].get("builder_id") == "thermo_optic_mzi_switch":
         samples = _samples(spec, result, key)
         native = spec["execution_mode"] == "lumerical"
-        outputs = ("p2",) if native else ("p3", "p4")
-        if any(not all(port in s["outputs"] for port in outputs) for s in samples):
-            raise ValueError("Missing circuit transmission evidence")
-        powers = [max(sum(x*x for x in s["outputs"][port]) for port in outputs) for s in samples]
-        power = max(powers) if native else min(powers)
-        raw = {"insertion_loss_db": -10 * log10(max(1e-12, power))}
+        raw = {}
+        for goal in spec["goals_v2"]:
+            if goal["metric"] not in ("insertion_loss_db", "IL_max_db") or goal.get("port_in", "p1") != "p1":
+                raise ValueError("No raw evidence verifier for goal")
+            band = goal.get("band_nm")
+            if band is not None:
+                scoped = [s for s in samples if band[0] - 1e-9 <= s["wavelength_nm"] <= band[1] + 1e-9]
+                if not scoped:
+                    raise ValueError("Missing circuit sub-band evidence")
+            else:
+                scoped = samples
+            req_out = goal.get("port_out")
+            outputs = (req_out,) if req_out else (("p2",) if native else ("p3", "p4"))
+            if any(not all(port in s["outputs"] for port in outputs) for s in scoped):
+                raise ValueError("Missing circuit transmission evidence")
+            powers = [max(sum(x*x for x in s["outputs"][port]) for port in outputs) for s in scoped]
+            raw[goal["metric"]] = -10 * log10(max(1e-12, min(powers)))
     else:
         raise ValueError("No raw evidence verifier for this calibration case")
     if any(goal["metric"] not in raw for goal in spec["goals_v2"]):

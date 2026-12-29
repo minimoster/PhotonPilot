@@ -831,26 +831,37 @@ class InterconnectSolverAdapter(RegisteredAdapter):
                     if req_out:
                         if any(req_out not in out for _, out in scoped_samples):
                             raise ValueError(f"Goal '{g['id']}' requires unobserved output port '{req_out}'")
-                        target_port = req_out
+                        target_ports = (req_out,)
                     else:
                         obs_ports = list(scoped_samples[0][1].keys())
                         if len(obs_ports) == 1:
-                            target_port = obs_ports[0]
+                            target_ports = (obs_ports[0],)
+                        elif (
+                            src.get("builder_id") == "thermo_optic_mzi_switch"
+                            and all("p3" in out and "p4" in out for _, out in scoped_samples)
+                        ):
+                            target_ports = ("p3", "p4")
                         elif len(ports) >= 2 and all(ports[1] in out for _, out in scoped_samples):
-                            target_port = ports[1]
+                            target_ports = (ports[1],)
                         else:
                             raise ValueError(f"Goal '{g['id']}' requires explicit port_out for multi-channel INTERCONNECT evidence")
 
                     if canonical in ("insertion_loss_db", "IL_max_db"):
                         scoped_pows = [
-                            max(1e-12, float(out[target_port][0]) ** 2 + float(out[target_port][1]) ** 2)
+                            max(
+                                1e-12,
+                                max(float(out[tp][0]) ** 2 + float(out[tp][1]) ** 2 for tp in target_ports),
+                            )
                             for _, out in scoped_samples
                         ]
                         val = round(-10.0 * math.log10(min(scoped_pows)), 6)
                         metrics_map[m_key] = val
                     elif canonical in ("extinction_ratio_db", "ER_min_db"):
                         scoped_pows = [
-                            max(1e-12, float(out[target_port][0]) ** 2 + float(out[target_port][1]) ** 2)
+                            max(
+                                1e-12,
+                                max(float(out[tp][0]) ** 2 + float(out[tp][1]) ** 2 for tp in target_ports),
+                            )
                             for _, out in scoped_samples
                         ]
                         val = round(10.0 * math.log10(max(scoped_pows) / min(scoped_pows)), 6)
