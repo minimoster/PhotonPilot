@@ -127,19 +127,20 @@ func (a *API) uploadAsset(w http.ResponseWriter, r *http.Request) {
 		handleError(w, notFound())
 		return
 	}
-	a.storeUpload(w, r, projectID, "", workerAuth{})
+	a.storeUpload(w, r, projectID, "", workerAuth{}, "", false)
 }
 func (a *API) workerArtifact(w http.ResponseWriter, r *http.Request) {
 	st := a.Store.Snapshot()
-	auth := workerAuth{WorkerID: r.Header.Get("X-Worker-Id"), LeaseToken: r.Header.Get("X-Lease-Token")}
-	run, _, err := checkLease(&st, r.PathValue("id"), auth, true)
+	scope := workerScopeFromContext(r.Context())
+	auth := workerAuth{WorkerID: r.Header.Get("X-Worker-Id"), LeaseID: r.Header.Get("X-Lease-Id"), LeaseToken: r.Header.Get("X-Lease-Token")}
+	run, lease, err := checkLease(&st, r.PathValue("id"), auth, scope, true)
 	if err != nil {
 		handleError(w, err)
 		return
 	}
-	a.storeUpload(w, r, run.ProjectID, run.ID, auth)
+	a.storeUpload(w, r, run.ProjectID, run.ID, auth, scope, isRemoteOrOpenSource(scope, st.Workers[lease.WorkerID]))
 }
-func (a *API) storeUpload(w http.ResponseWriter, r *http.Request, projectID, runID string, auth workerAuth) {
+func (a *API) storeUpload(w http.ResponseWriter, r *http.Request, projectID, runID string, auth workerAuth, scope string, remoteRestricted bool) {
 	maxBytes := a.Config.MaxAssetBytes
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+(1<<20))
 	if err := r.ParseMultipartForm(1 << 20); err != nil {
@@ -153,6 +154,16 @@ func (a *API) storeUpload(w http.ResponseWriter, r *http.Request, projectID, run
 		return
 	}
 	defer f.Close()
+	rawDisposition := header.Header.Get("Content-Disposition")
+	if remoteRestricted && (containsForbiddenRemoteString(header.Filename) || containsForbiddenRemoteString(rawDisposition)) {
+		writeError(w, 400, "forbidden_host_path", "Remote or open-source worker artifact filename cannot contain host paths or license markers")
+		return
+	}
+	expectedSHA := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Content-SHA256")))
+	if runID != "" && !digestPattern.MatchString(expectedSHA) {
+		writeError(w, 400, "artifact_digest_mismatch", "Worker artifact uploads require a valid X-Content-SHA256 header")
+		return
+	}
 	name := filepath.Base(strings.ReplaceAll(header.Filename, "\\", "/"))
 	if name == "." || name == "" || len(name) > 240 || strings.IndexFunc(name, unicode.IsControl) >= 0 {
 		writeError(w, 400, "invalid_filename", "Invalid file name")
@@ -191,10 +202,32 @@ func (a *API) storeUpload(w http.ResponseWriter, r *http.Request, projectID, run
 		}
 		return
 	}
-	asset := Asset{RunID: runID, ID: id, ProjectID: projectID, Name: name, Kind: strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), "."), Size: n, SHA256: hex.EncodeToString(hash.Sum(nil)), CreatedAt: time.Now().UTC()}
+	actualSHA := hex.EncodeToString(hash.Sum(nil))
+	if runID != "" && !constantEqual(expectedSHA, actualSHA) {
+		_ = assetsRoot.Remove(id)
+		writeError(w, 400, "artifact_digest_mismatch", "Uploaded artifact bytes do not match X-Content-SHA256")
+		return
+	}
+	kind := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
+	if remoteRestricted {
+		checkFile, openErr := assetsRoot.Open(id)
+		if openErr != nil {
+			_ = assetsRoot.Remove(id)
+			writeError(w, 500, "upload_failed", "Could not inspect uploaded artifact")
+			return
+		}
+		data, readErr := io.ReadAll(io.LimitReader(checkFile, maxBytes+1))
+		_ = checkFile.Close()
+		if readErr != nil || validateRemoteAssetContent(kind, data) != nil {
+			_ = assetsRoot.Remove(id)
+			writeError(w, 400, "forbidden_host_path", "Remote or open-source worker artifact content failed host-path, license, or format isolation checks")
+			return
+		}
+	}
+	asset := Asset{RunID: runID, ID: id, ProjectID: projectID, Name: name, Kind: kind, Size: n, SHA256: actualSHA, CreatedAt: time.Now().UTC()}
 	if err = a.Store.Update(func(s *State) error {
 		if runID != "" {
-			if _, _, err := checkLease(s, runID, auth, true); err != nil {
+			if _, _, err := checkLease(s, runID, auth, scope, true); err != nil {
 				return err
 			}
 			addEvent(s, runID, "artifact", "Worker artifact stored", asset)
@@ -209,14 +242,62 @@ func (a *API) storeUpload(w http.ResponseWriter, r *http.Request, projectID, run
 	writeJSON(w, 201, asset)
 }
 func (a *API) serveAsset(w http.ResponseWriter, r *http.Request, asset Asset) {
+	a.serveAssetChecked(w, r, asset, false, "", false)
+}
+func (a *API) serveAssetChecked(w http.ResponseWriter, r *http.Request, asset Asset, verifyDigest bool, expectedSHA string, remoteCheck bool) {
+	if expectedSHA != "" {
+		expectedSHA = strings.ToLower(strings.TrimSpace(expectedSHA))
+		if !digestPattern.MatchString(expectedSHA) || !constantEqual(expectedSHA, asset.SHA256) {
+			writeError(w, 409, "artifact_digest_mismatch", "Requested asset SHA-256 does not match stored digest")
+			return
+		}
+	}
 	f, info, err := a.openAssetFile(asset.ID)
 	if err != nil {
 		writeError(w, 404, "asset_missing", "Asset content is unavailable")
 		return
 	}
 	defer f.Close()
+	if verifyDigest || remoteCheck {
+		limit := a.Config.MaxAssetBytes
+		if limit <= 0 {
+			limit = 256 << 20
+		}
+		if remoteCheck {
+			data, err := io.ReadAll(io.LimitReader(f, limit+1))
+			if err != nil || int64(len(data)) > limit {
+				writeError(w, 500, "asset_read_error", "Could not verify stored asset integrity")
+				return
+			}
+			sum := sha256.Sum256(data)
+			if !constantEqual(hex.EncodeToString(sum[:]), asset.SHA256) {
+				writeError(w, 409, "artifact_digest_mismatch", "Stored asset content does not match recorded SHA-256")
+				return
+			}
+			if validateRemoteAssetContent(asset.Kind, data) != nil {
+				writeError(w, 403, "forbidden_host_path", "Asset content or format is forbidden for remote or open-source workers")
+				return
+			}
+		} else {
+			h := sha256.New()
+			if _, err := io.Copy(h, f); err != nil {
+				writeError(w, 500, "asset_read_error", "Could not verify stored asset integrity")
+				return
+			}
+			actual := hex.EncodeToString(h.Sum(nil))
+			if !constantEqual(actual, asset.SHA256) {
+				writeError(w, 409, "artifact_digest_mismatch", "Stored asset content does not match recorded SHA-256")
+				return
+			}
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			writeError(w, 500, "asset_read_error", "Could not rewind verified asset")
+			return
+		}
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": asset.Name}))
+	w.Header().Set("X-Asset-Id", asset.ID)
 	w.Header().Set("X-Content-SHA256", asset.SHA256)
 	http.ServeContent(w, r, asset.Name, info.ModTime(), f)
 }
@@ -462,6 +543,16 @@ func (a *API) plan(run Run, version string) {
 		r.Status = "queued"
 		if r.RequireReview {
 			r.Status = "awaiting_review"
+			r.RequiredCapabilities = nil
+		} else {
+			if err := a.pinUpstreamArtifactDigests(s, r, &out.Spec); err != nil {
+				return err
+			}
+			frozen, err := resolveRequiredCapabilities(out.Spec)
+			if err != nil {
+				return err
+			}
+			r.RequiredCapabilities = &frozen
 		}
 		r.UpdatedAt = time.Now().UTC()
 		s.Runs[r.ID] = r
@@ -510,9 +601,19 @@ func (a *API) cancelRun(w http.ResponseWriter, r *http.Request) {
 			return notFound()
 		}
 		if !terminal(run.Status) {
+			now := time.Now().UTC()
 			run.Status = "cancelled"
-			run.UpdatedAt = time.Now().UTC()
+			run.UpdatedAt = now
 			s.Runs[id] = run
+			if l, ok := s.Leases[id]; ok {
+				if w, exists := s.Workers[l.WorkerID]; exists {
+					w.ActiveJobs = countActiveLeases(s, w.ID, now) + w.ExternalActiveJobs
+					if w.ActiveJobs == 0 && w.Status == "busy" {
+						w.Status = "idle"
+					}
+					s.Workers[w.ID] = w
+				}
+			}
 			addEvent(s, id, "cancelled", "Cancellation requested; workers must stop and cannot complete this run", nil)
 		}
 		result = run
@@ -673,8 +774,10 @@ func (a *API) runtimes(w http.ResponseWriter, r *http.Request) {
 }
 func (a *API) workers(w http.ResponseWriter, r *http.Request) {
 	list := []WorkerStatus{}
-	for _, worker := range a.Store.Snapshot().Workers {
-		if time.Since(worker.LastSeen) > a.Config.LeaseDuration {
+	now := time.Now().UTC()
+	st := a.Store.Snapshot()
+	for _, worker := range st.Workers {
+		if worker.LastSeen.IsZero() || now.Sub(worker.LastSeen) > a.workerHeartbeatTTL() {
 			worker.Status = "offline"
 		}
 		list = append(list, worker)

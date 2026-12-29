@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 as pathWin32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { filterServiceEnv } from './service-env.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 if (existsSync(join(root, '.env'))) process.loadEnvFile(join(root, '.env'));
@@ -100,13 +101,7 @@ mkdirSync(dirname(bin), { recursive: true });
 console.log('[PhotonPilot] Building Go control plane…');
 // Pass credentials only to the service that consumes them.
 function serviceEnv(name) {
-  return Object.fromEntries(Object.entries(env).filter(([key]) => {
-    if (name === 'web' && key === 'PI_LLM_CONFIG_PATH') return false;
-    if (!/TOKEN|API_KEY|SECRET|PASSWORD/i.test(key)) return true;
-    if (name === 'api') return ['API_TOKEN', 'WORKER_TOKEN', 'HARNESS_TOKEN'].includes(key);
-    if (name === 'worker') return key === 'WORKER_TOKEN';
-    return name === 'pi-harness' && !['API_TOKEN', 'WORKER_TOKEN'].includes(key.toUpperCase());
-  }));
+  return filterServiceEnv(env, name);
 }
 const build = spawnSync(go, ['build', '-buildvcs=false', '-o', bin, './cmd/server'], { cwd: join(root, 'services/control-plane'), env: serviceEnv('build'), stdio: 'inherit' });
 if (build.status !== 0) process.exit(build.status || 1);

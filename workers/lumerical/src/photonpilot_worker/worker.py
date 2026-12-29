@@ -6,9 +6,12 @@ import argparse
 from email.message import Message
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
+import platform
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -18,8 +21,204 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
+
+from . import __version__
+from .guardrails import ALL_PACKS, ALL_STACKS, CATALOG, contract_digest
+
+
+def detect_runtime_kind() -> tuple[str, str]:
+    """Return (runtime_kind, platform_label) without reading commercial env vars."""
+    override = os.environ.get("PHOTONPILOT_RUNTIME_KIND", "").strip()
+    allowed = {"windows-native", "wsl2-linux", "linux", "macos", "container"}
+    if override in allowed:
+        return override, override
+    if sys.platform == "win32":
+        return "windows-native", "windows"
+    if sys.platform == "darwin":
+        return "macos", "darwin"
+    if sys.platform.startswith("linux"):
+        is_wsl = bool(os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"))
+        if not is_wsl:
+            try:
+                version = Path("/proc/version").read_text(encoding="utf-8", errors="ignore").lower()
+                is_wsl = "microsoft" in version or "wsl" in version
+            except OSError:
+                is_wsl = False
+        if is_wsl:
+            return "wsl2-linux", "linux-wsl2"
+        return "linux", "linux"
+    return "linux", platform.system().lower() or "unknown"
+
+
+def _has_module(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ValueError, ModuleNotFoundError):
+        return False
+
+
+_WIN_DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD"
+
+
+def _win_pathext_candidates(name: str, pathext_env: str | None = None) -> list[str]:
+    raw_exts = (
+        pathext_env if pathext_env is not None else os.environ.get("PATHEXT")
+    ) or _WIN_DEFAULT_PATHEXT
+    exts: list[str] = []
+    seen: set[str] = set()
+    for part in raw_exts.split(";"):
+        ext = part.strip().rstrip(".")
+        if not ext:
+            continue
+        if not ext.startswith("."):
+            ext = "." + ext
+        key = ext.upper()
+        if key not in seen:
+            seen.add(key)
+            exts.append(ext)
+    candidates: list[str] = []
+    if any(name.upper().endswith(ext.upper()) for ext in exts):
+        candidates.append(name)
+    for ext in exts:
+        lower = name + ext.lower()
+        candidates.append(lower)
+        exact = name + ext
+        if exact != lower:
+            candidates.append(exact)
+    return candidates
+
+
+def _resolve_windows_bare_on_path(
+    cmd: str,
+    path_env: str,
+    pathext_env: str | None = None,
+    *,
+    pathsep: str = os.pathsep,
+) -> str:
+    """Resolve a bare command across PATH entries using PATHEXT without CWD fallback."""
+    names = _win_pathext_candidates(cmd, pathext_env)
+    seen_dirs: set[str] = set()
+    for raw_entry in path_env.split(pathsep):
+        entry = raw_entry.strip().strip('"')
+        if not entry:
+            continue
+        norm_dir = os.path.normcase(entry)
+        if norm_dir in seen_dirs:
+            continue
+        seen_dirs.add(norm_dir)
+        for filename in names:
+            candidate = os.path.join(entry, filename)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return os.path.abspath(candidate)
+    return ""
+
+
+def resolve_l1_python(raw_override: str | None = None) -> str:
+    """Resolve the host-controlled Python interpreter used for L1 execution and probing.
+
+    Anchors explicit paths (with a path separator or drive) against CWD and bare
+    command names against PATH via shutil.which, without calling Path.resolve(),
+    keeping Linux symlink venvs bound to their pyvenv.cfg while remaining valid when
+    child jobs run with cwd=job_dir.
+    """
+    override = (
+        os.environ.get("PHOTONPILOT_L1_PYTHON", "") if raw_override is None else raw_override
+    ).strip()
+    if not override:
+        return os.path.abspath(sys.executable)
+    has_path_prefix = (
+        os.sep in override
+        or (os.altsep is not None and os.altsep in override)
+        or bool(os.path.splitdrive(override)[0])
+    )
+    if has_path_prefix:
+        candidate = os.path.abspath(override)
+        if not os.path.isfile(candidate) and os.name == "nt":
+            for suffixed in _win_pathext_candidates(candidate):
+                if os.path.isfile(suffixed) and os.access(suffixed, os.X_OK):
+                    return os.path.abspath(suffixed)
+        return candidate
+    if os.name == "nt":
+        # Avoid CPython win32 shutil.which prepending os.curdir ahead of PATH and
+        # Python 3.11 shutil.which skipping PATHEXT for directory-qualified paths.
+        path_env = os.environ.get("PATH")
+        if path_env is not None:
+            return _resolve_windows_bare_on_path(override, path_env)
+    found = shutil.which(override)
+    return os.path.abspath(found) if found else ""
+
+
+def _ensure_safe_dir_within(trusted_root: Path, target_dir: Path) -> Path:
+    """Create/validate target_dir strictly inside trusted_root without traversing symlinks."""
+    if trusted_root.is_symlink():
+        raise ValueError("Refusing symlink trusted_root directory")
+    root_real = trusted_root.resolve()
+    if not root_real.is_dir():
+        raise ValueError("Trusted root directory does not exist")
+    try:
+        rel = target_dir.relative_to(trusted_root)
+    except ValueError:
+        try:
+            rel = target_dir.relative_to(root_real)
+        except ValueError as exc:
+            raise ValueError("Target directory escapes trusted job root") from exc
+    cur = root_real
+    for part in rel.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise ValueError("Parent traversal is forbidden inside trusted job root")
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing symlink directory segment '{part}'")
+        if cur.exists():
+            if not cur.is_dir():
+                raise ValueError(f"Expected directory at '{part}'")
+        else:
+            cur.mkdir(mode=0o700)
+        if cur.is_symlink():
+            raise ValueError(f"Refusing symlink directory segment '{part}'")
+    resolved = cur.resolve()
+    try:
+        resolved.relative_to(root_real)
+    except ValueError as exc:
+        raise ValueError("Resolved target directory escapes trusted job root") from exc
+    return resolved
+
+
+def _safe_write_bytes_no_symlink(trusted_root: Path, target_dir: Path, filename: str, data: bytes) -> Path:
+    """Atomically write bytes inside a verified non-symlink directory without following symlinks."""
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,200}", filename) or filename in (".", ".."):
+        raise ValueError("Unsafe artifact filename")
+    safe_dir = _ensure_safe_dir_within(trusted_root, target_dir)
+    target = safe_dir / filename
+    part = safe_dir / f".{filename}.{os.urandom(8).hex()}.part"
+    if target.is_symlink() or part.is_symlink():
+        raise ValueError("Refusing to write through a symbolic link")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    fd = os.open(str(part), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+    try:
+        if safe_dir.is_symlink() or target.is_symlink() or part.is_symlink():
+            raise ValueError("Refusing symlink during artifact finalization")
+        safe_dir.resolve().relative_to(trusted_root.resolve())
+        part.replace(target)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+    return target
 
 
 class APIError(RuntimeError):
@@ -135,7 +334,7 @@ class Client:
             raw = exc.read(2000).decode(errors="replace")
             raise APIError(exc.code, f"Control plane returned {exc.code}: {raw}") from exc
 
-    def upload_artifact(self, run_id, worker_id, lease, path):
+    def upload_artifact(self, run_id, worker_id, lease, path, lease_id: str = ""):
         roles = {".mat": "temperature_map", ".sparam": "sparam_compact_model",
                  "project_manifest.json": "project_manifest"}
         role = roles.get(path.name) or roles.get(path.suffix)
@@ -143,28 +342,60 @@ class Client:
             raise ValueError("Invalid artifact or lease")
         boundary = os.urandom(24).hex()
         content = path.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
         header = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
                   f'filename="{path.name}"\r\nContent-Type: application/octet-stream\r\n\r\n')
+        req_headers = {
+            "Authorization": f"Bearer {self.token}",
+            "X-Worker-Id": worker_id,
+            "X-Lease-Token": lease,
+            "X-Content-SHA256": digest,
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        }
+        if lease_id:
+            req_headers["X-Lease-Id"] = lease_id
         request = urllib.request.Request(
             self.base + f"/api/worker/runs/{run_id}/artifacts",
             data=header.encode() + content + f"\r\n--{boundary}--\r\n".encode(),
-            headers={"Authorization": f"Bearer {self.token}", "X-Worker-Id": worker_id,
-                     "X-Lease-Token": lease, "Content-Type": f"multipart/form-data; boundary={boundary}"})
-        with self.opener.open(request, timeout=60) as response:
-            asset = json.load(response)
-        if asset["run_id"] != run_id or asset["sha256"] != hashlib.sha256(content).hexdigest():
+            headers=req_headers,
+        )
+        try:
+            with self.opener.open(request, timeout=60) as response:
+                asset = json.load(response)
+        except urllib.error.HTTPError as exc:
+            raw = exc.read(2000).decode(errors="replace")
+            raise APIError(exc.code, f"Control plane returned {exc.code}: {raw}") from exc
+        if asset["run_id"] != run_id or asset["sha256"] != digest:
             raise ValueError("Artifact identity mismatch")
         return {"role": role, "asset_id": asset["id"], "sha256": asset["sha256"]}
 
-    def source(self, run_id: str, worker_id: str, lease_token: str, destination: Path) -> tuple[str, Path]:
+    def source(
+        self,
+        run_id: str,
+        worker_id: str,
+        lease_token: str,
+        destination: Path,
+        lease_id: str = "",
+        expected_asset_id: str = "",
+        trusted_root: Path | None = None,
+    ) -> tuple[str, Path]:
+        root = trusted_root if trusted_root is not None else destination.parent
+        _ensure_safe_dir_within(root, destination.parent)
+        req_headers = {"Authorization": f"Bearer {self.token}", "X-Worker-Id": worker_id, "X-Lease-Token": lease_token}
+        if lease_id:
+            req_headers["X-Lease-Id"] = lease_id
         request = urllib.request.Request(
             self.base + f"/api/worker/runs/{run_id}/source",
-            headers={"Authorization": f"Bearer {self.token}", "X-Worker-Id": worker_id, "X-Lease-Token": lease_token},
+            headers=req_headers,
         )
         hasher = hashlib.sha256()
         total = 0
         limit = int(os.environ.get("MAX_ASSET_BYTES", 256 << 20))
-        with self.opener.open(request, timeout=20) as response, destination.open("wb") as output:
+        chunks = bytearray()
+        with self.opener.open(request, timeout=20) as response:
+            header_asset = response.headers.get("X-Asset-Id", "")
+            if not header_asset or (expected_asset_id and header_asset != expected_asset_id):
+                raise ValueError("Source response is missing or mismatched X-Asset-Id")
             expected_hash = response.headers.get("X-Content-SHA256", "")
             if not re.fullmatch(r"[a-fA-F0-9]{64}", expected_hash):
                 raise ValueError("Source response is missing its SHA-256 integrity header")
@@ -173,20 +404,17 @@ class Client:
                 if total > limit:
                     raise ValueError("Source project exceeds MAX_ASSET_BYTES")
                 hasher.update(chunk)
-                output.write(chunk)
+                chunks.extend(chunk)
+            headers = Message()
+            headers["Content-Disposition"] = response.headers.get("Content-Disposition", "")
+            suffix = Path(headers.get_filename() or "source.fsp").suffix.lower()
         digest = hasher.hexdigest()
         if digest != expected_hash.lower():
-            destination.unlink(missing_ok=True)
             raise ValueError("Downloaded source does not match its stored SHA-256")
-        headers = Message()
-        headers["Content-Disposition"] = response.headers.get("Content-Disposition", "")
-        suffix = Path(headers.get_filename() or "source.fsp").suffix.lower()
         if suffix not in {".fsp", ".lms", ".ldev", ".icp"}:
-            destination.unlink(missing_ok=True)
             raise ValueError("Unsupported project extension")
-        # Never trust the server filename as a local path.
-        source = destination.with_suffix(suffix)
-        destination.replace(source)
+        # Never trust the server filename as a local path; write safely without following symlinks.
+        source = _safe_write_bytes_no_symlink(root, destination.parent, f"{destination.stem}{suffix}", bytes(chunks))
         return digest, source
 
     def upstream_artifact(
@@ -198,23 +426,36 @@ class Client:
         role: str,
         destination_dir: Path,
         expected_sha256: str = "",
+        lease_id: str = "",
+        trusted_root: Path | None = None,
+        content_validator: Callable[[str, bytes], None] | None = None,
     ) -> tuple[str, Path]:
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", asset_id):
             raise ValueError("Unsafe upstream asset identifier")
         expected_suffix = {"temperature_map": ".mat", "sparam_compact_model": ".sparam", "project_manifest": ".json"}.get(role)
         if not expected_suffix:
             raise ValueError(f"Unsupported upstream artifact role '{role}'")
+        root = trusted_root if trusted_root is not None else destination_dir.parent
+        # Validate target directory containment & symlink safety BEFORE downloading or writing.
+        _ensure_safe_dir_within(root, destination_dir)
+        req_headers = {"Authorization": f"Bearer {self.token}", "X-Worker-Id": worker_id, "X-Lease-Token": lease_token}
+        if lease_id:
+            req_headers["X-Lease-Id"] = lease_id
+        if expected_sha256:
+            req_headers["X-Expected-SHA256"] = expected_sha256
         request = urllib.request.Request(
             self.base + f"/api/worker/runs/{run_id}/upstream/{asset_id}",
-            headers={"Authorization": f"Bearer {self.token}", "X-Worker-Id": worker_id, "X-Lease-Token": lease_token},
+            headers=req_headers,
         )
-        destination_dir.mkdir(parents=True, exist_ok=True)
-        part = destination_dir / f"{asset_id}.part"
         hasher = hashlib.sha256()
         total = 0
         limit = int(os.environ.get("MAX_ASSET_BYTES", 256 << 20))
+        chunks = bytearray()
         try:
-            with self.opener.open(request, timeout=30) as response, part.open("wb") as output:
+            with self.opener.open(request, timeout=30) as response:
+                header_asset = response.headers.get("X-Asset-Id", "")
+                if header_asset != asset_id:
+                    raise ValueError("Upstream artifact response is missing or mismatched X-Asset-Id")
                 header_hash = response.headers.get("X-Content-SHA256", "")
                 if not re.fullmatch(r"[a-fA-F0-9]{64}", header_hash):
                     raise ValueError("Upstream artifact response is missing its SHA-256 integrity header")
@@ -223,29 +464,24 @@ class Client:
                     if total > limit:
                         raise ValueError("Upstream artifact exceeds MAX_ASSET_BYTES")
                     hasher.update(chunk)
-                    output.write(chunk)
+                    chunks.extend(chunk)
                 headers = Message()
                 headers["Content-Disposition"] = response.headers.get("Content-Disposition", "")
                 suffix = Path(headers.get_filename() or f"{asset_id}{expected_suffix}").suffix.lower()
         except urllib.error.HTTPError as exc:
-            part.unlink(missing_ok=True)
             raw = exc.read(2000).decode(errors="replace")
             raise APIError(exc.code, f"Control plane returned {exc.code}: {raw}") from exc
-        except BaseException:
-            part.unlink(missing_ok=True)
-            raise
         digest = hasher.hexdigest()
         if digest != header_hash.lower():
-            part.unlink(missing_ok=True)
             raise ValueError("Downloaded upstream artifact does not match X-Content-SHA256")
         if expected_sha256 and digest != expected_sha256.lower():
-            part.unlink(missing_ok=True)
             raise ValueError("Downloaded upstream artifact does not match spec pinned SHA-256")
         if suffix != expected_suffix:
-            part.unlink(missing_ok=True)
             raise ValueError(f"Upstream artifact extension '{suffix}' does not match role '{role}'")
-        target = destination_dir / f"{asset_id}{suffix}"
-        part.replace(target)
+        data = bytes(chunks)
+        if content_validator is not None:
+            content_validator(suffix, data)
+        target = _safe_write_bytes_no_symlink(root, destination_dir, f"{asset_id}{suffix}", data)
         return digest, target
 
 
@@ -298,16 +534,117 @@ def terminate_tree(process: subprocess.Popen) -> None:
 class Worker:
     heartbeat_interval = 2.0
 
-    def __init__(self, client: Client, worker_id: str, mode: str, work_root: Path):
+    def __init__(self, client: Client, worker_id: str, mode: str, work_root: Path, *, max_concurrency: int = 1):
         if mode not in ("demo", "lumerical"):
             raise ValueError("WORKER_MODE must be demo or lumerical")
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", worker_id):
             raise ValueError("Invalid WORKER_ID")
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be >= 1")
+        if work_root.is_symlink():
+            raise ValueError("Refusing symlink work_root directory")
         self.client, self.id, self.mode = client, worker_id, mode
+        self.max_concurrency = max_concurrency
         self.work_root = work_root.resolve()
         self.work_root.mkdir(parents=True, exist_ok=True)
+        self._l1_python_env_raw = os.environ.get("PHOTONPILOT_L1_PYTHON", "").strip()
+        self._l1_python = resolve_l1_python(self._l1_python_env_raw)
         self.stopping = False
         self.active: subprocess.Popen | None = None
+
+    def _resolve_l1_python(self) -> tuple[str, bool]:
+        current_raw = os.environ.get("PHOTONPILOT_L1_PYTHON", "").strip()
+        if current_raw == self._l1_python_env_raw:
+            return self._l1_python, bool(current_raw)
+        return resolve_l1_python(current_raw), bool(current_raw)
+
+    def _probe_l1_scipy_missing(self) -> list[str]:
+        target_python, has_override = self._resolve_l1_python()
+        # Do NOT call Path.resolve() to compare interpreters: on Linux a default symlink
+        # venv (`python -m venv --without-pip`) symlinks to the base binary while isolating
+        # site-packages via pyvenv.cfg beside the un-dereferenced symlink path.
+        if not has_override and os.path.abspath(target_python) == os.path.abspath(sys.executable):
+            return [mod for mod in ("numpy", "scipy") if not _has_module(mod)]
+        if not os.path.isfile(target_python):
+            return ["numpy", "scipy"]
+        probe_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "LD_LIBRARY_PATH")
+        }
+        probe_code = (
+            "import importlib.util, json; "
+            "print(json.dumps([m for m in ('numpy', 'scipy') if importlib.util.find_spec(m) is None]))"
+        )
+        try:
+            proc = subprocess.run(
+                [target_python, "-c", probe_code],
+                env=probe_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0:
+                parsed = json.loads(proc.stdout.strip())
+                if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
+                    return parsed
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, ValueError):
+            pass
+        return ["numpy", "scipy"]
+
+    def capabilities(self, active_jobs: int = 0) -> dict[str, Any]:
+        from .engines import ALL_V2_ENGINES
+        from .engines.runner import ADAPTERS
+        from .engines.session import probe_capabilities
+
+        runtime_kind, platform_label = detect_runtime_kind()
+        missing_dependencies: dict[str, list[str]] = {}
+        backends: list[str] = []
+        engines: list[str] = []
+        tiers: list[str] = []
+        stacks: list[str] = []
+        packs: list[str] = []
+
+        if self.mode == "demo":
+            backends.append("l0_analytic")
+            tiers.append("L0_analytic")
+            engines = sorted(ALL_V2_ENGINES)
+            stacks = list(ALL_STACKS)
+            packs = list(ALL_PACKS)
+            l1_missing = self._probe_l1_scipy_missing()
+            if l1_missing:
+                missing_dependencies["l1_scipy_fdms"] = list(l1_missing)
+                missing_dependencies["l1_scipy_fvm"] = list(l1_missing)
+            else:
+                backends.extend(["l1_scipy_fdms", "l1_scipy_fvm"])
+                tiers.append("L1_fast_physics")
+        else:
+            if ADAPTERS:
+                available = probe_capabilities()["engines"]
+                engines = sorted({key[0] for key in ADAPTERS if key[0] in available})
+            if engines:
+                backends = ["l2_lumerical_native"]
+                tiers = ["L2_high_fidelity_lumerical"]
+                stacks = list(ALL_STACKS)
+                packs = list(ALL_PACKS)
+            else:
+                missing_dependencies["l2_lumerical_native"] = ["lumapi"]
+
+        return {
+            "engines": engines,
+            "backends": backends,
+            "tiers": tiers,
+            "stacks": stacks,
+            "packs": packs,
+            "worker_version": __version__,
+            "contract_digest": contract_digest(),
+            "max_concurrency": self.max_concurrency,
+            "active_jobs": active_jobs,
+            "missing_dependencies": missing_dependencies,
+            "runtime_kind": runtime_kind,
+            "platform": platform_label,
+        }
 
     def stop(self, *_):
         self.stopping = True
@@ -367,7 +704,8 @@ class Worker:
                 with gate:
                     if cancelled or failure is not None or self.stopping:
                         break
-                refs.append(self.client.upload_artifact(run_id, self.id, credentials["lease_token"], path))
+                upload_kwargs = {"lease_id": credentials["lease_id"]} if credentials.get("lease_id") else {}
+                refs.append(self.client.upload_artifact(run_id, self.id, credentials["lease_token"], path, **upload_kwargs))
         except Exception as exc:
             upload_error = exc
         finally:
@@ -395,28 +733,40 @@ class Worker:
             raise InvalidResponse("Invalid lease token")
         lease.encode("utf-8")
 
-    def run_job(self, run: dict[str, Any], lease: str) -> None:
+    def run_job(self, run: dict[str, Any], lease: str, lease_id: str = "") -> None:
         self._validate_job(run, lease)
         run_id = run["id"]
         # Lease-specific directories prevent an old attempt overwriting a new one.
-        work_dir = self.work_root / run_id / hashlib.sha256(lease.encode()).hexdigest()[:16]
-        work_dir.mkdir(parents=True, exist_ok=True)
+        # Validate every segment starting from top-level work_root (including run_id).
+        lease_dir = self.work_root / run_id / hashlib.sha256(lease.encode()).hexdigest()[:16]
         credentials = {"worker_id": self.id, "lease_token": lease}
+        if lease_id:
+            credentials["lease_id"] = lease_id
         endpoint = f"/worker/runs/{run_id}"
         submitting = False
         failure_data = {}
         try:
+            work_dir = _ensure_safe_dir_within(self.work_root, lease_dir)
             source = work_dir / "source.fsp"
             if self.mode == "lumerical" and run.get("spec", {}).get("project_source", {}).get("mode") != "parameterized_builder":
                 if not run.get("source_asset_id"):
                     raise ValueError("A real existing-project run needs an uploaded source asset")
-                source_hash, source = self.client.source(run_id, self.id, lease, work_dir / "source.part")
+                source_kwargs: dict[str, Any] = {
+                    "expected_asset_id": str(run["source_asset_id"]),
+                    "trusted_root": self.work_root,
+                }
+                if lease_id:
+                    source_kwargs["lease_id"] = lease_id
+                source_hash, source = self.client.source(run_id, self.id, lease, work_dir / "source.part", **source_kwargs)
                 (work_dir / "source-sha256.txt").write_text(source_hash + "\n", encoding="utf-8")
             spec = run.get("spec") or {}
             if spec.get("version") == "2.0" and spec.get("upstream_artifacts"):
                 upstream_dir = work_dir / "upstream"
                 manifest: list[dict[str, str]] = []
                 for ref in spec["upstream_artifacts"]:
+                    up_kwargs = {"expected_sha256": ref.get("sha256", ""), "trusted_root": self.work_root}
+                    if lease_id:
+                        up_kwargs["lease_id"] = lease_id
                     digest, local_path = self.client.upstream_artifact(
                         run_id,
                         self.id,
@@ -424,7 +774,7 @@ class Worker:
                         ref["asset_id"],
                         ref["role"],
                         upstream_dir,
-                        expected_sha256=ref.get("sha256", ""),
+                        **up_kwargs,
                     )
                     manifest.append({
                         "role": ref["role"],
@@ -440,10 +790,12 @@ class Worker:
             result_file.unlink(missing_ok=True)
             job_file.write_text(json.dumps(run, allow_nan=False, ensure_ascii=False), encoding="utf-8")
             self.client.post(endpoint + "/events", {**credentials, "type": "progress", "message": "Starting isolated analytic demonstration" if self.mode == "demo" else "Starting native experiment"})
-            python_bin=sys.executable
-            if run.get("spec",{}).get("fidelity_tier")=="L1_fast_physics" and run["spec"]["execution_mode"]=="demo":
+            python_bin = os.path.abspath(sys.executable)
+            if run.get("spec", {}).get("fidelity_tier") == "L1_fast_physics" and run["spec"]["execution_mode"] == "demo":
                 # Host-controlled path, never supplied by user spec or model.
-                python_bin=os.environ.get("PHOTONPILOT_L1_PYTHON") or python_bin
+                python_bin, _ = self._resolve_l1_python()
+                if not python_bin:
+                    raise FileNotFoundError("Configured PHOTONPILOT_L1_PYTHON executable was not found on PATH")
             command = [python_bin, "-m", "photonpilot_worker.execute", "--job-file", str(job_file), "--result-file", str(result_file), "--work-dir", str(work_dir), "--source-file", str(source.resolve())]
             # Provider and control-plane tokens are not passed to the solver child.
             child_env = solver_environment()
@@ -505,6 +857,14 @@ class Worker:
                 # the canonical SHA-256 over Go's typed JSON including produced_artifacts.
                 submit_result = {k: v for k, v in submit_result.items() if k != "evidence_bundle"}
             extra = {"diagnostic": payload["diagnostic"]} if "diagnostic" in payload else {}
+            frozen = run.get("required_capabilities")
+            if isinstance(frozen, dict):
+                extra.update({
+                    "execution_mode": run.get("execution_mode", frozen.get("execution_mode", "")),
+                    "engine": spec.get("engine") or frozen.get("engine", ""),
+                    "backend_id": submit_result.get("backend_id") or frozen.get("backend_id", ""),
+                    "fidelity_tier": submit_result.get("fidelity_tier") or frozen.get("fidelity_tier", ""),
+                })
             completion = encode_json({**credentials, **extra, "result": submit_result})
             if len(completion) > COMPLETION_LIMIT:
                 # Uploads and encoding may have outlived the lease.
@@ -538,29 +898,45 @@ class Worker:
                 terminate_tree(active)
 
     def serve(self, once: bool = False):
-        from .engines import ALL_V2_ENGINES
-        from .engines.runner import ADAPTERS
-        from .engines.session import probe_capabilities
-        engines = sorted(ALL_V2_ENGINES) if self.mode == "demo" else []
-        if self.mode == "lumerical" and ADAPTERS:
-            available = probe_capabilities()["engines"]
-            engines = sorted({key[0] for key in ADAPTERS if key[0] in available})
+        caps = self.capabilities(active_jobs=0)
         last_registration = 0.0
         while not self.stopping:
             try:
                 if time.monotonic() - last_registration >= 10:
-                    registration = self.client.post("/worker/register", {"id": self.id, "name": f"{socket.gethostname()} · {self.mode}", "mode": self.mode, "engines": engines})
+                    registration = self.client.post("/worker/register", {
+                        "id": self.id,
+                        "name": f"{socket.gethostname()} · {self.mode}",
+                        "mode": self.mode,
+                        **caps,
+                    })
                     if not isinstance(registration, dict):
                         raise InvalidResponse("Invalid registration response")
                     last_registration = time.monotonic()
-                claim = self.client.post("/worker/claim", {"worker_id": self.id, "mode": self.mode, "engines": engines})
+                claim = self.client.post("/worker/claim", {
+                    "worker_id": self.id,
+                    "mode": self.mode,
+                    "engines": caps["engines"],
+                    "backends": caps["backends"],
+                    "tiers": caps["tiers"],
+                    "stacks": caps["stacks"],
+                    "packs": caps["packs"],
+                    "worker_version": caps["worker_version"],
+                    "contract_digest": caps["contract_digest"],
+                    "max_concurrency": caps["max_concurrency"],
+                    "active_jobs": 0,
+                    "missing_dependencies": caps["missing_dependencies"],
+                })
                 if not isinstance(claim, dict) or "run" not in claim:
                     raise InvalidResponse("Invalid claim response")
                 if claim["run"] is not None:
                     self._validate_job(claim["run"], claim.get("lease_token"))
                     if not isinstance(claim["run"].get("spec"), dict):
                         raise InvalidResponse("Invalid claimed spec")
-                    self.run_job(claim["run"], claim["lease_token"])
+                    lease_id = claim.get("lease_id")
+                    if isinstance(lease_id, str) and lease_id.strip():
+                        self.run_job(claim["run"], claim["lease_token"], lease_id=lease_id)
+                    else:
+                        self.run_job(claim["run"], claim["lease_token"])
                     if once:
                         return
                 elif once:

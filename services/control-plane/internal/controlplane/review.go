@@ -47,35 +47,46 @@ func (a *API) approveRun(w http.ResponseWriter, r *http.Request) {
 			return conflict("The run has no validated plan to review")
 		}
 		previous := *run.Spec
-		approved := previous
+		submitted := previous
 		if in.Spec != nil {
-			approved = *in.Spec
+			submitted = *in.Spec
 		}
-		if approved.ExecutionMode != run.ExecutionMode || approved.SourceAssetID != run.SourceAssetID {
+		if submitted.ExecutionMode != run.ExecutionMode || submitted.SourceAssetID != run.SourceAssetID {
 			return httpError{400, "immutable_policy", "Review cannot change the authorized execution mode or source asset"}
 		}
 		if run.ParentRunID != "" && run.LineageMaxTrials > 0 {
 			parent := s.Runs[run.ParentRunID]
-			if parent.Spec == nil || !sameFrozen(approved, *parent.Spec) {
+			if parent.Spec == nil || !sameFrozen(submitted, *parent.Spec) {
 				return httpError{400, "frozen_conditions", "Review cannot alter frozen lineage conditions"}
 			}
 		}
-		if err := ValidateSpec(approved, run.Budget); err != nil {
+		if err := ValidateSpec(submitted, run.Budget); err != nil {
 			return httpError{400, "invalid_spec", err.Error()}
 		}
 		// Ownership is checked again at the transition that authorizes execution.
-		if err := validateAssets(s, run, approved); err != nil {
+		if err := validateAssets(s, run, submitted); err != nil {
 			return httpError{400, "invalid_source", err.Error()}
 		}
+		edited := !reflect.DeepEqual(previous, submitted)
+		approved := submitted
+		if err := a.pinUpstreamArtifactDigests(s, run, &approved); err != nil {
+			return httpError{400, "invalid_source", err.Error()}
+		}
+		frozen, err := resolveRequiredCapabilities(approved)
+		if err != nil {
+			return httpError{400, "invalid_spec", err.Error()}
+		}
 		run.Spec = &approved
+		run.RequiredCapabilities = &frozen
 		run.Status = "queued"
 		run.UpdatedAt = time.Now().UTC()
 		s.Runs[run.ID] = run
 		addEvent(s, run.ID, "approved", "User reviewed and approved the validated experiment plan", map[string]any{
-			"actor_kind":  "api_user",
-			"edited":      !reflect.DeepEqual(previous, approved),
-			"before_spec": previous,
-			"after_spec":  approved,
+			"actor_kind":            "api_user",
+			"edited":                edited,
+			"before_spec":           previous,
+			"after_spec":            approved,
+			"required_capabilities": frozen,
 		})
 		addEvent(s, run.ID, "queued", "Approved plan queued for a compatible worker", nil)
 		out = run

@@ -273,6 +273,7 @@ func TestAssetDownloadRejectsPathEscape(t *testing.T) {
 		req, _ := http.NewRequest("GET", f.server.URL+"/api/worker/runs/"+run.ID+"/source", nil)
 		req.Header.Set("Authorization", "Bearer "+testWorkerToken)
 		req.Header.Set("X-Worker-Id", "worker-escape")
+		req.Header.Set("X-Lease-Id", f.leaseID(lease))
 		req.Header.Set("X-Lease-Token", lease)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {

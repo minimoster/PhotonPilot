@@ -245,7 +245,7 @@ func TestWorkerDiagnostics(t *testing.T) {
 				d.Violations = []Violation{{"spacing", 1, "overlap"}}
 			}
 			path := "/api/worker/runs/" + run.ID + "/fail"
-			payload := map[string]any{"worker_id": "one", "lease_token": lease, "error": "original", "diagnostic": d}
+			payload := map[string]any{"worker_id": "one", "lease_id": f.leaseID(lease), "lease_token": lease, "error": "original", "diagnostic": d}
 			code, body := f.do("POST", path, payload, testWorkerToken)
 			var got Run
 			if code != 200 || json.Unmarshal(body, &got) != nil || got.Error != "original" || got.Diagnostic == nil || got.Diagnostic.Code != kind {

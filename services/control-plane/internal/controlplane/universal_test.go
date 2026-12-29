@@ -2,6 +2,8 @@ package controlplane
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"mime/multipart"
@@ -433,7 +435,9 @@ func TestUniversalHTTP(t *testing.T) {
 	if approve("foreign", "") != 400 || approve(up.ID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") != 400 || approve(up.ID, up.SHA256) != 200 {
 		t.Fatal("upstream authorization mismatch")
 	}
-	code, _ := f.do("POST", "/api/worker/register", map[string]any{"id": "wrong", "name": "wrong", "mode": "demo", "engines": []string{"heat"}}, testWorkerToken)
+	wrongCap := defaultWorkerCapabilities("wrong", "demo")
+	wrongCap["engines"] = []string{"heat"}
+	code, _ := f.do("POST", "/api/worker/register", wrongCap, testWorkerToken)
 	if code != 200 {
 		t.Fatal(code)
 	}
@@ -459,11 +463,14 @@ func TestUniversalHTTP(t *testing.T) {
 		}
 		io.WriteString(p, "sample")
 		m.Close()
+		sum := sha256.Sum256([]byte("sample"))
 		req, _ := http.NewRequest("POST", f.server.URL+base+"/artifacts", &buf)
 		req.Header.Set("Content-Type", m.FormDataContentType())
 		req.Header.Set("Authorization", "Bearer "+testWorkerToken)
 		req.Header.Set("X-Worker-Id", "w")
+		req.Header.Set("X-Lease-Id", f.leaseID(lease))
 		req.Header.Set("X-Lease-Token", lease)
+		req.Header.Set("X-Content-SHA256", hex.EncodeToString(sum[:]))
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -485,6 +492,7 @@ func TestUniversalHTTP(t *testing.T) {
 		req, _ := http.NewRequest("GET", f.server.URL+base+"/artifacts/"+id, nil)
 		req.Header.Set("Authorization", "Bearer "+testWorkerToken)
 		req.Header.Set("X-Worker-Id", "w")
+		req.Header.Set("X-Lease-Id", f.leaseID(token))
 		req.Header.Set("X-Lease-Token", token)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -500,6 +508,7 @@ func TestUniversalHTTP(t *testing.T) {
 		req, _ := http.NewRequest("GET", f.server.URL+base+"/upstream/"+id, nil)
 		req.Header.Set("Authorization", "Bearer "+testWorkerToken)
 		req.Header.Set("X-Worker-Id", "w")
+		req.Header.Set("X-Lease-Id", f.leaseID(token))
 		req.Header.Set("X-Lease-Token", token)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -535,8 +544,11 @@ func TestUniversalHTTP(t *testing.T) {
 		t.Fatal(a)
 	}
 	r := universalResult()
+	r.BackendID = "l0_analytic"
+	r.FidelityTier = "L0_analytic"
+	r.SolverAdapter = "mode_fde_analytic_demo"
 	complete := func(want int) {
-		code, data := f.do("POST", base+"/complete", map[string]any{"worker_id": "w", "lease_token": token, "result": r}, testWorkerToken)
+		code, data := f.do("POST", base+"/complete", f.completePayload("w", token, *got, r), testWorkerToken)
 		if code != want {
 			t.Fatalf("completion %d %s", code, data)
 		}
