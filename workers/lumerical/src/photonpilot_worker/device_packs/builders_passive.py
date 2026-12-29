@@ -16,6 +16,60 @@ _ENGINE_EXTENSION = {
     "mode_varfdtd": ".lms",
     "fdtd": ".fsp",
 }
+_FDTD_PORT_OFFSET_UM = 2.0
+_VARFDTD_LEFT_MONITOR_SHIFT_UM = 0.3
+_VARFDTD_SOURCE_SHIFT_UM = 0.4
+_EME_TAPER_SPAN_UM = 4.0
+
+
+def mmi_reference_planes(spec: dict[str, Any], engine: str | None = None) -> dict[str, Any]:
+    """Return exact physical port/monitor reference planes derived from builder geometry."""
+    eng = engine or spec["engine"]
+    src = spec["project_source"]
+    builder_id = src.get("builder_id")
+    ports = ports_for_pack("mmi_splitter", builder_id, spec.get("port_mappings"))
+    if src.get("mode") != "parameterized_builder":
+        return {
+            "definition": "uploaded_port_mappings",
+            "engine": eng,
+            "ports": list(ports),
+            "deembedded_to_common_plane": False,
+        }
+    mmi_len_um = _mmi_nominal_length(spec, builder_id) * 1e6
+    half_len_um = 0.5 * mmi_len_um
+    layout = _port_layout(ports, (mmi_len_um + 12.0) * 1e-6, builder_id, mmi_len=mmi_len_um * 1e-6)
+    y_map = {pid: round(y_m * 1e6, 6) for pid, _x_m, y_m, _side in layout}
+    offsets_um: dict[str, float] = {}
+    x_map: dict[str, float] = {}
+    extra: dict[str, Any] = {}
+    if eng == "mode_eme":
+        for pid, _x_m, _y_m, side in layout:
+            offsets_um[pid] = _EME_TAPER_SPAN_UM
+            x_map[pid] = round((-half_len_um - _EME_TAPER_SPAN_UM) if side == "left" else (half_len_um + _EME_TAPER_SPAN_UM), 6)
+        definition = "eme_group_boundary_ports"
+    elif eng == "mode_varfdtd":
+        in_x_um = layout[0][1] * 1e6
+        extra["source_x_um"] = round(in_x_um + _VARFDTD_SOURCE_SHIFT_UM, 6)
+        for pid, x_m, _y_m, side in layout:
+            off = _FDTD_PORT_OFFSET_UM + (_VARFDTD_LEFT_MONITOR_SHIFT_UM if side == "left" else 0.0)
+            offsets_um[pid] = round(off, 6)
+            mx_um = (x_m * 1e6 - _VARFDTD_LEFT_MONITOR_SHIFT_UM) if side == "left" else (x_m * 1e6)
+            x_map[pid] = round(mx_um, 6)
+        definition = "varfdtd_expansion_monitors"
+    else:
+        for pid, x_m, _y_m, _side in layout:
+            offsets_um[pid] = _FDTD_PORT_OFFSET_UM
+            x_map[pid] = round(x_m * 1e6, 6)
+        definition = "fdtd_access_waveguide_ports"
+    return {
+        "definition": definition,
+        "engine": eng,
+        "deembedded_to_common_plane": False,
+        "port_offset_from_body_um": offsets_um,
+        "port_x_um": x_map,
+        "y_offset_um": y_map,
+        **extra,
+    }
 
 
 def _add_if_present(app: Any, method: str, name: str, props: dict[str, Any]) -> None:

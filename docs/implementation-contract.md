@@ -370,12 +370,17 @@ verification of the workstation evidence is still required.
 
 `l2_reference.paired_report(path, backends=...)` accepts optional L1 IDs by
 engine. Only the L1 side executes. The comparator binds candidate and corner IDs,
-freezes physical inputs while separating backend-specific discretization settings
-(`mesh_accuracy`, `num_modes`, `grid_cells`, `eim_dx_um`, `thermal_step_um`, etc.)
-into `numerical_settings`, and enforces an explicit `pairing_contract` on both
-sides before pairing (`device_pack`, `stack_id`, `excitation_port`, `signal_ports`,
-`mode_order`, `polarization`, `reference_planes`, `wavelength_grid_nm`, and
-`metric_formula`). Any contract mismatch rejects pairing with `ValueError`.
+freezes physical inputs (including physical boundary conditions such as
+`boundary_condition`, never treating `Metal` vs `PML` as discretization),
+separates backend-specific discretization settings (`mesh_accuracy`, `num_modes`,
+`grid_cells`, `eim_dx_um`, `thermal_step_um`, etc.) into verified
+`numerical_settings` (rebuilt from execution evidence; tampered or non-numerical
+outer keys are rejected), and enforces a strictly typed `pairing_contract` on
+both sides before pairing (`device_pack`, `builder_id`, `stack_id`,
+`excitation_port`, `signal_ports`, `mode_order` with `bool` rejected,
+`polarization`, `boundary_condition`, engine-true `reference_planes`,
+`wavelength_grid_nm`, and `metric_formula`). Any contract type error or mismatch
+rejects pairing with `ValueError`.
 It verifies artifact digests and recomputes v2 gates.
 Each record requires the original Python worker `evidence_bundle.artifact_sha256`
 binding the complete execution spec and result. Include the record's
@@ -389,10 +394,19 @@ insertion loss are recomputed from the corresponding S columns on the approved
 wavelength grid, sorting descending acquisitions first. For the M6 `circuit`
 case (`thermo_optic_mzi_switch` with a 3-port 1×2 splitter `.sparam` upstream),
 both native INTERCONNECT (`builders_active.py`) and offline L0/L1
-(`interconnect_solver.py`) model the same 1×2 splitter → two arms → 1×2 Y-branch
-combiner topology (`excitation_port: "p1"`, `signal_ports: ["p2"]`) with worst-case
-passband insertion loss `-10 log10(min_wl |S(p2, p1, wl)|^2)` and passive energy
-gate `sum(|S|^2) <= 1.002`. For `mmi_2x2` (`fdtd` / `mode_eme`), ports (`p1`/`p2`
+(`interconnect_solver.py`) model the same 1×2 splitter → two arms
+(`wg_arm_1 = arm_length_um + delta_length_um`, `wg_arm_2 = arm_length_um`,
+synchronized with verified readback) → 1×2 Y-branch combiner topology
+(`excitation_port: "p1"`, `signal_ports: ["p2"]`) with worst-case passband
+insertion loss `-10 log10(min_wl |S(p2, p1, wl)|^2)` and passive energy gate
+`sum(|S|^2) <= 1.002`. Both sides require real named `S21` and `S31` blocks in
+the upstream `.sparam` (never fabricating missing branch amplitudes), verified
+`TE0` / mode-1 consistency, and zero un-deembedded `reference_planes_um`. For
+parameterized MMI cases (`fdtd`, `mode_varfdtd`, `mode_eme`), `reference_planes`
+records each engine's actual port/monitor measurement coordinates (`2.0 µm` for
+FDTD, `2.3 µm` left / `2.0 µm` right expansion monitors for varFDTD, `4.0 µm`
+group boundaries for EME) without fabricating de-embedding; cross-plane pairing
+is rejected. For `mmi_2x2` (`fdtd` / `mode_eme`), ports (`p1`/`p2`
 left, `p3`/`p4` right), `p1` fundamental TE0 excitation, `p3`/`p4` signal ports,
 and `IL_max_db` / `modal_excess_loss_max_db` formulas are aligned across tiers;
 remaining L0/L1 vs L2 deltas reflect genuine physical-model approximations (1D EIM
@@ -413,10 +427,15 @@ reported strictly as absolute dB deltas (`abs_err`, `unit: "dB"`,
 near-zero reference (`|reference| < 1e-3`) also omit relative percentage error
 (`rel_err_pct: null`, `rel_err_omitted_reason: "near_zero_reference"`).
 `summary.by_pack_stack_metric` aggregates `count`, `median_abs_err`,
-`p95_abs_err`, `max_abs_err`, and `rejection_rate` by `(device_pack, stack_id, metric)`.
+`p95_abs_err`, `max_abs_err`, and independent metric-level `rejection_rate` by
+`(device_pack, stack_id, metric)`, while `summary.by_pack_stack` reports
+pack/stack group-level `rejection_rate`. When `allow_case_rejections=True`,
+per-case validation and missing-artifact `OSError` failures are recorded in
+`rejected_cases` without aborting valid cases; the default remains fail-closed.
 `l2_reference.open_source_paired_report()` provides a pure open-source
-verification entry point that rejects licensed references and any upstream
-`.mat`/`.sparam` artifact carrying commercial Lumerical provenance.
+verification entry point that cross-checks archive, record, and upstream
+`.mat`/`.sparam` headers (`provenance`, `backend_id`, `fidelity_tier`,
+`commercial_dependency`) and rejects any commercial or contradictory markers.
 MMI metrics use matched P1 modal samples, summing P2/P3 for 1×2
 or P3/P4 for 2×2 before taking the minimum and −10 log10 of that power.
 Peak ΔT uses the catalog ambient. No interpolation or native-T substitution.

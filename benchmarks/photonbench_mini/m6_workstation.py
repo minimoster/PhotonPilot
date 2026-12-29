@@ -154,11 +154,11 @@ def run_suite(output, *, runner=None, licensed=False, authorized=False, workstat
             record = runner(deepcopy(spec), work_dir=work, upstream_files=upstream)
             if record["spec"] != spec:
                 raise ValueError("Runner changed the requested experiment")
-            # Verify the worker binding and gates before publishing any upstream artifact.
-            values, _ = reference_measurements(record, source)
+            # Verify the worker binding, pairing contract, and numerical settings before publishing any upstream artifact.
+            values, _ = reference_measurements(record, source, upstream_files=upstream)
             record = dict(record)
-            record.setdefault("pairing_contract", build_pairing_contract(spec, record["result"]))
-            record.setdefault("numerical_settings", extract_numerical_settings(spec, record["result"]))
+            record["pairing_contract"] = build_pairing_contract(spec, record["result"], upstream_files=upstream)
+            record["numerical_settings"] = extract_numerical_settings(spec, record["result"])
             cases[name] = record
             if case.name in ARTIFACTS:
                 _, suffix = ARTIFACTS[case.name]

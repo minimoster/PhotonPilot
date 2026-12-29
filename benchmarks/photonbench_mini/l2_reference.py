@@ -9,6 +9,8 @@ from time import perf_counter
 
 from photonpilot_worker.cli import MAX_FILE, no_constant
 from photonpilot_worker.device_packs import ports_for_pack
+from photonpilot_worker.device_packs.builders_passive import mmi_reference_planes
+from photonpilot_worker.engines.interconnect_solver import load_validated_sparam, validate_circuit_sparam
 from photonpilot_worker.engines.passive_common import _compute_spectral_metrics, wavelength_grid
 from photonpilot_worker.engines.sparam import parse_sparam
 from photonpilot_worker.engines.thermal_map import read_thermal_mat
@@ -24,6 +26,7 @@ CALIBRATION_MODE_LICENSED = "licensed_l2_calibration"
 CALIBRATION_MODE_OPEN = "open_source_offline_check"
 NEAR_ZERO_REFERENCE_THRESHOLD = 1e-3
 
+# Discretization-only numerical knobs (physical boundary conditions such as boundary_condition are NEVER included).
 _NUMERICAL_SETTING_KEYS = frozenset({
     "mesh_accuracy",
     "mesh_nm",
@@ -36,7 +39,11 @@ _NUMERICAL_SETTING_KEYS = frozenset({
     "auto_shutoff_min",
     "pml_um",
     "boundary_um",
-    "boundary_condition",
+})
+_ALLOWED_NUMERICAL_KEYS = _NUMERICAL_SETTING_KEYS | frozenset({
+    "eim_dx_um",
+    "eim_extent_um",
+    "thermal_step_um",
 })
 _DB_METRICS = frozenset({
     "IL_max_db",
@@ -55,15 +62,66 @@ _DB_METRICS = frozenset({
 })
 _CONTRACT_COMPARE_FIELDS = (
     "device_pack",
+    "builder_id",
     "stack_id",
     "excitation_port",
     "signal_ports",
     "mode_order",
     "polarization",
+    "boundary_condition",
     "reference_planes",
     "wavelength_grid_nm",
     "metric_formula",
 )
+_COMMERCIAL_BACKENDS = frozenset({"l2_lumerical_native"})
+
+
+def _strict_equal(a, b):
+    """Recursive equality that distinguishes bool from int/float."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return isfinite(a) and isfinite(b) and float(a) == float(b)
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return set(a.keys()) == set(b.keys()) and all(_strict_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _is_commercial_backend(value):
+    if not isinstance(value, str):
+        return False
+    low = value.strip().lower()
+    return low in _COMMERCIAL_BACKENDS or low.startswith("l2_") or "lumerical" in low
+
+
+def _check_no_commercial_markers(mapping, label):
+    if not isinstance(mapping, dict):
+        return
+    if "commercial_dependency" in mapping:
+        val = mapping["commercial_dependency"]
+        if type(val) is not bool or val is not False:
+            raise ValueError(f"{label} declares commercial_dependency={val!r}")
+    if "calibration_mode" in mapping and mapping["calibration_mode"] not in (None, CALIBRATION_MODE_OPEN):
+        raise ValueError(f"{label} declares non-open calibration_mode={mapping['calibration_mode']!r}")
+    if "reference_source" in mapping and mapping["reference_source"] not in (None, OFFLINE):
+        raise ValueError(f"{label} declares non-open reference_source={mapping['reference_source']!r}")
+    for key in ("backend_id", "solver_backend"):
+        if key in mapping and _is_commercial_backend(mapping[key]):
+            raise ValueError(f"{label} references commercial backend '{mapping[key]}'")
+    if mapping.get("fidelity_tier") == L2:
+        raise ValueError(f"{label} declares commercial tier '{L2}'")
+    if mapping.get("execution_mode") == "lumerical":
+        raise ValueError(f"{label} declares commercial execution_mode 'lumerical'")
+    prov = mapping.get("provenance")
+    if isinstance(prov, str) and "lumerical" in prov.lower():
+        raise ValueError(f"{label} declares commercial provenance '{prov}'")
+    adapter = mapping.get("solver_adapter")
+    if isinstance(adapter, str) and "lumerical" in adapter.lower():
+        raise ValueError(f"{label} declares commercial solver_adapter '{adapter}'")
 
 
 def calibration_metadata(source):
@@ -84,6 +142,18 @@ def _metric_unit(metric):
     if metric.lower().endswith("_k"):
         return "K"
     return "1"
+
+
+def _boundary_condition_for_spec(spec):
+    engine = spec["engine"]
+    if engine == "heat":
+        return "bottom_isothermal_sink_300K_adiabatic_sides"
+    if engine == "interconnect":
+        return "port_terminated_circuit"
+    bc = (spec.get("solver_settings") or {}).get("boundary_condition", "PML")
+    if not isinstance(bc, str) or not bc.strip():
+        raise ValueError("Invalid boundary_condition")
+    return bc
 
 
 def extract_numerical_settings(spec, result=None):
@@ -114,24 +184,46 @@ def extract_numerical_settings(spec, result=None):
     return out
 
 
+def _validate_numerical_settings(record, expected_numerical):
+    """Verify outer numerical_settings (when present) contains only allowed keys and matches verified evidence."""
+    if "numerical_settings" not in record or record["numerical_settings"] is None:
+        return expected_numerical
+    declared = record["numerical_settings"]
+    if not isinstance(declared, dict):
+        raise ValueError("numerical_settings must be a dict")
+    disallowed = sorted(set(declared) - _ALLOWED_NUMERICAL_KEYS)
+    if disallowed:
+        raise ValueError(f"Non-numerical field(s) in numerical_settings: {', '.join(disallowed)}")
+    for key, val in declared.items():
+        if isinstance(val, bool):
+            raise ValueError(f"Invalid boolean value in numerical_settings['{key}']")
+    if not _strict_equal(declared, expected_numerical):
+        raise ValueError("numerical_settings inconsistent with verified execution evidence")
+    return expected_numerical
+
+
 def physical_inputs(spec):
-    """Extract only physical device/excitation/grid inputs, excluding dispatch and numerical mesh settings."""
+    """Extract only physical device/excitation/grid/BC inputs, excluding dispatch and numerical discretization."""
     physical = {
         k: deepcopy(v)
         for k, v in spec.items()
         if k not in {"execution_mode", "solver_backend", "fidelity_tier", "max_cost_units"}
     }
+    kept = {}
     if "solver_settings" in physical and isinstance(physical["solver_settings"], dict):
         kept = {k: v for k, v in physical["solver_settings"].items() if k not in _NUMERICAL_SETTING_KEYS}
-        if kept:
-            physical["solver_settings"] = kept
-        else:
-            del physical["solver_settings"]
+    # Normalize optical physical boundary_condition so default PML equals explicit PML, while Metal != PML.
+    if spec.get("engine") in ("fdtd", "mode_varfdtd", "mode_fde", "mode_eme"):
+        kept["boundary_condition"] = _boundary_condition_for_spec(spec)
+    if kept:
+        physical["solver_settings"] = kept
+    else:
+        physical.pop("solver_settings", None)
     return physical
 
 
 def fingerprint(spec):
-    """Freeze physical inputs (excluding dispatch, tier budget, and backend-specific numerical settings)."""
+    """Freeze physical inputs (including physical BCs; excluding dispatch, tier budget, and numerical mesh settings)."""
     return sha256(json.dumps(physical_inputs(spec), allow_nan=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -152,29 +244,52 @@ def _observed_s_ports(result):
     return sorted(port_sets[0])
 
 
-def _mode_contract(spec):
+def _mode_contract(spec, result=None):
     if spec["engine"] == "heat":
         return None, None
     mappings = spec.get("port_mappings") or []
-    if mappings:
-        modes = {m["port_id"]: int(m["mode_index"]) for m in mappings}
-        unique = set(modes.values())
+    spec_modes = {m["port_id"]: int(m["mode_index"]) for m in mappings} if mappings else None
+    samples = (result or {}).get("s_matrix") or []
+    observed_modes = [s["mode_indices"] for s in samples if "mode_indices" in s]
+    if observed_modes:
+        first = observed_modes[0]
+        if any(m != first for m in observed_modes[1:]):
+            raise ValueError("Inconsistent mode_indices across S-matrix samples")
+        if spec_modes is not None and first != spec_modes:
+            raise ValueError("Observed S-matrix mode_indices conflict with spec port_mappings")
+        spec_modes = {k: int(v) for k, v in first.items()}
+    if spec_modes:
+        unique = set(spec_modes.values())
         if len(unique) == 1:
             order = next(iter(unique))
             return order, ("TE0" if order == 1 else f"mode_{order}")
-        return modes, "multi_mode"
+        return spec_modes, "multi_mode"
     return 1, "TE0"
 
 
-def build_pairing_contract(spec, result=None):
-    """Build the locked pairing contract (ports, mode/pol, reference planes, wavelength grid, formulas)."""
+def _resolve_upstream_sparam_path(spec, upstream_files):
+    if not upstream_files:
+        return None
+    for art in spec.get("upstream_artifacts") or ():
+        if art.get("role") == "sparam_compact_model":
+            aid = art.get("asset_id")
+            if aid in upstream_files:
+                return Path(upstream_files[aid])
+            if "sparam_compact_model" in upstream_files:
+                return Path(upstream_files["sparam_compact_model"])
+    return None
+
+
+def build_pairing_contract(spec, result=None, *, upstream_files=None):
+    """Build the locked pairing contract from spec, observed result evidence, and upstream artifacts."""
     engine = spec["engine"]
     pack_id = spec["device_pack"]
     src = spec["project_source"]
     builder = src.get("builder_id")
     stack_id = src.get("stack_id") or "soi_220nm"
     grid = [] if engine == "heat" else [round(float(w), 9) for w in wavelength_grid(spec)]
-    mode_order, polarization = _mode_contract(spec)
+    mode_order, polarization = _mode_contract(spec, result)
+    boundary_condition = _boundary_condition_for_spec(spec)
 
     if engine == "mode_fde":
         has_thermal = any(a.get("role") == "temperature_map" for a in (spec.get("upstream_artifacts") or ()))
@@ -189,6 +304,7 @@ def build_pairing_contract(spec, result=None):
             signal_ports=[],
             mode_order=mode_order,
             polarization=polarization,
+            boundary_condition=boundary_condition,
             reference_planes=ref_planes,
             wavelength_grid_nm=grid,
             metric_formula={"neff": "Re(n_eff) of mode_index=1 (TE0) at mid-band wavelength"},
@@ -204,6 +320,7 @@ def build_pairing_contract(spec, result=None):
             signal_ports=[],
             mode_order=None,
             polarization=None,
+            boundary_condition=boundary_condition,
             reference_planes={
                 "definition": "2D_Y_normal_cross_section",
                 "plane_y_um": 0.0,
@@ -228,20 +345,7 @@ def build_pairing_contract(spec, result=None):
         if len(excitations) != 1:
             raise ValueError("Conflicting MMI excitation ports across goals")
         p_in = next(iter(excitations))
-        if src.get("mode") == "parameterized_builder":
-            y_off = 1.0 if len(ports) == 4 else 1.5
-            y_map = (
-                {"p1": y_off, "p2": -y_off, "p3": y_off, "p4": -y_off}
-                if len(ports) == 4
-                else {"p1": 0.0, "p2": y_off, "p3": -y_off}
-            )
-            ref_planes = {
-                "definition": "access_waveguide_offset",
-                "port_offset_from_body_um": 2.0,
-                "y_offset_um": y_map,
-            }
-        else:
-            ref_planes = {"definition": "uploaded_port_mappings", "ports": list(ports)}
+        ref_planes = mmi_reference_planes(spec, engine=engine)
         formulas = {}
         for goal in spec["goals_v2"]:
             if goal["metric"] != "IL_max_db" or goal.get("port_in", "p1") != "p1":
@@ -261,6 +365,7 @@ def build_pairing_contract(spec, result=None):
             signal_ports=pair,
             mode_order=mode_order,
             polarization=polarization,
+            boundary_condition=boundary_condition,
             reference_planes=ref_planes,
             wavelength_grid_nm=grid,
             metric_formula=formulas,
@@ -275,6 +380,26 @@ def build_pairing_contract(spec, result=None):
         if len(explicit_outs) > 1:
             raise ValueError("Conflicting circuit output ports across goals")
         obs_ports = _observed_s_ports(result) if result is not None else None
+        has_sparam = any(a.get("role") == "sparam_compact_model" for a in (spec.get("upstream_artifacts") or ()))
+        sp_path = _resolve_upstream_sparam_path(spec, upstream_files)
+        upstream_planes = None
+        if sp_path is not None:
+            sp_model = load_validated_sparam(sp_path, grid)
+            validate_circuit_sparam(spec, sp_model)
+            upstream_planes = {p: round(float(v), 9) for p, v in sp_model["reference_planes_um"].items()}
+            sp_modes = sp_model.get("mode_indices") or {}
+            if sp_modes:
+                unique_m = set(sp_modes.values())
+                mode_order = next(iter(unique_m)) if len(unique_m) == 1 else dict(sp_modes)
+            sp_labels = set((sp_model.get("mode_labels") or {}).values())
+            if len(sp_labels) == 1:
+                lbl = next(iter(sp_labels))
+                polarization = "TE0" if lbl in ("TE0", "TE") else lbl
+            elif len(sp_labels) > 1:
+                polarization = "multi_mode"
+        elif has_sparam:
+            upstream_planes = {"p1": 0.0, "p2": 0.0, "p3": 0.0}
+
         if explicit_outs:
             signal_ports = [next(iter(explicit_outs))]
         elif obs_ports is not None:
@@ -285,7 +410,6 @@ def build_pairing_contract(spec, result=None):
             else:
                 signal_ports = [p for p in obs_ports if p != p_in] or list(obs_ports)
         else:
-            has_sparam = any(a.get("role") == "sparam_compact_model" for a in (spec.get("upstream_artifacts") or ()))
             signal_ports = ["p2"] if (has_sparam or spec.get("execution_mode") == "lumerical") else ["p3", "p4"]
         topology = "1x2_splitter_y_branch_mzi" if signal_ports == ["p2"] else "2x2_mzi_switch"
         formulas = {}
@@ -300,6 +424,14 @@ def build_pairing_contract(spec, result=None):
             else:
                 formulas[metric] = f"max_wl(-10*log10(max(1e-12, max(|S(p, {p_in}, wl)|^2 for p in {signal_ports})))){scope}"
         formulas["passivity_gate"] = "max_wl(sum(|S(p, p_in, wl)|^2)) <= 1.002"
+        ref_planes = {
+            "definition": "circuit_port_reference",
+            "topology": topology,
+            "input_port": p_in,
+            "output_ports": list(signal_ports),
+        }
+        if upstream_planes is not None:
+            ref_planes["upstream_sparam_reference_planes_um"] = upstream_planes
         return dict(
             device_pack=pack_id,
             builder_id=builder,
@@ -308,12 +440,8 @@ def build_pairing_contract(spec, result=None):
             signal_ports=signal_ports,
             mode_order=mode_order,
             polarization=polarization,
-            reference_planes={
-                "definition": "circuit_port_reference",
-                "topology": topology,
-                "input_port": p_in,
-                "output_ports": list(signal_ports),
-            },
+            boundary_condition=boundary_condition,
+            reference_planes=ref_planes,
             wavelength_grid_nm=grid,
             metric_formula=formulas,
         )
@@ -321,17 +449,51 @@ def build_pairing_contract(spec, result=None):
     raise ValueError("No raw evidence verifier for this calibration case")
 
 
-def validate_pairing_contract(candidate_contract, reference_contract):
-    """Fail closed when any locked pairing contract field differs between candidate and reference."""
-    if not isinstance(candidate_contract, dict) or not isinstance(reference_contract, dict):
+def _validate_contract_schema(contract):
+    """Strictly validate contract field types, explicitly rejecting bool masquerading as int."""
+    if not isinstance(contract, dict):
         raise ValueError("Pairing contract mismatch: contract must be a structured dict")
-    mismatches = []
     for field in _CONTRACT_COMPARE_FIELDS:
-        if field not in candidate_contract or field not in reference_contract:
-            mismatches.append(field)
-            continue
-        if candidate_contract[field] != reference_contract[field]:
-            mismatches.append(field)
+        if field not in contract:
+            raise ValueError(f"Pairing contract missing required field '{field}'")
+    for str_field in ("device_pack", "stack_id", "boundary_condition"):
+        val = contract[str_field]
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"Pairing contract type error: {str_field} must be a non-empty string")
+    for opt_str in ("builder_id", "excitation_port", "polarization"):
+        val = contract[opt_str]
+        if val is not None and (not isinstance(val, str) or not val.strip()):
+            raise ValueError(f"Pairing contract type error: {opt_str} must be a string or null")
+    sig_ports = contract["signal_ports"]
+    if not isinstance(sig_ports, list) or any(not isinstance(p, str) or not p.strip() for p in sig_ports):
+        raise ValueError("Pairing contract type error: signal_ports must be a list of non-empty strings")
+    mo = contract["mode_order"]
+    if mo is not None:
+        if isinstance(mo, bool):
+            raise ValueError("Pairing contract type error: mode_order cannot be bool")
+        if isinstance(mo, dict):
+            if not mo or any(not isinstance(k, str) or type(v) is not int or v < 1 for k, v in mo.items()):
+                raise ValueError("Pairing contract type error: mode_order map must have positive integer values")
+        elif type(mo) is not int or mo < 1:
+            raise ValueError("Pairing contract type error: mode_order must be a positive integer, map, or null")
+    if not isinstance(contract["reference_planes"], dict):
+        raise ValueError("Pairing contract type error: reference_planes must be a dict")
+    grid = contract["wavelength_grid_nm"]
+    if not isinstance(grid, list) or any(type(w) not in (int, float) or not isfinite(w) or w <= 0 for w in grid):
+        raise ValueError("Pairing contract type error: wavelength_grid_nm must be a list of positive finite numbers")
+    mf = contract["metric_formula"]
+    if not isinstance(mf, dict) or not mf or any(not isinstance(k, str) or not isinstance(v, str) for k, v in mf.items()):
+        raise ValueError("Pairing contract type error: metric_formula must be a non-empty string map")
+
+
+def validate_pairing_contract(candidate_contract, reference_contract):
+    """Fail closed when any locked pairing contract field has invalid type or differs."""
+    _validate_contract_schema(candidate_contract)
+    _validate_contract_schema(reference_contract)
+    mismatches = [
+        field for field in _CONTRACT_COMPARE_FIELDS
+        if not _strict_equal(candidate_contract[field], reference_contract[field])
+    ]
     if mismatches:
         raise ValueError(f"Pairing contract mismatch on {', '.join(mismatches)}")
 
@@ -430,7 +592,7 @@ def _verified_values(spec, result, row, contract=None):
     return {**raw, **derived}
 
 
-def measurements(record, tier):
+def measurements(record, tier, *, upstream_files=None):
     spec, result = record["spec"], record["result"]
     engine, actual, backend = checked_spec(spec)
     if actual != tier or result.get("backend_id") != backend or result.get("fidelity_tier") != actual:
@@ -446,14 +608,15 @@ def measurements(record, tier):
             raise ValueError("Invalid time or cost")
     if cost is not None and (not isinstance(cost["unit"], str) or not cost["unit"].strip()):
         raise ValueError("Actual cost requires a unit")
-    contract = build_pairing_contract(spec, result)
+    contract = build_pairing_contract(spec, result, upstream_files=upstream_files)
     if "pairing_contract" in record and record["pairing_contract"] is not None:
         validate_pairing_contract(record["pairing_contract"], contract)
+    expected_numerical = extract_numerical_settings(spec, result)
+    numerical = _validate_numerical_settings(record, expected_numerical)
     out = {}
     for row in result["candidate_results"]:
         key = row["candidate_id"], row["corner_id"]
         out[key] = _verified_values(spec, result, row, contract=contract)
-    numerical = dict(record.get("numerical_settings") or extract_numerical_settings(spec, result))
     return out, dict(
         engine=engine,
         solver_adapter=result["solver_adapter"],
@@ -469,11 +632,15 @@ def measurements(record, tier):
     )
 
 
-def reference_measurements(record, source):
+def reference_measurements(record, source, *, upstream_files=None, require_open_source=False):
     if source == LICENSED:
+        if require_open_source:
+            raise ValueError("Pure open-source chain cannot consume licensed Lumerical references")
         if any(obj.get(flag, False) is not False for obj in (record, record["result"])
                for flag in ("mock_session", "synthetic", "demo_only", "stub", "mock", "surrogate")):
             raise ValueError("A mock session cannot be a licensed reference")
+        if record.get("commercial_dependency") is False or record.get("calibration_mode") == CALIBRATION_MODE_OPEN:
+            raise ValueError("Contradictory open-source marker on licensed reference record")
         result = record["result"]
         expected = record["spec"]["engine"] + "_lumerical"
         if result.get("solver_adapter") != expected:
@@ -483,15 +650,26 @@ def reference_measurements(record, source):
         if re.search(r"analytic|demo|surrogate|stub|mock|synthetic|simulated data|offline|l1_|scipy|open-numerical",
                      json.dumps(declarations, ensure_ascii=False), re.I):
             raise ValueError("Synthetic declaration contradicts licensed reference")
-        return measurements(record, L2)
+        return measurements(record, L2, upstream_files=upstream_files)
     if source != OFFLINE:
         raise ValueError("Unknown reference source")
+    if require_open_source:
+        _check_no_commercial_markers(record, "Open-source reference record")
+        _check_no_commercial_markers(record.get("spec"), "Open-source reference spec")
+        _check_no_commercial_markers(record.get("result"), "Open-source reference result")
+        return measurements(record, "L0_analytic", upstream_files=upstream_files)
+    # Even in non-strict offline mode, reject explicit commercial_dependency or licensed record labels.
+    if record.get("commercial_dependency") is True or record.get("reference_source") == LICENSED or record.get("calibration_mode") == CALIBRATION_MODE_LICENSED:
+        raise ValueError("Offline reference record contradicts non-commercial provenance")
     if record.get("mock_session") is True:
         # Check the adapter wire contract first, then explicitly label the simulated evidence.
-        values, info = measurements(record, L2)
+        values, info = measurements(record, L2, upstream_files=upstream_files)
         info.update(mock_session=True, provenance="analytic-demo", validation_status="demo_only")
         return values, info
-    return measurements(record, "L0_analytic")
+    _check_no_commercial_markers(record, "Offline reference record")
+    _check_no_commercial_markers(record.get("spec"), "Offline reference spec")
+    _check_no_commercial_markers(record.get("result"), "Offline reference result")
+    return measurements(record, "L0_analytic", upstream_files=upstream_files)
 
 
 def _error_row(cid, kid, name, observed, expected):
@@ -529,10 +707,10 @@ def _error_row(cid, kid, name, observed, expected):
     )
 
 
-def compare(candidate, reference, source):
+def compare(candidate, reference, source, *, upstream_files=None, require_open_source=False):
     cal_meta = calibration_metadata(source)
-    ref_contract = build_pairing_contract(reference["spec"], reference.get("result"))
-    cand_contract = build_pairing_contract(candidate["spec"], candidate.get("result"))
+    ref_contract = build_pairing_contract(reference["spec"], reference.get("result"), upstream_files=upstream_files)
+    cand_contract = build_pairing_contract(candidate["spec"], candidate.get("result"), upstream_files=upstream_files)
     if "pairing_contract" in reference and reference["pairing_contract"] is not None:
         validate_pairing_contract(reference["pairing_contract"], ref_contract)
     if "pairing_contract" in candidate and candidate["pairing_contract"] is not None:
@@ -542,8 +720,10 @@ def compare(candidate, reference, source):
     digest = fingerprint(reference["spec"])
     if fingerprint(candidate["spec"]) != digest:
         raise ValueError("Mismatched physical specs")
-    ref, right = reference_measurements(reference, source)
-    proxy, left = measurements(candidate, L1)
+    ref, right = reference_measurements(
+        reference, source, upstream_files=upstream_files, require_open_source=require_open_source
+    )
+    proxy, left = measurements(candidate, L1, upstream_files=upstream_files)
     rows = []
     for cid, kid in sorted(ref):
         for name, expected in sorted(ref[cid, kid].items()):
@@ -575,11 +755,32 @@ def _percentile(sorted_vals, q):
     return float(sorted_vals[lo] + (pos - lo) * (sorted_vals[hi] - sorted_vals[lo]))
 
 
+def _expected_metrics_for_case(spec):
+    """Derive expected calibration metrics for a case so rejected cases count against their own metrics."""
+    if not isinstance(spec, dict):
+        return []
+    metrics = []
+    for goal in spec.get("goals_v2") or ():
+        if isinstance(goal, dict):
+            m = goal.get("metric")
+            if isinstance(m, str) and m.strip() and m not in metrics:
+                metrics.append(m)
+    if spec.get("device_pack") == "mmi_splitter":
+        for extra in ("modal_total_transmission_min", "modal_excess_loss_max_db"):
+            if extra not in metrics:
+                metrics.append(extra)
+    if spec.get("engine") == "heat" and "peak_delta_t_k" not in metrics:
+        metrics.append("peak_delta_t_k")
+    return sorted(metrics)
+
+
 def summarize_pairs(pairs, rejected_cases=None):
-    """Aggregate paired absolute errors and rejection rates by (device_pack, stack_id, metric)."""
+    """Aggregate paired absolute errors and independent metric-level / group-level rejection rates."""
     rejected = rejected_cases or {}
     group_paired_counts = {}
     group_rejected_counts = {}
+    metric_paired_cases = {}
+    metric_rejected_cases = {}
     metric_samples = {}
     metric_units = {}
 
@@ -588,73 +789,85 @@ def summarize_pairs(pairs, rejected_cases=None):
         stack = pair.get("stack_id") or (pair.get("pairing_contract") or {}).get("stack_id") or "soi_220nm"
         gkey = (pack, stack)
         group_paired_counts[gkey] = group_paired_counts.get(gkey, 0) + 1
+        seen_in_case = set()
         for err in pair.get("errors") or ():
             mkey = (pack, stack, err["metric"])
             val = err["abs_err"] if "abs_err" in err else err["absolute_error"]
             metric_samples.setdefault(mkey, []).append(float(val))
             metric_units[mkey] = err.get("unit") or _metric_unit(err["metric"])
+            seen_in_case.add(mkey)
+        for mkey in seen_in_case:
+            metric_paired_cases[mkey] = metric_paired_cases.get(mkey, 0) + 1
 
     for _name, info in sorted(rejected.items()):
         pack = info.get("device_pack") or "unknown"
         stack = info.get("stack_id") or "soi_220nm"
         gkey = (pack, stack)
         group_rejected_counts[gkey] = group_rejected_counts.get(gkey, 0) + 1
+        case_metrics = info.get("metrics")
+        if isinstance(case_metrics, (list, tuple)) and case_metrics:
+            for metric in sorted(set(case_metrics)):
+                mkey = (pack, stack, metric)
+                metric_rejected_cases[mkey] = metric_rejected_cases.get(mkey, 0) + 1
+        else:
+            mkey = (pack, stack, None)
+            metric_rejected_cases[mkey] = metric_rejected_cases.get(mkey, 0) + 1
 
     all_groups = sorted(set(group_paired_counts) | set(group_rejected_counts))
     by_pack_stack = []
-    rate_by_group = {}
     for pack, stack in all_groups:
         n_paired = group_paired_counts.get((pack, stack), 0)
         n_rej = group_rejected_counts.get((pack, stack), 0)
         total = n_paired + n_rej
-        rate = (n_rej / total) if total else 0.0
-        rate_by_group[(pack, stack)] = (n_paired, n_rej, total, rate)
         by_pack_stack.append(dict(
             device_pack=pack,
             stack_id=stack,
             paired_cases=n_paired,
             rejected_cases=n_rej,
             total_cases=total,
-            rejection_rate=rate,
+            rejection_rate=(n_rej / total) if total else 0.0,
         ))
 
+    all_metric_keys = sorted(
+        set(metric_samples) | set(metric_rejected_cases),
+        key=lambda k: (k[0], k[1], "" if k[2] is None else k[2]),
+    )
     by_pack_stack_metric = []
-    seen_groups_with_metrics = set()
-    for pack, stack, metric in sorted(metric_samples):
-        vals = sorted(metric_samples[(pack, stack, metric)])
-        n_paired, n_rej, total, rate = rate_by_group[(pack, stack)]
-        seen_groups_with_metrics.add((pack, stack))
-        by_pack_stack_metric.append(dict(
-            device_pack=pack,
-            stack_id=stack,
-            metric=metric,
-            unit=metric_units[(pack, stack, metric)],
-            count=len(vals),
-            median_abs_err=_percentile(vals, 50.0),
-            p95_abs_err=_percentile(vals, 95.0),
-            max_abs_err=float(vals[-1]),
-            paired_cases=n_paired,
-            rejected_cases=n_rej,
-            total_cases=total,
-            rejection_rate=rate,
-        ))
-
-    for pack, stack in all_groups:
-        if (pack, stack) not in seen_groups_with_metrics:
-            n_paired, n_rej, total, rate = rate_by_group[(pack, stack)]
+    for pack, stack, metric in all_metric_keys:
+        vals = sorted(metric_samples.get((pack, stack, metric), ()))
+        n_paired_m = metric_paired_cases.get((pack, stack, metric), 0)
+        n_rej_m = metric_rejected_cases.get((pack, stack, metric), 0)
+        total_m = n_paired_m + n_rej_m
+        rate_m = (n_rej_m / total_m) if total_m else 0.0
+        if vals:
             by_pack_stack_metric.append(dict(
                 device_pack=pack,
                 stack_id=stack,
-                metric=None,
-                unit=None,
+                metric=metric,
+                unit=metric_units[(pack, stack, metric)],
+                count=len(vals),
+                median_abs_err=_percentile(vals, 50.0),
+                p95_abs_err=_percentile(vals, 95.0),
+                max_abs_err=float(vals[-1]),
+                paired_cases=n_paired_m,
+                rejected_cases=n_rej_m,
+                total_cases=total_m,
+                rejection_rate=rate_m,
+            ))
+        else:
+            by_pack_stack_metric.append(dict(
+                device_pack=pack,
+                stack_id=stack,
+                metric=metric,
+                unit=_metric_unit(metric) if isinstance(metric, str) else None,
                 count=0,
                 median_abs_err=None,
                 p95_abs_err=None,
                 max_abs_err=None,
-                paired_cases=n_paired,
-                rejected_cases=n_rej,
-                total_cases=total,
-                rejection_rate=rate,
+                paired_cases=n_paired_m,
+                rejected_cases=n_rej_m,
+                total_cases=total_m,
+                rejection_rate=rate_m,
             ))
 
     total_paired = len(pairs)
@@ -687,7 +900,7 @@ def offline_run(spec, *, work_dir=None, upstream_files=None):
         spec=spec,
         result=attached,
         elapsed_s=elapsed,
-        pairing_contract=build_pairing_contract(spec, attached),
+        pairing_contract=build_pairing_contract(spec, attached, upstream_files=upstream_files),
         numerical_settings=extract_numerical_settings(spec, attached),
     )
 
@@ -699,8 +912,26 @@ def _verify_offline_artifact_noncommercial(local_path, role):
         meta = parse_sparam(local_path.read_text(encoding="utf-8")).get("metadata") or {}
     else:
         return
-    if meta.get("provenance") == "lumerical" or meta.get("fidelity_tier") == L2:
-        raise ValueError("Pure open-source chain cannot consume commercial Lumerical upstream artifacts")
+    _check_no_commercial_markers(meta, f"Upstream {role} artifact '{local_path.name}'")
+    prov = meta.get("provenance")
+    backend = meta.get("backend_id")
+    tier = meta.get("fidelity_tier")
+    if not all(isinstance(v, str) and v.strip() for v in (prov, backend, tier)):
+        raise ValueError(
+            f"Upstream {role} artifact '{local_path.name}' missing required non-commercial provenance, backend_id, or fidelity_tier"
+        )
+    if prov == "analytic-demo":
+        if tier != "L0_analytic" or backend != "l0_analytic":
+            raise ValueError(
+                f"Upstream {role} artifact '{local_path.name}' has contradictory analytic-demo tier/backend ({tier}, {backend})"
+            )
+    elif prov == "open-numerical":
+        if tier != L1 or not backend.startswith("l1_"):
+            raise ValueError(
+                f"Upstream {role} artifact '{local_path.name}' has contradictory open-numerical tier/backend ({tier}, {backend})"
+            )
+    else:
+        raise ValueError(f"Upstream {role} artifact '{local_path.name}' has non-open provenance '{prov}'")
 
 
 def paired_report(path, *, backends=None, allow_case_rejections=False, require_open_source=False):
@@ -722,22 +953,22 @@ def paired_report(path, *, backends=None, allow_case_rejections=False, require_o
     expected = ("lumerical", "needs_review") if source == LICENSED else ("analytic-demo", "demo_only")
     if (archive.get("provenance"), archive.get("validation_status")) != expected:
         raise ValueError("Inconsistent archive provenance")
+    cal_meta = calibration_metadata(source)
+    if "calibration_mode" in archive and archive["calibration_mode"] != cal_meta["calibration_mode"]:
+        raise ValueError("Contradictory archive calibration_mode")
+    if "commercial_dependency" in archive:
+        cdep = archive["commercial_dependency"]
+        if type(cdep) is not bool or cdep is not cal_meta["commercial_dependency"]:
+            raise ValueError("Contradictory archive commercial_dependency")
     cases = archive["cases"]
     if not isinstance(cases, dict) or not cases:
         raise ValueError("Empty reference archive")
 
-    cal_meta = calibration_metadata(source)
     pairs = {}
     rejected_cases = {}
     for name, ref in sorted(cases.items()):
         try:
-            reference_measurements(ref, source)
             spec = deepcopy(ref["spec"])
-            spec.update(execution_mode="demo", fidelity_tier=L1, max_cost_units=tier_cost(L1) * spec["max_trials"])
-            spec.pop("solver_backend", None)
-            if backends and spec["engine"] in backends:
-                spec["solver_backend"] = backends[spec["engine"]]
-            spec["solver_backend"] = checked_spec(spec)[2]
             files = {}
             for artifact in spec.get("upstream_artifacts", []):
                 role = artifact["role"]
@@ -751,9 +982,17 @@ def paired_report(path, *, backends=None, allow_case_rejections=False, require_o
                 if source == OFFLINE:
                     _verify_offline_artifact_noncommercial(local, role)
                 files[artifact["asset_id"]] = local
+            reference_measurements(ref, source, upstream_files=files, require_open_source=require_open_source)
+            spec.update(execution_mode="demo", fidelity_tier=L1, max_cost_units=tier_cost(L1) * spec["max_trials"])
+            spec.pop("solver_backend", None)
+            if backends and spec["engine"] in backends:
+                spec["solver_backend"] = backends[spec["engine"]]
+            spec["solver_backend"] = checked_spec(spec)[2]
             proxy = offline_run(spec, upstream_files=files)
-            pairs[name] = compare(proxy, ref, source)
-        except ValueError as exc:
+            pairs[name] = compare(
+                proxy, ref, source, upstream_files=files, require_open_source=require_open_source
+            )
+        except (ValueError, OSError) as exc:
             if not allow_case_rejections:
                 raise
             ref_spec = ref.get("spec") if isinstance(ref, dict) else {}
@@ -761,7 +1000,8 @@ def paired_report(path, *, backends=None, allow_case_rejections=False, require_o
             rejected_cases[name] = dict(
                 device_pack=(ref_spec or {}).get("device_pack") or "unknown",
                 stack_id=src_obj.get("stack_id") or "soi_220nm",
-                reason=str(exc),
+                metrics=_expected_metrics_for_case(ref_spec),
+                reason=f"{type(exc).__name__}: {exc}" if isinstance(exc, OSError) else str(exc),
             )
     return dict(
         format="photonbench-pairs-v1",

@@ -32,6 +32,41 @@ def _add_if_present(app: Any, method: str, name: str, props: dict[str, Any]) -> 
             app.setnamed(name, k, v)
 
 
+def _mzi_nominal_arms_m(spec: dict[str, Any]) -> tuple[float, float]:
+    """Return nominal (wg_arm_1_m, wg_arm_2_m) matching offline (arm_l + delta_l, arm_l)."""
+    arm_um = 200.0
+    delta_um = 0.0
+    for cand in spec.get("candidates") or ():
+        vals = cand.get("values") or {}
+        if "arm_length_um" in vals:
+            arm_um = float(vals["arm_length_um"])
+        elif "arm_length" in vals:
+            arm_um = float(vals["arm_length"])
+        if "delta_length_um" in vals:
+            delta_um = float(vals["delta_length_um"])
+        elif "delta_length" in vals:
+            delta_um = float(vals["delta_length"])
+        break
+    len1_m = (arm_um + delta_um) * 1e-6
+    len2_m = arm_um * 1e-6
+    if len1_m <= 0.0 or len2_m <= 0.0:
+        raise ValueError("MZI arm lengths (arm_length_um and arm_length_um + delta_length_um) must be positive")
+    return len1_m, len2_m
+
+
+def sync_interconnect_mzi_arms(app: Any, spec: dict[str, Any], trial_vals: dict[str, float]) -> None:
+    """Synchronize both native INTERCONNECT MZI waveguide arms with verified readback."""
+    from ..engines.runner import apply_edits
+
+    arm_um = float(trial_vals.get("arm_length_um", trial_vals.get("arm_length", 200.0)))
+    delta_um = float(trial_vals.get("delta_length_um", trial_vals.get("delta_length", 0.0)))
+    len1_m = (arm_um + delta_um) * 1e-6
+    len2_m = arm_um * 1e-6
+    if len1_m <= 0.0 or len2_m <= 0.0:
+        raise ValueError("MZI arm lengths (arm_length_um and arm_length_um + delta_length_um) must be positive")
+    apply_edits(app, {("wg_arm_1", "length"): len1_m, ("wg_arm_2", "length"): len2_m})
+
+
 def _add_icp_element(app: Any, element_type: str, name: str, props: dict[str, Any]) -> None:
     fn = getattr(app, "addelement", None)
     if callable(fn):
@@ -352,23 +387,25 @@ def build_interconnect_project(
             )
         elif is_real_icp:
             loss_db_m = stack["base_loss_db_cm"] * 100.0
+            arm1_m, arm2_m = _mzi_nominal_arms_m(spec)
             if sparam_path:
                 _add_icp_element(app, "Optical N Port S-Parameter", "mmi_splitter", {"load from file": True, "s parameters filename": str(sparam_path)})
             else:
                 _add_icp_element(app, "Waveguide Y Branch", "mmi_splitter", {})
-            _add_icp_element(app, "Straight Waveguide", "wg_arm_1", {"length": 200e-6, "effective index 1": 2.44, "group index 1": 4.2, "loss 1": loss_db_m})
-            _add_icp_element(app, "Straight Waveguide", "wg_arm_2", {"length": 200e-6, "effective index 1": 2.44, "group index 1": 4.2, "loss 1": loss_db_m})
+            _add_icp_element(app, "Straight Waveguide", "wg_arm_1", {"length": arm1_m, "effective index 1": 2.44, "group index 1": 4.2, "loss 1": loss_db_m})
+            _add_icp_element(app, "Straight Waveguide", "wg_arm_2", {"length": arm2_m, "effective index 1": 2.44, "group index 1": 4.2, "loss 1": loss_db_m})
             _add_icp_element(app, "Optical Phase Shift", "phase_shifter_1", {"phase shift": 0.0})
             _add_icp_element(app, "Waveguide Y Branch", "mmi_combiner", {})
         else:
+            arm1_m, arm2_m = _mzi_nominal_arms_m(spec)
             _add_icp_element(
                 app,
                 "Optical N Port S-Parameter" if sparam_path else "Waveguide Coupler",
                 "mzi_splitter",
                 {"split ratio": 0.5, **({"s parameters filename": str(sparam_path)} if sparam_path else {})},
             )
-            _add_icp_element(app, "Straight Waveguide", "wg_arm_1", {"length": 200e-6, "loss 1": stack["base_loss_db_cm"]})
-            _add_icp_element(app, "Straight Waveguide", "wg_arm_2", {"length": 200e-6, "delta length": 0.0, "loss 1": stack["base_loss_db_cm"]})
+            _add_icp_element(app, "Straight Waveguide", "wg_arm_1", {"length": arm1_m, "loss 1": stack["base_loss_db_cm"]})
+            _add_icp_element(app, "Straight Waveguide", "wg_arm_2", {"length": arm2_m, "delta length": arm1_m - arm2_m, "loss 1": stack["base_loss_db_cm"]})
             _add_icp_element(app, "Optical Phase Shifter", "phase_shifter_1", {"power": 0.0, "p_pi": 18e-3})
             if pack_id == "mzi_interferometer":
                 _add_icp_element(app, "Straight Waveguide", "mzi_arms", {"x span": 200e-6, "y span": 1.5e-6})

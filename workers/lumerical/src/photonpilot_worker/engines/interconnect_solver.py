@@ -23,7 +23,7 @@ from ..device_packs import (
     get_pack,
     ports_for_pack,
 )
-from ..device_packs.builders_active import build_interconnect_project
+from ..device_packs.builders_active import build_interconnect_project, sync_interconnect_mzi_arms
 from ..device_packs.surrogates import _effective_index_analytic
 from ..guardrails import THERMAL, resolve_stack
 from ..solvers.registry import RegisteredAdapter
@@ -84,6 +84,47 @@ def load_validated_sparam(path: Path, wavelengths_nm: list[float]) -> dict[str, 
     if not ports:
         raise ValueError(f"Upstream .sparam '{path.name}' has no named ports")
 
+    # Parse reference_planes_um strictly (supports named 'p1:0,p2:0' and positional '0,0').
+    raw_planes = [item.strip() for item in meta["reference_planes_um"].split(",") if item.strip()]
+    reference_planes_um: dict[str, float] = {}
+    if all(":" in item for item in raw_planes):
+        for item in raw_planes:
+            pname, pval = item.split(":", 1)
+            pname = pname.strip()
+            if not pname or pname not in ports:
+                raise ValueError(f"Undeclared port '{pname}' in .sparam reference_planes_um entry '{item}'")
+            if pname in reference_planes_um:
+                raise ValueError(f"Upstream .sparam '{path.name}' has duplicate reference_planes_um entry '{item}'")
+            val = float(pval.strip())
+            if not math.isfinite(val):
+                raise ValueError(f"Upstream .sparam '{path.name}' has non-finite reference plane for '{pname}'")
+            reference_planes_um[pname] = val
+        if set(reference_planes_um) != set(ports):
+            raise ValueError(f"Upstream .sparam '{path.name}' reference_planes_um does not cover all declared ports")
+    else:
+        if len(raw_planes) != len(ports):
+            raise ValueError(f"Upstream .sparam '{path.name}' reference_planes_um count does not match ports")
+        for pname, pval in zip(ports, raw_planes):
+            val = float(pval)
+            if not math.isfinite(val):
+                raise ValueError(f"Upstream .sparam '{path.name}' has non-finite reference plane for '{pname}'")
+            reference_planes_um[pname] = val
+
+    # Parse optional # mode_indices header if present.
+    header_mode_indices: dict[str, int] = {}
+    if meta.get("mode_indices"):
+        for item in (part.strip() for part in meta["mode_indices"].split(",") if part.strip()):
+            if ":" not in item:
+                raise ValueError(f"Upstream .sparam '{path.name}' has malformed mode_indices entry '{item}'")
+            pname, mval = item.split(":", 1)
+            pname = pname.strip()
+            if pname not in ports or pname in header_mode_indices:
+                raise ValueError(f"Upstream .sparam '{path.name}' has invalid mode_indices port '{pname}'")
+            midx = int(mval.strip())
+            if midx < 1:
+                raise ValueError(f"Upstream .sparam '{path.name}' has invalid mode index {midx}")
+            header_mode_indices[pname] = midx
+
     # Compute frequency/wavelength coverage across all blocks.
     f_lo = max(blk["rows"][0][0] for blk in parsed["blocks"])
     f_hi = min(blk["rows"][-1][0] for blk in parsed["blocks"])
@@ -97,21 +138,42 @@ def load_validated_sparam(path: Path, wavelengths_nm: list[float]) -> dict[str, 
             f"exceeds upstream .sparam '{path.name}' coverage [{wl_min_nm:.3f}, {wl_max_nm:.3f}] nm"
         )
 
-    # Index blocks by (port_out, port_in).
+    # Index blocks by (port_out, port_in) and validate block mode indices & labels consistently.
     by_pair: dict[tuple[str, str], list[tuple[float, float, float]]] = {}
+    block_mode_indices: dict[str, int] = {}
+    block_mode_labels: dict[str, str] = {}
     for blk in parsed["blocks"]:
         pair = (blk["port_out"], blk["port_in"])
         if any(port not in ports for port in pair):
             raise ValueError(f"Undeclared port in .sparam pair {pair}")
         if pair in by_pair:
             raise ValueError(f"Ambiguous .sparam port pair {pair}: multiple modes")
+        for pname, midx in ((blk["port_out"], blk["mode_out"]), (blk["port_in"], blk["mode_in"])):
+            if pname in header_mode_indices and header_mode_indices[pname] != midx:
+                raise ValueError(
+                    f"Upstream .sparam '{path.name}' mode_indices header ({header_mode_indices[pname]}) "
+                    f"contradicts block mode ({midx}) for port '{pname}'"
+                )
+            if pname in block_mode_indices and block_mode_indices[pname] != midx:
+                raise ValueError(f"Upstream .sparam '{path.name}' has conflicting mode indices for port '{pname}'")
+            block_mode_indices[pname] = midx
+        lbl = blk["mode_label"]
+        if blk["port_out"] in block_mode_labels and block_mode_labels[blk["port_out"]] != lbl:
+            raise ValueError(f"Upstream .sparam '{path.name}' has conflicting mode labels for port '{blk['port_out']}'")
+        block_mode_labels[blk["port_out"]] = lbl
         by_pair[pair] = blk["rows"]
+
+    mode_indices = dict(header_mode_indices)
+    mode_indices.update(block_mode_indices)
 
     return {
         "path": str(path),
         "metadata": meta,
         "ports": ports,
         "by_pair": by_pair,
+        "mode_indices": mode_indices,
+        "mode_labels": block_mode_labels,
+        "reference_planes_um": reference_planes_um,
         "wl_min_nm": wl_min_nm,
         "wl_max_nm": wl_max_nm,
         "max_column_power": parsed["max_column_power"],
@@ -146,20 +208,63 @@ def _interp_block(rows: list[tuple[float, float, float]], freq_hz: float) -> com
     return cmath.rect(max(0.0, mag), ph)
 
 
+def validate_circuit_sparam(spec: dict[str, Any], sparam_model: dict[str, Any]) -> None:
+    """Enforce named-port S-parameter completeness, mode/polarization parity, and zero un-deembedded plane shifts."""
+    ports = sparam_model["ports"]
+    by_pair = sparam_model["by_pair"]
+    if len(ports) < 3:
+        raise ValueError(f"Upstream coupler/splitter .sparam requires at least 3 ports, got {ports}")
+    p_in = ports[0]
+    for branch_port in ports[1:3]:
+        if (branch_port, p_in) not in by_pair:
+            raise ValueError(
+                f"Upstream .sparam missing required transmission evidence ({branch_port}, {p_in}); "
+                "refusing to fabricate missing branch amplitude"
+            )
+    pack_id = spec.get("device_pack")
+    builder_id = (spec.get("project_source") or {}).get("builder_id")
+    if pack_id == "interconnect_circuit" and builder_id == "thermo_optic_mzi_switch":
+        if len(ports) == 3 and ports != ["p1", "p2", "p3"]:
+            raise ValueError(f"1x2 MZI splitter .sparam requires canonical ports ['p1', 'p2', 'p3'], got {ports}")
+        # Check mode order & polarization match spec (fundamental TE0/TE mode 1 unless explicit port_mappings override).
+        expected_modes = {m["port_id"]: int(m["mode_index"]) for m in (spec.get("port_mappings") or ())}
+        for pname, midx in (sparam_model.get("mode_indices") or {}).items():
+            want_mode = expected_modes.get(pname, 1)
+            if midx != want_mode:
+                raise ValueError(
+                    f"Upstream .sparam mode mismatch on port '{pname}': expected mode {want_mode}, got mode {midx}"
+                )
+        for pname, lbl in (sparam_model.get("mode_labels") or {}).items():
+            want_mode = expected_modes.get(pname, 1)
+            if want_mode == 1 and lbl not in ("TE0", "TE"):
+                raise ValueError(
+                    f"Upstream .sparam polarization mismatch on port '{pname}': expected TE0/TE, got '{lbl}'"
+                )
+        # Neither native builders_active.py nor offline circuit synthesis applies reference-plane de-embedding.
+        ref_planes = sparam_model.get("reference_planes_um") or {}
+        nonzero = {p: v for p, v in ref_planes.items() if abs(float(v)) > 1e-9}
+        if nonzero:
+            raise ValueError(
+                f"Upstream .sparam has un-deembedded non-zero reference_planes_um {nonzero}; "
+                "de-embedding to port pins is required before circuit pairing"
+            )
+
+
 def _coupler_from_sparam(sparam_model: dict[str, Any], wl_nm: float) -> tuple[complex, complex, complex]:
-    """Return passive (t_bar, k_cross, r_refl) interpolated from an upstream .sparam block."""
+    """Return passive (t_bar, k_cross, r_refl) strictly from named upstream .sparam blocks without fabrication."""
     freq_hz = C_M_S / (wl_nm * 1e-9)
     ports = sparam_model["ports"]
-    p_in = ports[0]
+    if len(ports) < 3:
+        raise ValueError(f"Coupler/splitter .sparam requires at least 3 named ports, got {ports}")
+    p_in, p_bar, p_cross = ports[0], ports[1], ports[2]
     by_pair = sparam_model["by_pair"]
-    r_refl = _interp_block(by_pair[(p_in, p_in)], freq_hz) if (p_in, p_in) in by_pair else 0.01 + 0.0j
-    p_bar = ports[1] if len(ports) >= 2 else p_in
-    t_bar = _interp_block(by_pair[(p_bar, p_in)], freq_hz) if (p_bar, p_in) in by_pair else 0.9 + 0.0j
-    if len(ports) >= 3 and (ports[2], p_in) in by_pair:
-        k_cross = _interp_block(by_pair[(ports[2], p_in)], freq_hz)
-    else:
-        rem = max(0.0, 0.995 - abs(t_bar) ** 2 - abs(r_refl) ** 2)
-        k_cross = complex(0.0, -math.sqrt(rem))
+    if (p_bar, p_in) not in by_pair:
+        raise ValueError(f"Upstream .sparam missing required transmission block ({p_bar}, {p_in})")
+    if (p_cross, p_in) not in by_pair:
+        raise ValueError(f"Upstream .sparam missing required transmission block ({p_cross}, {p_in})")
+    r_refl = _interp_block(by_pair[(p_in, p_in)], freq_hz) if (p_in, p_in) in by_pair else 0.0 + 0.0j
+    t_bar = _interp_block(by_pair[(p_bar, p_in)], freq_hz)
+    k_cross = _interp_block(by_pair[(p_cross, p_in)], freq_hz)
     # Guarantee strict passivity after interpolation.
     tot = abs(t_bar) ** 2 + abs(k_cross) ** 2 + abs(r_refl) ** 2
     if tot > 0.9999:
@@ -418,16 +523,20 @@ def _evaluate_circuit_trial(
         # Thermo-optic MZI switch (interconnect_circuit) or MZI interferometer on INTERCONNECT.
         arm_l = _param(trial_vals, defaults, "arm_length_um", "arm_length", fallback=200.0)
         delta_l = _param(trial_vals, defaults, "delta_length_um", "delta_length", fallback=0.0)
+        if arm_l <= 0.0 or (arm_l + delta_l) <= 0.0:
+            raise ValueError("MZI arm lengths (arm_length_um and arm_length_um + delta_length_um) must be positive")
         split = _clamp(_param(trial_vals, defaults, "splitter_ratio", fallback=0.5), 0.25, 0.75)
 
         nom_w = _param(nominal_vals or trial_vals, defaults, "width", fallback=width_nm)
-        # Match native builders_active.py when thermo_optic_mzi_switch consumes a 3-port 1x2 splitter .sparam:
-        # 1x2 splitter (p1 -> p2, p3) + two arms + ideal 1x2 Y-branch combiner -> single output port p2.
+        # Match native builders_active.py when thermo_optic_mzi_switch consumes a validated 3-port 1x2 splitter .sparam:
+        # requires explicit named ports ['p1', 'p2', 'p3'] with real (p2, p1) and (p3, p1) transmission blocks.
         is_1x2_y_mzi = (
             pack_id == "interconnect_circuit"
             and builder_id == "thermo_optic_mzi_switch"
             and sparam_model is not None
-            and len(sparam_model["ports"]) == 3
+            and sparam_model["ports"] == ["p1", "p2", "p3"]
+            and ("p2", "p1") in sparam_model["by_pair"]
+            and ("p3", "p1") in sparam_model["by_pair"]
         )
 
         if is_1x2_y_mzi:
@@ -750,6 +859,8 @@ class InterconnectSolverAdapter(RegisteredAdapter):
         upstream = load_upstream_artifacts(spec, work_dir=work_dir, upstream_files=upstream_files)
         sparam_entry = next((u for u in upstream if u["role"] == "sparam_compact_model"), None)
         sparam_model = load_validated_sparam(sparam_entry["path"], wls) if sparam_entry is not None else None
+        if sparam_model is not None:
+            validate_circuit_sparam(spec, sparam_model)
         tmap_entry = next((u for u in upstream if u["role"] == "temperature_map"), None)
         thermal_meta = read_thermal_mat(tmap_entry["path"])["metadata"] if tmap_entry is not None else None
 
@@ -802,8 +913,16 @@ class InterconnectSolverAdapter(RegisteredAdapter):
                     raise ValueError("Uploaded native .icp project source file is missing")
                 project_path = Path(source)
 
+            vals_by_key = {(cid, kid): vals for cid, kid, vals in tuples}
+
             def solve_one(app: Any, cid: str, kid: str) -> dict[str, Any]:
                 progress(f"Native INTERCONNECT ONA solve: {cid} ({kid})")
+                if (
+                    src.get("mode") == "parameterized_builder"
+                    and pack_id == "interconnect_circuit"
+                    and src.get("builder_id") == "thermo_optic_mzi_switch"
+                ):
+                    sync_interconnect_mzi_arms(app, spec, vals_by_key[(cid, kid)])
                 return _extract_native_interconnect(app, spec, region, wls)
 
             raw = run_trials(
