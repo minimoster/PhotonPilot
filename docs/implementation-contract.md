@@ -369,9 +369,19 @@ and no synthetic declarations. These are operator declarations. Independent
 verification of the workstation evidence is still required.
 
 `l2_reference.paired_report(path, backends=...)` accepts optional L1 IDs by
-engine. Only the L1 side executes. The comparator binds candidate and corner IDs
-and hashes every spec field except execution_mode, fidelity_tier, solver_backend
-and max_cost_units. It verifies artifact digests and recomputes v2 gates.
+engine. Only the L1 side executes. The comparator binds candidate and corner IDs,
+freezes physical inputs (including physical boundary conditions such as
+`boundary_condition`, never treating `Metal` vs `PML` as discretization),
+separates backend-specific discretization settings (`mesh_accuracy`, `num_modes`,
+`grid_cells`, `eim_dx_um`, `thermal_step_um`, etc.) into verified
+`numerical_settings` (rebuilt from execution evidence; tampered or non-numerical
+outer keys are rejected), and enforces a strictly typed `pairing_contract` on
+both sides before pairing (`device_pack`, `builder_id`, `stack_id`,
+`excitation_port`, `signal_ports`, `mode_order` with `bool` rejected,
+`polarization`, `boundary_condition`, engine-true `reference_planes`,
+`wavelength_grid_nm`, and `metric_formula`). Any contract type error or mismatch
+rejects pairing with `ValueError`.
+It verifies artifact digests and recomputes v2 gates.
 Each record requires the original Python worker `evidence_bundle.artifact_sha256`
 binding the complete execution spec and result. Include the record's
 `source_sha256` if used when attaching evidence. The Go report digest uses a
@@ -381,12 +391,56 @@ operator. Calibration rejects physically invalid records and missing or
 contradictory raw evidence. Fundamental mode index and peak temperature use
 the single-trial mode table and thermal extrema. MMI loss and MZI switch
 insertion loss are recomputed from the corresponding S columns on the approved
-wavelength grid, sorting descending acquisitions first. Other goals require
-their own evidence verifiers before inclusion.
-`photonbench-pairs-v1` includes reference file and spec hashes, elapsed seconds,
-estimated tier units, separately reported actual costs (null when absent),
-both solver adapter IDs, physics status, absolute errors and relative errors divided by absolute reference
-(null at zero). MMI metrics use matched P1 modal samples, summing P2/P3 for 1×2
+wavelength grid, sorting descending acquisitions first. For the M6 `circuit`
+case (`thermo_optic_mzi_switch` with a 3-port 1×2 splitter `.sparam` upstream),
+both native INTERCONNECT (`builders_active.py`) and offline L0/L1
+(`interconnect_solver.py`) model the same 1×2 splitter → two arms
+(`wg_arm_1 = arm_length_um + delta_length_um`, `wg_arm_2 = arm_length_um`,
+synchronized with verified readback) → 1×2 Y-branch combiner topology
+(`excitation_port: "p1"`, `signal_ports: ["p2"]`) with worst-case passband
+insertion loss `-10 log10(min_wl |S(p2, p1, wl)|^2)` and passive energy gate
+`sum(|S|^2) <= 1.002`. Both sides require real named `S21` and `S31` blocks in
+the upstream `.sparam` (never fabricating missing branch amplitudes), omit
+unobserved reflection `S11` rather than zero-filling return loss or aliasing
+reflection as crosstalk (goals requiring absent RL/XT fail closed), reject
+duplicate `.sparam` `# key:` headers, reject non-`TE0`/non-mode-1 mappings in
+INTERCONNECT (including explicit `port_mappings`), and reject non-zero
+un-deembedded `reference_planes_um`. For parameterized MMI cases (`fdtd`,
+`mode_varfdtd`, `mode_eme`), `reference_planes` normalizes candidate units to
+`µm` and records both body-relative offsets (`2.0 µm` for FDTD, `2.3 µm` left /
+`2.0 µm` right expansion monitors for varFDTD, `4.0 µm` group boundaries for
+EME) and two-level nested per-trial coordinates (`trial_planes_um[candidate_id][corner_id]`) without fabricating
+de-embedding; cross-plane pairing is rejected. For `mmi_2x2` (`fdtd` / `mode_eme`), ports (`p1`/`p2`
+left, `p3`/`p4` right), `p1` fundamental TE0 excitation, `p3`/`p4` signal ports,
+and `IL_max_db` / `modal_excess_loss_max_db` formulas are aligned across tiers;
+remaining L0/L1 vs L2 deltas reflect genuine physical-model approximations (1D EIM
+vs 3D FDTD / multimode EME) and are preserved honestly without single-case tuning.
+Other goals require their own evidence verifiers before inclusion.
+
+`photonbench-pairs-v1` includes reference file and physical spec hashes,
+`pairing_contract`, per-side `numerical_settings`, `calibration_mode`
+(`licensed_l2_calibration` vs `open_source_offline_check`),
+`commercial_dependency` (`true` vs `false`), elapsed seconds, estimated tier
+units, separately reported actual costs (null when absent), both solver adapter
+IDs, physics status, scientific error rows, and grouped summary statistics.
+For dB loss/contrast metrics (`IL_max_db`, `insertion_loss_db`,
+`modal_excess_loss_max_db`, `imbalance_max_db`, etc.), primary errors are
+reported strictly as absolute dB deltas (`abs_err`, `unit: "dB"`,
+`primary_error_kind: "abs_db"`) with `rel_err_pct: null`
+(`rel_err_omitted_reason: "db_metric_uses_abs_delta"`). Non-dB metrics with
+near-zero reference (`|reference| < 1e-3`) also omit relative percentage error
+(`rel_err_pct: null`, `rel_err_omitted_reason: "near_zero_reference"`).
+`summary.by_pack_stack_metric` aggregates `count`, `median_abs_err`,
+`p95_abs_err`, `max_abs_err`, and independent metric-level `rejection_rate` by
+`(device_pack, stack_id, metric)`, while `summary.by_pack_stack` reports
+pack/stack group-level `rejection_rate`. When `allow_case_rejections=True`,
+per-case validation and missing-artifact `OSError` failures are recorded in
+`rejected_cases` without aborting valid cases; the default remains fail-closed.
+`l2_reference.open_source_paired_report()` provides a pure open-source
+verification entry point that cross-checks archive, record, and upstream
+`.mat`/`.sparam` headers (`provenance`, `backend_id`, `fidelity_tier`,
+`commercial_dependency`) and rejects any commercial or contradictory markers.
+MMI metrics use matched P1 modal samples, summing P2/P3 for 1×2
 or P3/P4 for 2×2 before taking the minimum and −10 log10 of that power.
 Peak ΔT uses the catalog ambient. No interpolation or native-T substitution.
 

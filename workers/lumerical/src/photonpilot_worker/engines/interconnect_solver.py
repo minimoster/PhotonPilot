@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import cmath
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,7 @@ from ..device_packs import (
     get_pack,
     ports_for_pack,
 )
-from ..device_packs.builders_active import build_interconnect_project
+from ..device_packs.builders_active import build_interconnect_project, sync_interconnect_mzi_arms
 from ..device_packs.surrogates import _effective_index_analytic
 from ..guardrails import THERMAL, resolve_stack
 from ..solvers.registry import RegisteredAdapter
@@ -84,6 +85,47 @@ def load_validated_sparam(path: Path, wavelengths_nm: list[float]) -> dict[str, 
     if not ports:
         raise ValueError(f"Upstream .sparam '{path.name}' has no named ports")
 
+    # Parse reference_planes_um strictly (supports named 'p1:0,p2:0' and positional '0,0').
+    raw_planes = [item.strip() for item in meta["reference_planes_um"].split(",") if item.strip()]
+    reference_planes_um: dict[str, float] = {}
+    if all(":" in item for item in raw_planes):
+        for item in raw_planes:
+            pname, pval = item.split(":", 1)
+            pname = pname.strip()
+            if not pname or pname not in ports:
+                raise ValueError(f"Undeclared port '{pname}' in .sparam reference_planes_um entry '{item}'")
+            if pname in reference_planes_um:
+                raise ValueError(f"Upstream .sparam '{path.name}' has duplicate reference_planes_um entry '{item}'")
+            val = float(pval.strip())
+            if not math.isfinite(val):
+                raise ValueError(f"Upstream .sparam '{path.name}' has non-finite reference plane for '{pname}'")
+            reference_planes_um[pname] = val
+        if set(reference_planes_um) != set(ports):
+            raise ValueError(f"Upstream .sparam '{path.name}' reference_planes_um does not cover all declared ports")
+    else:
+        if len(raw_planes) != len(ports):
+            raise ValueError(f"Upstream .sparam '{path.name}' reference_planes_um count does not match ports")
+        for pname, pval in zip(ports, raw_planes):
+            val = float(pval)
+            if not math.isfinite(val):
+                raise ValueError(f"Upstream .sparam '{path.name}' has non-finite reference plane for '{pname}'")
+            reference_planes_um[pname] = val
+
+    # Parse optional # mode_indices header if present.
+    header_mode_indices: dict[str, int] = {}
+    if meta.get("mode_indices"):
+        for item in (part.strip() for part in meta["mode_indices"].split(",") if part.strip()):
+            if ":" not in item:
+                raise ValueError(f"Upstream .sparam '{path.name}' has malformed mode_indices entry '{item}'")
+            pname, mval = item.split(":", 1)
+            pname = pname.strip()
+            if pname not in ports or pname in header_mode_indices:
+                raise ValueError(f"Upstream .sparam '{path.name}' has invalid mode_indices port '{pname}'")
+            midx = int(mval.strip())
+            if midx < 1:
+                raise ValueError(f"Upstream .sparam '{path.name}' has invalid mode index {midx}")
+            header_mode_indices[pname] = midx
+
     # Compute frequency/wavelength coverage across all blocks.
     f_lo = max(blk["rows"][0][0] for blk in parsed["blocks"])
     f_hi = min(blk["rows"][-1][0] for blk in parsed["blocks"])
@@ -97,21 +139,42 @@ def load_validated_sparam(path: Path, wavelengths_nm: list[float]) -> dict[str, 
             f"exceeds upstream .sparam '{path.name}' coverage [{wl_min_nm:.3f}, {wl_max_nm:.3f}] nm"
         )
 
-    # Index blocks by (port_out, port_in).
+    # Index blocks by (port_out, port_in) and validate block mode indices & labels consistently.
     by_pair: dict[tuple[str, str], list[tuple[float, float, float]]] = {}
+    block_mode_indices: dict[str, int] = {}
+    block_mode_labels: dict[str, str] = {}
     for blk in parsed["blocks"]:
         pair = (blk["port_out"], blk["port_in"])
         if any(port not in ports for port in pair):
             raise ValueError(f"Undeclared port in .sparam pair {pair}")
         if pair in by_pair:
             raise ValueError(f"Ambiguous .sparam port pair {pair}: multiple modes")
+        for pname, midx in ((blk["port_out"], blk["mode_out"]), (blk["port_in"], blk["mode_in"])):
+            if pname in header_mode_indices and header_mode_indices[pname] != midx:
+                raise ValueError(
+                    f"Upstream .sparam '{path.name}' mode_indices header ({header_mode_indices[pname]}) "
+                    f"contradicts block mode ({midx}) for port '{pname}'"
+                )
+            if pname in block_mode_indices and block_mode_indices[pname] != midx:
+                raise ValueError(f"Upstream .sparam '{path.name}' has conflicting mode indices for port '{pname}'")
+            block_mode_indices[pname] = midx
+        lbl = blk["mode_label"]
+        if blk["port_out"] in block_mode_labels and block_mode_labels[blk["port_out"]] != lbl:
+            raise ValueError(f"Upstream .sparam '{path.name}' has conflicting mode labels for port '{blk['port_out']}'")
+        block_mode_labels[blk["port_out"]] = lbl
         by_pair[pair] = blk["rows"]
+
+    mode_indices = dict(header_mode_indices)
+    mode_indices.update(block_mode_indices)
 
     return {
         "path": str(path),
         "metadata": meta,
         "ports": ports,
         "by_pair": by_pair,
+        "mode_indices": mode_indices,
+        "mode_labels": block_mode_labels,
+        "reference_planes_um": reference_planes_um,
         "wl_min_nm": wl_min_nm,
         "wl_max_nm": wl_max_nm,
         "max_column_power": parsed["max_column_power"],
@@ -146,27 +209,82 @@ def _interp_block(rows: list[tuple[float, float, float]], freq_hz: float) -> com
     return cmath.rect(max(0.0, mag), ph)
 
 
-def _coupler_from_sparam(sparam_model: dict[str, Any], wl_nm: float) -> tuple[complex, complex, complex]:
-    """Return passive (t_bar, k_cross, r_refl) interpolated from an upstream .sparam block."""
+def validate_interconnect_modes(spec: dict[str, Any]) -> None:
+    """Reject non-fundamental mode_index mappings until native INTERCONNECT extracts higher-order ONA modes."""
+    for pm in spec.get("port_mappings") or ():
+        if not isinstance(pm, dict):
+            continue
+        midx = pm.get("mode_index", 1)
+        if type(midx) is not int or midx != 1:
+            raise ValueError(
+                f"INTERCONNECT solver only supports fundamental TE0 (mode_index=1); "
+                f"unsupported port_mappings mode_index={midx!r} on port '{pm.get('port_id')}'"
+            )
+
+
+def validate_circuit_sparam(spec: dict[str, Any], sparam_model: dict[str, Any]) -> None:
+    """Enforce named-port S-parameter completeness, TE0/mode-1 parity, and zero un-deembedded plane shifts."""
+    validate_interconnect_modes(spec)
+    ports = sparam_model["ports"]
+    by_pair = sparam_model["by_pair"]
+    if len(ports) < 3:
+        raise ValueError(f"Upstream coupler/splitter .sparam requires at least 3 ports, got {ports}")
+    p_in = ports[0]
+    for branch_port in ports[1:3]:
+        if (branch_port, p_in) not in by_pair:
+            raise ValueError(
+                f"Upstream .sparam missing required transmission evidence ({branch_port}, {p_in}); "
+                "refusing to fabricate missing branch amplitude"
+            )
+    pack_id = spec.get("device_pack")
+    builder_id = (spec.get("project_source") or {}).get("builder_id")
+    if pack_id == "interconnect_circuit" and builder_id == "thermo_optic_mzi_switch":
+        if len(ports) == 3 and ports != ["p1", "p2", "p3"]:
+            raise ValueError(f"1x2 MZI splitter .sparam requires canonical ports ['p1', 'p2', 'p3'], got {ports}")
+        # INTERCONNECT ONA extracts fundamental TE0 (mode 1) only; reject non-mode-1 / non-TE0 upstream models.
+        for pname, midx in (sparam_model.get("mode_indices") or {}).items():
+            if midx != 1:
+                raise ValueError(
+                    f"Upstream .sparam mode mismatch on port '{pname}': expected mode 1 (TE0), got mode {midx}"
+                )
+        for pname, lbl in (sparam_model.get("mode_labels") or {}).items():
+            if lbl not in ("TE0", "TE"):
+                raise ValueError(
+                    f"Upstream .sparam polarization mismatch on port '{pname}': expected TE0/TE, got '{lbl}'"
+                )
+        # Neither native builders_active.py nor offline circuit synthesis applies reference-plane de-embedding.
+        ref_planes = sparam_model.get("reference_planes_um") or {}
+        nonzero = {p: v for p, v in ref_planes.items() if abs(float(v)) > 1e-9}
+        if nonzero:
+            raise ValueError(
+                f"Upstream .sparam has un-deembedded non-zero reference_planes_um {nonzero}; "
+                "de-embedding to port pins is required before circuit pairing"
+            )
+
+
+def _coupler_from_sparam(sparam_model: dict[str, Any], wl_nm: float) -> tuple[complex, complex, complex | None]:
+    """Return passive (t_bar, k_cross, r_refl_or_None) strictly from named upstream .sparam blocks without fabrication."""
     freq_hz = C_M_S / (wl_nm * 1e-9)
     ports = sparam_model["ports"]
-    p_in = ports[0]
+    if len(ports) < 3:
+        raise ValueError(f"Coupler/splitter .sparam requires at least 3 named ports, got {ports}")
+    p_in, p_bar, p_cross = ports[0], ports[1], ports[2]
     by_pair = sparam_model["by_pair"]
-    r_refl = _interp_block(by_pair[(p_in, p_in)], freq_hz) if (p_in, p_in) in by_pair else 0.01 + 0.0j
-    p_bar = ports[1] if len(ports) >= 2 else p_in
-    t_bar = _interp_block(by_pair[(p_bar, p_in)], freq_hz) if (p_bar, p_in) in by_pair else 0.9 + 0.0j
-    if len(ports) >= 3 and (ports[2], p_in) in by_pair:
-        k_cross = _interp_block(by_pair[(ports[2], p_in)], freq_hz)
-    else:
-        rem = max(0.0, 0.995 - abs(t_bar) ** 2 - abs(r_refl) ** 2)
-        k_cross = complex(0.0, -math.sqrt(rem))
-    # Guarantee strict passivity after interpolation.
-    tot = abs(t_bar) ** 2 + abs(k_cross) ** 2 + abs(r_refl) ** 2
+    if (p_bar, p_in) not in by_pair:
+        raise ValueError(f"Upstream .sparam missing required transmission block ({p_bar}, {p_in})")
+    if (p_cross, p_in) not in by_pair:
+        raise ValueError(f"Upstream .sparam missing required transmission block ({p_cross}, {p_in})")
+    r_refl = _interp_block(by_pair[(p_in, p_in)], freq_hz) if (p_in, p_in) in by_pair else None
+    t_bar = _interp_block(by_pair[(p_bar, p_in)], freq_hz)
+    k_cross = _interp_block(by_pair[(p_cross, p_in)], freq_hz)
+    # Guarantee strict passivity after interpolation without fabricating unobserved reflection.
+    tot = abs(t_bar) ** 2 + abs(k_cross) ** 2 + (abs(r_refl) ** 2 if r_refl is not None else 0.0)
     if tot > 0.9999:
         sc = math.sqrt(0.9999 / tot)
         t_bar *= sc
         k_cross *= sc
-        r_refl *= sc
+        if r_refl is not None:
+            r_refl *= sc
     return t_bar, k_cross, r_refl
 
 
@@ -235,14 +353,15 @@ def _evaluate_circuit_trial(
         a_rt = 10.0 ** (-(loss_db_cm * l_rt_um * 1e-4) / 20.0)
 
         # Effective coupling amplitude kappa(wl) and through t(wl).
-        def coupler_tk(wl: float) -> tuple[complex, complex, complex]:
+        def coupler_tk(wl: float) -> tuple[complex, complex, complex | None]:
             if sparam_model is not None:
                 t_s, k_s, r_s = _coupler_from_sparam(sparam_model, wl)
                 # Apply corner delta on kappa/gap if trial differs from nominal.
                 if nominal_vals and "kappa" in trial_vals and "kappa" in nominal_vals:
                     dk = trial_vals["kappa"] - nominal_vals["kappa"]
                     k_mag = _clamp(abs(k_s) + dk, 0.01, 0.98)
-                    t_mag = math.sqrt(max(1e-6, 0.996 - k_mag * k_mag - abs(r_s) ** 2))
+                    r_pow = abs(r_s) ** 2 if r_s is not None else 0.0
+                    t_mag = math.sqrt(max(1e-6, 0.996 - k_mag * k_mag - r_pow))
                     return cmath.rect(t_mag, cmath.phase(t_s)), cmath.rect(k_mag, cmath.phase(k_s)), r_s
                 return t_s, k_s, r_s
             # Parameterized gap-dependent evanescent coupling when no upstream .sparam is provided.
@@ -252,7 +371,7 @@ def _evaluate_circuit_trial(
             t_mag = math.sqrt(max(1e-6, excess - k_mag * k_mag))
             return complex(t_mag, 0.0), complex(0.0, -k_mag), complex(0.008, 0.0)
 
-        def ring_response(wl: float) -> tuple[complex, complex, complex]:
+        def ring_response(wl: float) -> tuple[complex, complex, complex | None]:
             neff_w, _ = _waveguide_dispersion(wl, stack, width_nm, use_l1=use_l1)
             phi = 2.0 * math.pi * neff_w * l_rt_um / (wl * 1e-3) + dphi_th
             e_phi = cmath.exp(1j * phi)
@@ -272,9 +391,11 @@ def _evaluate_circuit_trial(
         for wl in wavelengths_nm:
             s_thru, s_drop, r1 = ring_response(wl)
             if is_add_drop:
-                outputs = {"p1": r1, "p2": s_thru, "p3": s_drop, "p4": complex(0.004, 0.0)}
+                outputs = {"p2": s_thru, "p3": s_drop, "p4": complex(0.004, 0.0)}
             else:
-                outputs = {"p1": r1, "p2": s_thru}
+                outputs = {"p2": s_thru}
+            if r1 is not None:
+                outputs["p1"] = r1
             norm = _normalize_passive_outputs(outputs)
             s_by_wl.append((wl, norm))
             thru_pows.append(norm["p2"][0] ** 2 + norm["p2"][1] ** 2)
@@ -315,6 +436,7 @@ def _evaluate_circuit_trial(
         rt_delay_ps = (ng_mid * l_rt_um * 1e-6 / C_M_S) * 1e12
         group_delay_ps = max(group_delay_ps, rt_delay_ps)
 
+        r_mid = coupler_tk(wl_mid)[2]
         circuit_metrics = {
             "fsr_nm": round(fsr_nm, 6),
             "q_factor": round(q_factor, 4),
@@ -324,9 +446,10 @@ def _evaluate_circuit_trial(
             "group_delay_ps": round(group_delay_ps, 6),
             "IL_max_db": round(insertion_loss_db, 6),
             "ER_min_db": round(extinction_ratio_db, 6),
-            "return_loss_min_db": round(-10.0 * math.log10(max(1e-12, abs(coupler_tk(wl_mid)[2]) ** 2)), 6),
             "crosstalk_max_db": round(-48.0 if is_add_drop else -42.0, 6),
         }
+        if r_mid is not None:
+            circuit_metrics["return_loss_min_db"] = round(-10.0 * math.log10(max(1e-12, abs(r_mid) ** 2)), 6)
 
     elif pack_id == "interconnect_circuit" and builder_id == "wdm_ring_bank":
         n_ch = max(1, min(16, int(round(_param(trial_vals, defaults, "num_channels", fallback=4.0)))))
@@ -348,7 +471,7 @@ def _evaluate_circuit_trial(
             ring_lengths.append(l_k)
             channel_centers.append(wl_k)
 
-        def wdm_coupler(wl: float) -> tuple[complex, complex, complex]:
+        def wdm_coupler(wl: float) -> tuple[complex, complex, complex | None]:
             if sparam_model is not None:
                 return _coupler_from_sparam(sparam_model, wl)
             t_mag = math.sqrt(max(1e-6, 0.996 - kappa_val * kappa_val))
@@ -359,7 +482,8 @@ def _evaluate_circuit_trial(
         for wl in wavelengths_nm:
             neff_w, _ = _waveguide_dispersion(wl, stack, width_nm, use_l1=use_l1)
             t_c, k_c, r_c = wdm_coupler(wl)
-            bus = complex(math.sqrt(max(1e-6, 1.0 - abs(r_c) ** 2)), 0.0)
+            r_c_pow = abs(r_c) ** 2 if r_c is not None else 0.0
+            bus = complex(math.sqrt(max(1e-6, 1.0 - r_c_pow)), 0.0)
             drops: list[complex] = []
             for l_k in ring_lengths:
                 a_k = 10.0 ** (-(loss_db_cm * l_k * 1e-4) / 20.0)
@@ -372,11 +496,12 @@ def _evaluate_circuit_trial(
                 bus = bus * t_thru
 
             outputs: dict[str, complex] = {
-                "p1": r_c,
                 "p2": bus,
                 "p3": drops[0],
                 "p4": drops[1] if len(drops) > 1 else complex(0.002, 0.0),
             }
+            if r_c is not None:
+                outputs["p1"] = r_c
             norm = _normalize_passive_outputs(outputs)
             s_by_wl.append((wl, norm))
             p3 = norm["p3"][0] ** 2 + norm["p3"][1] ** 2
@@ -410,87 +535,158 @@ def _evaluate_circuit_trial(
             "group_delay_ps": round(group_delay_ps, 6),
             "IL_max_db": round(insertion_loss_db, 6),
             "ER_min_db": round(extinction_ratio_db, 6),
-            "return_loss_min_db": round(-10.0 * math.log10(max(1e-12, abs(r_m) ** 2)), 6),
             "crosstalk_max_db": round(crosstalk_max_db, 6),
         }
+        if r_m is not None:
+            circuit_metrics["return_loss_min_db"] = round(-10.0 * math.log10(max(1e-12, abs(r_m) ** 2)), 6)
 
     else:
         # Thermo-optic MZI switch (interconnect_circuit) or MZI interferometer on INTERCONNECT.
         arm_l = _param(trial_vals, defaults, "arm_length_um", "arm_length", fallback=200.0)
         delta_l = _param(trial_vals, defaults, "delta_length_um", "delta_length", fallback=0.0)
+        if arm_l <= 0.0 or (arm_l + delta_l) <= 0.0:
+            raise ValueError("MZI arm lengths (arm_length_um and arm_length_um + delta_length_um) must be positive")
         split = _clamp(_param(trial_vals, defaults, "splitter_ratio", fallback=0.5), 0.25, 0.75)
 
         nom_w = _param(nominal_vals or trial_vals, defaults, "width", fallback=width_nm)
-
-        p3_list: list[float] = []
-        p4_list: list[float] = []
-        er_list: list[float] = []
-        il_list: list[float] = []
-        refl_list: list[float] = []
-        phases: list[float] = []
-        for wl in wavelengths_nm:
-            neff_w, _ = _waveguide_dispersion(wl, stack, width_nm, use_l1=use_l1)
-            neff_nom, _ = _waveguide_dispersion(wl, stack, nom_w, use_l1=use_l1)
-            if sparam_model is not None:
-                t_c, k_c, r_c = _coupler_from_sparam(sparam_model, wl)
-                # Build passive 2x2 symmetric coupler transfer matrix from imported .sparam amplitudes.
-                m_c = ((t_c, k_c), (k_c, t_c))
-                r_bus = r_c
-            else:
-                t_m = math.sqrt(0.985 * split)
-                k_m = math.sqrt(0.985 * (1.0 - split))
-                m_c = ((complex(t_m, 0.0), complex(0.0, -k_m)), (complex(0.0, -k_m), complex(t_m, 0.0)))
-                r_bus = complex(0.012, 0.0)
-
-            beta = 2.0 * math.pi * neff_w / (wl * 1e-3)
-            # Fixed nominal drive; width corner introduces differential phase error on upper arm.
-            dphi_corner = 2.0 * math.pi * (neff_w - neff_nom) * arm_l / (wl * 1e-3)
-            a1 = 10.0 ** (-(loss_db_cm * (arm_l + delta_l) * 1e-4) / 20.0)
-            a2 = 10.0 ** (-(loss_db_cm * arm_l * 1e-4) / 20.0)
-            e1 = a1 * cmath.exp(1j * (beta * (arm_l + delta_l) + dphi_th + dphi_corner))
-            e2 = a2 * cmath.exp(1j * (beta * arm_l))
-
-            # Cascade M_out * diag(e1, e2) * M_in * [1, 0]^T
-            u1 = m_c[0][0] * e1
-            u2 = m_c[1][0] * e2
-            s31 = m_c[0][0] * u1 + m_c[0][1] * u2
-            s41 = m_c[1][0] * u1 + m_c[1][1] * u2
-            # Normalize output ports to p3 (bar/cross active target) and p4 (complementary).
-            outputs = {"p1": r_bus, "p2": complex(0.002, 0.0), "p3": s31, "p4": s41}
-            norm = _normalize_passive_outputs(outputs)
-            s_by_wl.append((wl, norm))
-            p3 = max(1e-12, norm["p3"][0] ** 2 + norm["p3"][1] ** 2)
-            p4 = max(1e-12, norm["p4"][0] ** 2 + norm["p4"][1] ** 2)
-            p3_list.append(p3)
-            p4_list.append(p4)
-            er_list.append(abs(10.0 * math.log10(p3 / p4)))
-            il_list.append(-10.0 * math.log10(max(p3, p4)))
-            refl_list.append(max(1e-12, norm["p1"][0] ** 2 + norm["p1"][1] ** 2))
-            phases.append(cmath.phase(s31 if p3 >= p4 else s41))
-
-        fsr_nm = (
-            (wl_mid * wl_mid * 1e-3) / max(ng_mid * abs(delta_l), 1e-6)
-            if abs(delta_l) > 1e-3
-            else max(10.0, wavelengths_nm[-1] - wavelengths_nm[0])
+        # Match native builders_active.py when thermo_optic_mzi_switch consumes a validated 3-port 1x2 splitter .sparam:
+        # requires explicit named ports ['p1', 'p2', 'p3'] with real (p2, p1) and (p3, p1) transmission blocks.
+        is_1x2_y_mzi = (
+            pack_id == "interconnect_circuit"
+            and builder_id == "thermo_optic_mzi_switch"
+            and sparam_model is not None
+            and sparam_model["ports"] == ["p1", "p2", "p3"]
+            and ("p2", "p1") in sparam_model["by_pair"]
+            and ("p3", "p1") in sparam_model["by_pair"]
         )
-        bw_3db = 0.5 * fsr_nm if abs(delta_l) > 1e-3 else max(10.0, wavelengths_nm[-1] - wavelengths_nm[0])
-        q_factor = wl_mid / max(bw_3db, 1e-6)
-        group_delay_ps = (ng_mid * (arm_l + 0.5 * abs(delta_l)) * 1e-6 / C_M_S) * 1e12
-        insertion_loss_db = max(il_list)
-        extinction_ratio_db = min(er_list)
 
-        circuit_metrics = {
-            "fsr_nm": round(fsr_nm, 6),
-            "q_factor": round(q_factor, 4),
-            "extinction_ratio_db": round(extinction_ratio_db, 6),
-            "insertion_loss_db": round(insertion_loss_db, 6),
-            "bandwidth_3db_nm": round(bw_3db, 6),
-            "group_delay_ps": round(group_delay_ps, 6),
-            "IL_max_db": round(insertion_loss_db, 6),
-            "ER_min_db": round(extinction_ratio_db, 6),
-            "return_loss_min_db": round(min(-10.0 * math.log10(r) for r in refl_list), 6),
-            "crosstalk_max_db": round(max(10.0 * math.log10(min(a, b)) for a, b in zip(p3_list, p4_list)), 6),
-        }
+        if is_1x2_y_mzi:
+            ports = ["p1", "p2"]
+            p2_list: list[float] = []
+            refl_list: list[float] = []
+            has_refl = ("p1", "p1") in sparam_model["by_pair"]
+            for wl in wavelengths_nm:
+                neff_w, _ = _waveguide_dispersion(wl, stack, width_nm, use_l1=use_l1)
+                neff_nom, _ = _waveguide_dispersion(wl, stack, nom_w, use_l1=use_l1)
+                t_c, k_c, r_bus = _coupler_from_sparam(sparam_model, wl)
+                beta = 2.0 * math.pi * neff_w / (wl * 1e-3)
+                dphi_corner = 2.0 * math.pi * (neff_w - neff_nom) * arm_l / (wl * 1e-3)
+                a1 = 10.0 ** (-(loss_db_cm * (arm_l + delta_l) * 1e-4) / 20.0)
+                a2 = 10.0 ** (-(loss_db_cm * arm_l * 1e-4) / 20.0)
+                e1 = a1 * cmath.exp(1j * (beta * (arm_l + delta_l) + dphi_th + dphi_corner))
+                e2 = a2 * cmath.exp(1j * (beta * arm_l))
+                # Ideal 1x2 Y-branch combiner (S12 = S13 = 1/sqrt(2)), matching Lumerical Waveguide Y Branch.
+                s21 = (t_c * e1 + k_c * e2) / math.sqrt(2.0)
+                outputs = {"p2": s21}
+                if r_bus is not None:
+                    outputs["p1"] = r_bus
+                norm = _normalize_passive_outputs(outputs)
+                s_by_wl.append((wl, norm))
+                p2_list.append(max(1e-12, norm["p2"][0] ** 2 + norm["p2"][1] ** 2))
+                if r_bus is not None:
+                    refl_list.append(max(1e-12, norm["p1"][0] ** 2 + norm["p1"][1] ** 2))
+
+            fsr_nm = (
+                (wl_mid * wl_mid * 1e-3) / max(ng_mid * abs(delta_l), 1e-6)
+                if abs(delta_l) > 1e-3
+                else max(10.0, wavelengths_nm[-1] - wavelengths_nm[0])
+            )
+            bw_3db = 0.5 * fsr_nm if abs(delta_l) > 1e-3 else max(10.0, wavelengths_nm[-1] - wavelengths_nm[0])
+            q_factor = wl_mid / max(bw_3db, 1e-6)
+            group_delay_ps = (ng_mid * (arm_l + 0.5 * abs(delta_l)) * 1e-6 / C_M_S) * 1e12
+            insertion_loss_db = -10.0 * math.log10(min(p2_list))
+            extinction_ratio_db = 10.0 * math.log10(max(p2_list) / min(p2_list))
+
+            # Do NOT fabricate return loss when S11 is absent, and never alias reflection S11 as crosstalk.
+            circuit_metrics = {
+                "fsr_nm": round(fsr_nm, 6),
+                "q_factor": round(q_factor, 4),
+                "extinction_ratio_db": round(extinction_ratio_db, 6),
+                "insertion_loss_db": round(insertion_loss_db, 6),
+                "bandwidth_3db_nm": round(bw_3db, 6),
+                "group_delay_ps": round(group_delay_ps, 6),
+                "IL_max_db": round(insertion_loss_db, 6),
+                "ER_min_db": round(extinction_ratio_db, 6),
+            }
+            if has_refl and refl_list:
+                circuit_metrics["return_loss_min_db"] = round(min(-10.0 * math.log10(r) for r in refl_list), 6)
+        else:
+            p3_list: list[float] = []
+            p4_list: list[float] = []
+            er_list: list[float] = []
+            il_list: list[float] = []
+            refl_list = []
+            phases: list[float] = []
+            has_refl = True
+            for wl in wavelengths_nm:
+                neff_w, _ = _waveguide_dispersion(wl, stack, width_nm, use_l1=use_l1)
+                neff_nom, _ = _waveguide_dispersion(wl, stack, nom_w, use_l1=use_l1)
+                if sparam_model is not None:
+                    t_c, k_c, r_c = _coupler_from_sparam(sparam_model, wl)
+                    # Build passive 2x2 symmetric coupler transfer matrix from imported .sparam amplitudes.
+                    m_c = ((t_c, k_c), (k_c, t_c))
+                    r_bus = r_c
+                    if r_c is None:
+                        has_refl = False
+                else:
+                    t_m = math.sqrt(0.985 * split)
+                    k_m = math.sqrt(0.985 * (1.0 - split))
+                    m_c = ((complex(t_m, 0.0), complex(0.0, -k_m)), (complex(0.0, -k_m), complex(t_m, 0.0)))
+                    r_bus = complex(0.012, 0.0)
+
+                beta = 2.0 * math.pi * neff_w / (wl * 1e-3)
+                # Fixed nominal drive; width corner introduces differential phase error on upper arm.
+                dphi_corner = 2.0 * math.pi * (neff_w - neff_nom) * arm_l / (wl * 1e-3)
+                a1 = 10.0 ** (-(loss_db_cm * (arm_l + delta_l) * 1e-4) / 20.0)
+                a2 = 10.0 ** (-(loss_db_cm * arm_l * 1e-4) / 20.0)
+                e1 = a1 * cmath.exp(1j * (beta * (arm_l + delta_l) + dphi_th + dphi_corner))
+                e2 = a2 * cmath.exp(1j * (beta * arm_l))
+
+                # Cascade M_out * diag(e1, e2) * M_in * [1, 0]^T
+                u1 = m_c[0][0] * e1
+                u2 = m_c[1][0] * e2
+                s31 = m_c[0][0] * u1 + m_c[0][1] * u2
+                s41 = m_c[1][0] * u1 + m_c[1][1] * u2
+                # Normalize output ports to p3 (bar/cross active target) and p4 (complementary).
+                outputs = {"p2": complex(0.002, 0.0), "p3": s31, "p4": s41}
+                if r_bus is not None:
+                    outputs["p1"] = r_bus
+                norm = _normalize_passive_outputs(outputs)
+                s_by_wl.append((wl, norm))
+                p3 = max(1e-12, norm["p3"][0] ** 2 + norm["p3"][1] ** 2)
+                p4 = max(1e-12, norm["p4"][0] ** 2 + norm["p4"][1] ** 2)
+                p3_list.append(p3)
+                p4_list.append(p4)
+                er_list.append(abs(10.0 * math.log10(p3 / p4)))
+                il_list.append(-10.0 * math.log10(max(p3, p4)))
+                if r_bus is not None:
+                    refl_list.append(max(1e-12, norm["p1"][0] ** 2 + norm["p1"][1] ** 2))
+                phases.append(cmath.phase(s31 if p3 >= p4 else s41))
+
+            fsr_nm = (
+                (wl_mid * wl_mid * 1e-3) / max(ng_mid * abs(delta_l), 1e-6)
+                if abs(delta_l) > 1e-3
+                else max(10.0, wavelengths_nm[-1] - wavelengths_nm[0])
+            )
+            bw_3db = 0.5 * fsr_nm if abs(delta_l) > 1e-3 else max(10.0, wavelengths_nm[-1] - wavelengths_nm[0])
+            q_factor = wl_mid / max(bw_3db, 1e-6)
+            group_delay_ps = (ng_mid * (arm_l + 0.5 * abs(delta_l)) * 1e-6 / C_M_S) * 1e12
+            insertion_loss_db = max(il_list)
+            extinction_ratio_db = min(er_list)
+
+            circuit_metrics = {
+                "fsr_nm": round(fsr_nm, 6),
+                "q_factor": round(q_factor, 4),
+                "extinction_ratio_db": round(extinction_ratio_db, 6),
+                "insertion_loss_db": round(insertion_loss_db, 6),
+                "bandwidth_3db_nm": round(bw_3db, 6),
+                "group_delay_ps": round(group_delay_ps, 6),
+                "IL_max_db": round(insertion_loss_db, 6),
+                "ER_min_db": round(extinction_ratio_db, 6),
+                "crosstalk_max_db": round(max(10.0 * math.log10(min(a, b)) for a, b in zip(p3_list, p4_list)), 6),
+            }
+            if has_refl and refl_list:
+                circuit_metrics["return_loss_min_db"] = round(min(-10.0 * math.log10(r) for r in refl_list), 6)
 
     return {
         "ports": ports,
@@ -531,16 +727,43 @@ def _safe_getresult(app: Any, obj: str, dataset: str) -> Any:
         return None
 
 
+_ONA_TRANSMISSION_ATTRS = ("transmission", "TE0 transmission", "TE transmission")
+
+
 def _dataset_attr(res: Any, *preferred: str) -> Any:
     if not isinstance(res, dict):
         return res
     for key in preferred:
         if key in res:
             return res[key]
-    attrs = (res.get("Lumerical_dataset") or {}).get("attributes") or []
-    if attrs and attrs[0] in res:
-        return res[attrs[0]]
     return None
+
+
+def _parse_ona_transmission(raw_val: Any, expected_len: int, attr_name: str) -> list[complex]:
+    if raw_val is None or isinstance(raw_val, (str, bytes, dict, bool)):
+        raise ValueError(f"INTERCONNECT ONA invalid transmission attribute '{attr_name}'")
+    try:
+        arr = raw_val.ravel().tolist() if hasattr(raw_val, "ravel") else (
+            raw_val.tolist() if hasattr(raw_val, "tolist") else list(raw_val)
+        )
+    except TypeError as exc:
+        raise ValueError(f"INTERCONNECT ONA invalid transmission attribute '{attr_name}'") from exc
+    if len(arr) != expected_len:
+        raise ValueError(
+            f"INTERCONNECT ONA transmission length mismatch for '{attr_name}' ({len(arr)} != {expected_len})"
+        )
+    parsed: list[complex] = []
+    for item in arr:
+        if isinstance(item, bool):
+            raise ValueError(f"INTERCONNECT ONA invalid boolean value in '{attr_name}'")
+        try:
+            val = complex(item)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"INTERCONNECT ONA invalid complex amplitude in '{attr_name}'") from exc
+        if not (math.isfinite(val.real) and math.isfinite(val.imag)):
+            raise ValueError(f"INTERCONNECT ONA returned non-finite transmission amplitude in '{attr_name}'")
+        parsed.append(val)
+    return parsed
 
 
 def _extract_native_interconnect(
@@ -595,13 +818,29 @@ def _extract_native_interconnect(
         if raw_gd is not None:
             gd_ps = abs(raw_gd) * 1e12 if abs(raw_gd) < 1e-6 else abs(raw_gd)
 
-    tr_arr = _dataset_attr(tr, "transmission", "TE0 transmission", "TE transmission")
-    if tr_arr is None:
-        raise ValueError("Incomplete INTERCONNECT ONA transmission evidence")
-    arr = tr_arr.ravel().tolist() if hasattr(tr_arr, "ravel") else (tr_arr.tolist() if hasattr(tr_arr, "tolist") else list(tr_arr))
-    if len(arr) != len(wavelengths_nm):
-        raise ValueError(f"INTERCONNECT ONA transmission length mismatch ({len(arr)} != {len(wavelengths_nm)})")
     if isinstance(tr, dict):
+        # Fail closed if ONA dataset declares a conflicting non-TE0 mode attribute (e.g. TM1 transmission).
+        ds_meta = tr.get("Lumerical_dataset")
+        declared_attrs = (ds_meta.get("attributes") or ()) if isinstance(ds_meta, dict) else ()
+        for attr_name in (*declared_attrs, *(k for k in tr if isinstance(k, str) and "transmission" in k.lower())):
+            if isinstance(attr_name, str) and re.search(r"(?<![A-Za-z0-9])(TM\d*|TE[1-9]\d*)(?![A-Za-z0-9])", attr_name, re.I):
+                raise ValueError(
+                    f"INTERCONNECT ONA returned unsupported non-TE0 mode attribute '{attr_name}'; expected fundamental TE0 transmission"
+                )
+        present = [(k, tr[k]) for k in _ONA_TRANSMISSION_ATTRS if k in tr]
+        if not present:
+            raise ValueError("Incomplete INTERCONNECT ONA transmission evidence: missing verified TE0/TE transmission attribute")
+        parsed = [(k, _parse_ona_transmission(v, len(wavelengths_nm), k)) for k, v in present]
+        for i in range(len(parsed)):
+            name_a, vals_a = parsed[i]
+            for j in range(i + 1, len(parsed)):
+                name_b, vals_b = parsed[j]
+                for idx, (a, b) in enumerate(zip(vals_a, vals_b)):
+                    if abs(a - b) > 1e-9 + 1e-6 * max(abs(a), abs(b)):
+                        raise ValueError(
+                            f"Conflicting INTERCONNECT ONA transmission attributes '{name_a}' vs '{name_b}' at index {idx}"
+                        )
+        arr = parsed[0][1]
         order = validate_wavelength_axis(
             tr,
             wavelengths_nm,
@@ -610,16 +849,18 @@ def _extract_native_interconnect(
         )
         if order is not None:
             arr = [arr[i] for i in order]
-    elif len(wavelengths_nm) > 1:
-        raise ValueError("INTERCONNECT ONA: missing wavelength axis")
+    else:
+        if tr is None:
+            raise ValueError("Incomplete INTERCONNECT ONA transmission evidence: missing verified TE0/TE transmission attribute")
+        arr = _parse_ona_transmission(tr, len(wavelengths_nm), "transmission")
+        if len(wavelengths_nm) > 1:
+            raise ValueError("INTERCONNECT ONA: missing wavelength axis")
 
     # Record only the observed ONA channel without fabricating unobserved ports or normalizing away passivity violations.
     out_port = ports[1] if len(ports) >= 2 else ports[0]
     pows: list[float] = []
     for idx, wl in enumerate(wavelengths_nm):
-        val = complex(arr[idx])
-        if not (math.isfinite(val.real) and math.isfinite(val.imag)):
-            raise ValueError("INTERCONNECT ONA returned non-finite transmission amplitude")
+        val = arr[idx]
         s_by_wl.append((wl, {out_port: [float(val.real), float(val.imag)]}))
         pows.append(max(1e-12, val.real * val.real + val.imag * val.imag))
     il_db = -10.0 * math.log10(min(pows))
@@ -664,6 +905,10 @@ _CIRCUIT_METRIC_ALIASES = {
     "il_max_db": "IL_max_db",
     "er_db": "extinction_ratio_db",
     "er_min_db": "ER_min_db",
+    "return_loss_db": "return_loss_min_db",
+    "rl_min_db": "return_loss_min_db",
+    "crosstalk_db": "crosstalk_max_db",
+    "xt_max_db": "crosstalk_max_db",
 }
 
 
@@ -688,6 +933,7 @@ class InterconnectSolverAdapter(RegisteredAdapter):
         upstream_files: dict[str, Path] | None = None,
     ) -> dict[str, Any]:
         wls = wavelength_grid(spec)
+        validate_interconnect_modes(spec)
         provenance, validation_status = expected_provenance_status(spec)
         pack_id = spec["device_pack"]
         src = spec["project_source"]
@@ -696,6 +942,8 @@ class InterconnectSolverAdapter(RegisteredAdapter):
         upstream = load_upstream_artifacts(spec, work_dir=work_dir, upstream_files=upstream_files)
         sparam_entry = next((u for u in upstream if u["role"] == "sparam_compact_model"), None)
         sparam_model = load_validated_sparam(sparam_entry["path"], wls) if sparam_entry is not None else None
+        if sparam_model is not None:
+            validate_circuit_sparam(spec, sparam_model)
         tmap_entry = next((u for u in upstream if u["role"] == "temperature_map"), None)
         thermal_meta = read_thermal_mat(tmap_entry["path"])["metadata"] if tmap_entry is not None else None
 
@@ -748,8 +996,16 @@ class InterconnectSolverAdapter(RegisteredAdapter):
                     raise ValueError("Uploaded native .icp project source file is missing")
                 project_path = Path(source)
 
+            vals_by_key = {(cid, kid): vals for cid, kid, vals in tuples}
+
             def solve_one(app: Any, cid: str, kid: str) -> dict[str, Any]:
                 progress(f"Native INTERCONNECT ONA solve: {cid} ({kid})")
+                if (
+                    src.get("mode") == "parameterized_builder"
+                    and pack_id == "interconnect_circuit"
+                    and src.get("builder_id") == "thermo_optic_mzi_switch"
+                ):
+                    sync_interconnect_mzi_arms(app, spec, vals_by_key[(cid, kid)])
                 return _extract_native_interconnect(app, spec, region, wls)
 
             raw = run_trials(
