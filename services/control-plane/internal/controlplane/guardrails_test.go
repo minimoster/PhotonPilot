@@ -268,3 +268,52 @@ func TestWorkerDiagnostics(t *testing.T) {
 		})
 	}
 }
+
+func TestBackendContract(t *testing.T) {
+	s, r := universalSpec(), universalResult()
+	b := Budget{MaxTrials: 1, MaxCostUnits: 100}
+	for _, engine := range engines {
+		for tier, id := range map[string]BackendID{"L0_analytic": "l0_analytic", "L1_fast_physics": "l1_scipy_fdms", "L2_high_fidelity_lumerical": "l2_lumerical_native"} {
+			v := s
+			v.Engine, v.FidelityTier = engine, tier
+			if tier == "L2_high_fidelity_lumerical" {
+				v.ExecutionMode = "lumerical"
+			}
+			if engine == "heat" && tier == "L1_fast_physics" {
+				id = "l1_scipy_fvm"
+			}
+			if got, err := resolveBackend(v); err != nil || got != id {
+				t.Fatal(engine, tier, got, err)
+			}
+		}
+	}
+	for _, raw := range []string{"null", "\"\"", "\"BAD\"", "0"} {
+		var v Spec
+		if json.Unmarshal([]byte(`{"solver_backend":`+raw+"}"), &v) == nil {
+			t.Fatal(raw)
+		}
+	}
+	s.FidelityTier, s.MaxCostUnits = "L1_fast_physics", 10
+	for _, id := range []BackendID{"l1_femwell", "l1_scipy_fvm", "l2_lumerical_native", "unknown", "l0_analytic"} {
+		s.SolverBackend = id
+		if err := ValidateSpec(s, b); err == nil || !strings.Contains(err.Error(), "GUARDRAIL_REJECTED") {
+			t.Fatal(id, err)
+		}
+	}
+	s.SolverBackend = "l1_scipy_fdms"
+	if err := ValidateSpec(s, b); err != nil {
+		t.Fatal(err)
+	}
+	r.Provenance, r.ValidationStatus, r.FidelityTier = "open-numerical", "needs_review", s.FidelityTier
+	if ValidateResultV2(r, s) == nil {
+		t.Fatal("missing backend")
+	}
+	r.BackendID = "l0_analytic"
+	if ValidateResultV2(r, s) == nil {
+		t.Fatal("wrong backend")
+	}
+	r.BackendID = s.SolverBackend
+	if err := ValidateResultV2(r, s); err != nil {
+		t.Fatal(err)
+	}
+}

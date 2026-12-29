@@ -22,6 +22,11 @@ def read_json(path):
     return json.loads(data.decode("utf-8-sig"),parse_constant=no_constant)
 
 def preflight(spec, mapping=None, source=None, output=None, *, require_writable=True):
+    if isinstance(spec, dict) and spec.get("version") == "2.0":
+        if mapping is not None or source is not None:
+            raise ValueError("v2 preflight accepts only the declared spec")
+        from .guardrails import preflight_guardrails
+        return {**preflight_guardrails(spec), "launches_solver": False}
     validate_spec(spec)
     adapter=select(spec)
     if spec["execution_mode"]=="demo":
@@ -44,13 +49,16 @@ def gate_result(payload):
         raise ValueError("result provenance/mode mismatch")
     return attach_evidence(spec,result)
 
-def execute_bench(suite,out_dir=None):
+def execute_bench(suite,out_dir=None,reference=None):
     import sys
     checkout=Path(__file__).resolve().parents[4]
     package=checkout/"benchmarks"/"photonbench_mini"
     if not (package/"runner.py").is_file():raise ValueError("Run the packaged benchmark from an editable PhotonPilot checkout")
     sys.path.insert(0,str(checkout))
     try:
+        if suite in ("paired", "m6_offline"):
+            from benchmarks.photonbench_mini.v2 import calibration
+            return calibration(suite, out_dir, reference)
         if suite=="class_c":
             from benchmarks.photonbench_mini.class_c import run
             report=run()
@@ -81,7 +89,7 @@ def main(argv=None):
     p=sub.add_parser("preflight");p.add_argument("--spec",required=True);p.add_argument("--mapping");p.add_argument("--source");p.add_argument("--output-dir")
     p=sub.add_parser("gate");p.add_argument("--result",required=True);p.add_argument("--output")
     p=sub.add_parser("optimize");p.add_argument("--history",required=True);p.add_argument("--budget",type=int,required=True);p.add_argument("--seed",type=int,default=42)
-    p=sub.add_parser("bench");p.add_argument("--suite",required=True,choices=["mini","v2","class_c"]);p.add_argument("--out-dir")
+    p=sub.add_parser("bench");p.add_argument("--suite",required=True,choices=["mini","v2","class_c","paired","m6_offline"]);p.add_argument("--out-dir");p.add_argument("--reference")
     p = sub.add_parser("introspect")
     p.add_argument("--source", required=True)
     p.add_argument("--output", default="project_manifest.json")
@@ -125,7 +133,7 @@ def main(argv=None):
         elif a.command=="optimize":
             history=read_json(a.history)
             outdata=suggest(history,a.budget,seed=a.seed)
-        else:outdata=execute_bench(a.suite,a.out_dir)
+        else:outdata=execute_bench(a.suite,a.out_dir,a.reference)
         blob=json.dumps(outdata,allow_nan=False,ensure_ascii=True,separators=(",",":"))
         if a.command=="gate" and a.output:write_new(a.output,blob)
         print(blob)

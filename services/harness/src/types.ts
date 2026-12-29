@@ -39,6 +39,8 @@ export interface ExperimentSpec {
   assumptions?: string[];
 }
 export interface SpecV2 {
+  solver_backend?:string;
+  fidelity_tier?:ExperimentSpec['fidelity_tier'];
   version:'2.0'; template:'universal-lumerical-v2'; engine:string; device_pack:string;
   max_trials:number; execution_mode:ExecutionMode; source_asset_id?:string;
   project_source:{mode:string;builder_id?:string;asset_id?:string;stack_id?:string;pdk?:Record<string,unknown>};

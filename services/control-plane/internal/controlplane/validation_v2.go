@@ -55,7 +55,25 @@ func validEngines(list []string) bool {
 func validArtifact(a Artifact) bool {
 	return artifactKinds[a.Role] != "" && validText(a.AssetID) && (a.SHA256 == "" || digestPattern.MatchString(a.SHA256))
 }
+
+// Only omission requests a default. Reject JSON null and empty strings.
+type BackendID string
+
+var backendPattern = regexp.MustCompile("^[a-z][a-z0-9_]{0,63}$")
+
+func (id *BackendID) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil || !backendPattern.MatchString(raw) {
+		return fmt.Errorf("SCHEMA_ERROR: invalid backend identifier")
+	}
+	*id = BackendID(raw)
+	return nil
+}
+
 func ValidateSpecV2(s Spec, b Budget) error {
+	if _, err := resolveBackend(s); err != nil {
+		return err
+	}
 	if err := validateCost(s, b); err != nil {
 		return err
 	}

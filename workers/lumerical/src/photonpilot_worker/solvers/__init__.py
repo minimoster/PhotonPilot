@@ -13,20 +13,14 @@ def select_v2(spec: dict[str, Any]):
     from ..device_packs import get_pack, resolve_builder
     from ..engines import ALL_V2_ENGINES, register_v2_adapters
     from ..engines.runner import select_adapter
-    from ..physics_gates_v2 import effective_tier
+    from ..guardrails import backend_key
 
     register_v2_adapters()
     engine = spec.get("engine")
     if engine not in ALL_V2_ENGINES:
         raise ValueError(f"No approved v2 adapter for engine '{engine}'")
     mode = spec.get("execution_mode")
-    if mode not in ("demo", "lumerical"):
-        raise ValueError(f"Unsupported execution_mode '{mode}'")
-    tier = effective_tier(spec)
-    if mode == "demo" and tier not in ("L0_analytic", "L1_fast_physics"):
-        raise ValueError(f"Demo mode does not permit fidelity_tier '{tier}'")
-    if mode == "lumerical" and tier != "L2_high_fidelity_lumerical":
-        raise ValueError(f"Native lumerical mode requires L2_high_fidelity_lumerical, got '{tier}'")
+    backend_key(spec)
 
     pack = get_pack(spec.get("device_pack", ""))
     if engine not in pack.supported_engines:

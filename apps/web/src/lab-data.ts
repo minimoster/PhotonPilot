@@ -1,4 +1,4 @@
-import { preflight } from '../../../packages/contracts/guardrails.mjs';
+import { preflight, resolveBackend } from '../../../packages/contracts/guardrails.mjs';
 import type {
   AgentDiagnosis,
   ArtifactRef,
@@ -275,6 +275,9 @@ export function compareCompatibility(current?: Run, baseline?: Run): ComparisonA
     }
     let matchedPairs: { candidate_id: string; corner_id: string }[] = [];
     if (current.result && baseline.result) {
+      const backendA = current.result.backend_id ?? resolveBackend(a).backend_id;
+      const backendB = baseline.result.backend_id ?? resolveBackend(b).backend_id;
+      if (backendA && backendB && backendA !== backendB) reasons.push('求解后端不同，请使用配对校准报告。');
       const provA = normalizedProvenance(current.result.provenance);
       const provB = normalizedProvenance(baseline.result.provenance);
       if (!provA || !provB) reasons.push('至少一项运行缺少结果来源 (provenance)，不作改善量比较。');
@@ -346,6 +349,7 @@ export function compareSpec(current?: Spec, baseline?: Spec): SpecDifference[] {
       ['goals', '性能目标', s => isSpecV2(s) ? objectItems<GoalV2>(s.goals_v2).map(g => `${asText(g.metric)} ${g.comparator === 'lte' ? '≤' : '≥'} ${g.threshold}`).join(' · ') : `ER≥${s.goals?.nominal_er_db} ΔER≤${s.goals?.max_delta_er_db} IL≤${s.goals?.max_il_db}`],
       ['max_trials', '计划工况', s => `${s.max_trials}`],
       ['execution_mode', '执行模式', s => s.execution_mode],
+      ['solver_backend', '求解后端', s => isSpecV2(s) ? resolveBackend(s).backend_id ?? '无效' : '—'],
       ['fidelity_tier', '保真度层级', s => s.fidelity_tier || '默认'],
     ];
     return fields.map(([key, label, format]) => ({ key, label, baseline: format(baseline), current: format(current), changed: format(baseline) !== format(current) }));

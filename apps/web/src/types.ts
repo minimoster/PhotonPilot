@@ -112,6 +112,7 @@ export interface SpecV2 {
   port_mappings?: PortMapping[];
   upstream_artifacts?: ArtifactRef[];
   goals_v2: GoalV2[];
+  solver_backend?: string;
   fidelity_tier?: FidelityTier;
   max_cost_units?: number;
   assumptions?: string[];
@@ -168,6 +169,7 @@ export interface Result {
   evidence_bundle?: PhysicsEvidence;
   fidelity_tier?: FidelityTier;
   estimated_unit_cost?: number;
+  backend_id?: string;
   solver_adapter?: string;
   model_assumptions?: string[];
   solver_telemetry?: SolverTelemetry;

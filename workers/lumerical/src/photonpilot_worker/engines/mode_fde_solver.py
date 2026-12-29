@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ..device_packs import STACKS, evaluate_surrogate
-from ..physics_gates_v2 import effective_tier, tier_cost
+from ..solvers.registry import RegisteredAdapter
 from .passive_common import (
     build_v2_result,
     load_upstream_artifacts,
@@ -222,22 +222,16 @@ def _apply_thermal_map_to_fde(
         )
 
 
-class ModeFDESolverAdapter:
+class ModeFDESolverAdapter(RegisteredAdapter):
     """Universal v2 MODE FDE adapter supporting native lumapi and offline demo/L1 execution."""
 
     engine = "mode_fde"
 
-    def __init__(self, spec: dict[str, Any] | None = None, *, api: Any = None, approved: dict[str, tuple[str, str, str]] | None = None):
-        self.api = api
-        self.approved = approved
-        tier = effective_tier(spec) if spec else "L2_high_fidelity_lumerical"
-        self.fidelity_tier = tier
-        self.estimated_unit_cost = tier_cost(tier)
-
-    def run(
+    def _solve(
         self,
         spec: dict[str, Any],
         *,
+        dispatch,
         progress=lambda _msg: None,
         delay: float = 0.0,
         source: Path | None = None,
@@ -248,13 +242,8 @@ class ModeFDESolverAdapter:
         emit_sparam: bool = False,
         upstream_files: dict[str, Path] | None = None,
     ) -> dict[str, Any]:
-        if spec.get("engine") != self.engine:
-            raise ValueError(f"ModeFDESolverAdapter cannot run engine '{spec.get('engine')}'")
         wls = wavelength_grid(spec)
         wl_mid = wls[len(wls) // 2]
-        tier = effective_tier(spec)
-        self.fidelity_tier = tier
-        self.estimated_unit_cost = tier_cost(tier)
 
         upstream = load_upstream_artifacts(spec, work_dir=work_dir, upstream_files=upstream_files)
         tmap_entry = next((u for u in upstream if u["role"] == "temperature_map"), None)
@@ -265,8 +254,7 @@ class ModeFDESolverAdapter:
             else []
         )
 
-        if spec["execution_mode"] == "demo":
-            use_l1 = tier == "L1_fast_physics"
+        def offline(use_l1: bool):
             tuples, nominals = resolve_trial_tuples(spec)
             trial_outputs = []
             for idx, (cid, kid, vals) in enumerate(tuples, 1):
@@ -300,48 +288,51 @@ class ModeFDESolverAdapter:
             return res
 
         # Native Lumerical MODE FDE path
-        if work_dir is None:
-            raise ValueError("work_dir is required for native mode_fde execution")
-        use_api = api if api is not None else self.api
-        mapping = resolve_approved_mapping(spec, approved if approved is not None else self.approved)
-        project_path, region = prepare_native_project(spec, source, Path(work_dir), api=use_api)
-        tuples, _ = resolve_trial_tuples(spec)
-        vals_by_key = {(cid, kid): vals for cid, kid, vals in tuples}
+        def native():
+            if work_dir is None:
+                raise ValueError("work_dir is required for native mode_fde execution")
+            use_api = api if api is not None else self.api
+            mapping = resolve_approved_mapping(spec, approved if approved is not None else self.approved)
+            project_path, region = prepare_native_project(spec, source, Path(work_dir), api=use_api)
+            tuples, _ = resolve_trial_tuples(spec)
+            vals_by_key = {(cid, kid): vals for cid, kid, vals in tuples}
 
-        def solve_one(app: Any, cid: str, kid: str) -> dict[str, Any]:
-            progress(f"Native MODE FDE solve: {cid} ({kid})")
-            if tmap_entry is not None and callable(getattr(app, "importdataset", None)):
-                if callable(getattr(app, "addtemperature", None)):
-                    app.addtemperature()
-                app.importdataset(str(tmap_entry["path"]))
-            data = _extract_native_fde(app, spec, region, wls)
+            def solve_one(app: Any, cid: str, kid: str) -> dict[str, Any]:
+                progress(f"Native MODE FDE solve: {cid} ({kid})")
+                if tmap_entry is not None and callable(getattr(app, "importdataset", None)):
+                    if callable(getattr(app, "addtemperature", None)):
+                        app.addtemperature()
+                    app.importdataset(str(tmap_entry["path"]))
+                data = _extract_native_fde(app, spec, region, wls)
+                if tmap is not None:
+                    _apply_thermal_map_to_fde(data, spec, vals_by_key[(cid, kid)], wl_mid, tmap)
+                return data
+
+            raw = run_trials(
+                spec,
+                project_path,
+                Path(work_dir),
+                approved=mapping,
+                region=region,
+                solve=solve_one,
+                api=use_api,
+                cancelled=cancelled,
+            )
+            trial_outputs = [(cid, kid, data) for (cid, kid, _), data in zip(tuples, raw)]
+            res = build_v2_result(
+                spec,
+                solver_adapter="mode_fde_lumerical",
+                trial_outputs=trial_outputs,
+                assumptions=_NATIVE_ASSUMPTIONS + extra_assumptions,
+                work_dir=work_dir,
+                emit_sparam=emit_sparam,
+            )
             if tmap is not None:
-                _apply_thermal_map_to_fde(data, spec, vals_by_key[(cid, kid)], wl_mid, tmap)
-            return data
+                res["thermal_summary"] = {
+                    "min_k": round(float(tmap["min_k"]), 4),
+                    "max_k": round(float(tmap["max_k"]), 4),
+                    "domain_ok": float(tmap["max_k"]) <= max_temp_cap_k(spec),
+                }
+            return res
 
-        raw = run_trials(
-            spec,
-            project_path,
-            Path(work_dir),
-            approved=mapping,
-            region=region,
-            solve=solve_one,
-            api=use_api,
-            cancelled=cancelled,
-        )
-        trial_outputs = [(cid, kid, data) for (cid, kid, _), data in zip(tuples, raw)]
-        res = build_v2_result(
-            spec,
-            solver_adapter="mode_fde_lumerical",
-            trial_outputs=trial_outputs,
-            assumptions=_NATIVE_ASSUMPTIONS + extra_assumptions,
-            work_dir=work_dir,
-            emit_sparam=emit_sparam,
-        )
-        if tmap is not None:
-            res["thermal_summary"] = {
-                "min_k": round(float(tmap["min_k"]), 4),
-                "max_k": round(float(tmap["max_k"]), 4),
-                "domain_ok": float(tmap["max_k"]) <= max_temp_cap_k(spec),
-            }
-        return res
+        return dispatch(offline, native)

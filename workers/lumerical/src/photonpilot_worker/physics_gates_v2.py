@@ -6,7 +6,7 @@ import json
 import math
 import re
 from typing import Any
-from .guardrails import THERMAL, max_temp_cap_k
+from .guardrails import THERMAL, backend_key, max_temp_cap_k
 
 RUBRIC_V2 = "universal-gates-v2"
 GATE_IDS_V2 = (
@@ -163,7 +163,11 @@ def validate_result_v2(result: dict[str, Any], spec: dict[str, Any]) -> None:
 
     tier = effective_tier(spec)
     provenance, status = expected_provenance_status(spec)
+    backend_id = backend_key(spec)[2]
     rep_tier = result.get("fidelity_tier") or ""
+    if ("solver_backend" in spec or "backend_id" in result) and (
+            result.get("backend_id") != backend_id or rep_tier != tier):
+        raise ValueError("invalid result backend or tier")
     rep_cost = result.get("estimated_unit_cost") or 0
     if (
         result.get("provenance") != provenance

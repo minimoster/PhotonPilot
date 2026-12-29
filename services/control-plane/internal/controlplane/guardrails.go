@@ -10,11 +10,20 @@ import (
 	"github.com/minimoster/photonpilot/packages/contracts"
 )
 
+type backendCapability struct {
+	UploadedOnly     []string `json:"uploaded_only_stacks"`
+	Tier, Provenance string
+	Engines, Stacks  []string
+	Enabled, Default bool
+	Status           string `json:"validation_status"`
+}
+
 type catalog struct {
-	Thermal map[string]float64
-	Limits  map[string]float64
-	Mesh    [2]int `json:"mesh_accuracy"`
-	Stacks  map[string]*struct {
+	Backends map[BackendID]backendCapability `json:"solver_backends"`
+	Thermal  map[string]float64
+	Limits   map[string]float64
+	Mesh     [2]int `json:"mesh_accuracy"`
+	Stacks   map[string]*struct {
 		Core        float64 `json:"n_core_1550"`
 		Clad        float64 `json:"n_clad_1550"`
 		DNDLambdaUM float64 `json:"dn_dlambda_um"`
@@ -186,6 +195,33 @@ func validateCustomStack(baseDNDLambda float64, cs *CustomStack) error {
 
 func rejectPDK(rule string) error { return fmt.Errorf("GUARDRAIL_REJECTED: %s", rule) }
 
+func resolveBackend(s Spec) (BackendID, error) {
+	if s.SolverBackend != "" && !backendPattern.MatchString(string(s.SolverBackend)) {
+		return "", fmt.Errorf("SCHEMA_ERROR: invalid solver_backend")
+	}
+	stack := "soi_220nm"
+	if s.ProjectSource != nil && s.ProjectSource.StackID != "" {
+		stack = s.ProjectSource.StackID
+	}
+	tier := effectiveTier(s)
+	var found BackendID
+	for id, cap := range pdk.Backends {
+		if (slices.Contains(cap.UploadedOnly, stack) && (s.ProjectSource == nil || s.ProjectSource.Mode != "uploaded_asset")) ||
+			!cap.Enabled || cap.Tier != tier || !slices.Contains(cap.Engines, s.Engine) || !slices.Contains(cap.Stacks, stack) ||
+			(s.SolverBackend == "" && !cap.Default) || (s.SolverBackend != "" && s.SolverBackend != id) {
+			continue
+		}
+		if found != "" {
+			return "", rejectPDK("ambiguous default solver_backend")
+		}
+		found = id
+	}
+	if found == "" || (tier == "L2_high_fidelity_lumerical") != (s.ExecutionMode == "lumerical") {
+		return "", rejectPDK("unsupported solver_backend, engine, tier, mode or stack")
+	}
+	return found, nil
+}
+
 func validateGuardrails(s Spec) error {
 	l := pdk.Limits
 	stackID := s.ProjectSource.StackID
@@ -218,9 +254,6 @@ func validateGuardrails(s Spec) error {
 			}
 		}
 		l = mapped
-	}
-	if s.FidelityTier == "L1_fast_physics" && stackID != "soi_220nm" {
-		return rejectPDK("L1_fast_physics supports only soi_220nm stack")
 	}
 	w := s.WavelengthNM
 	if l["min_wavelength_nm"] > l["max_wavelength_nm"] || w.Points > 0 && (w.Start < l["min_wavelength_nm"] || w.Stop > l["max_wavelength_nm"]) {

@@ -17,7 +17,7 @@ from ..device_packs import (
     get_pack,
     ports_for_pack,
 )
-from ..guardrails import convert_unit, target_param_unit
+from ..guardrails import backend_key, convert_unit, target_param_unit
 from ..physics_gates_v2 import effective_tier, expected_provenance_status, tier_cost
 from .runner import number
 from .session import ENGINES, session
@@ -654,6 +654,8 @@ def build_v2_result(
             ports=all_ports or list(ports_for_pack(pack_id, spec["project_source"].get("builder_id"), spec.get("port_mappings"))),
             metadata={
                 "provenance": provenance,
+                "backend_id": backend_key(spec)[2],
+                "fidelity_tier": tier,
                 "validation_status": validation_status,
                 "engine": spec["engine"],
                 "device_pack": pack_id,

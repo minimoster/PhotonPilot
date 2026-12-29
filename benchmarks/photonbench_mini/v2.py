@@ -73,3 +73,23 @@ def run(seed=42):
            dict(radius_um=[35,50],coupling_gap_nm=[270,440]),dict(extinction_ratio_db=("gte",10)),
            lambda x:_evaluate_circuit_trial(ring,x,[1540+i*.02 for i in range(1001)])["circuit_metrics"])
     return report
+
+
+def calibration(suite, output, reference):
+    """Expose the offline rehearsal and saved-reference pairing separately from V1–V5."""
+    import json
+    from .m6_workstation import external_directory, run_suite
+    from .l2_reference import LICENSED, paired_report
+    if suite == "m6_offline":
+        if not output or reference:
+            raise ValueError("m6_offline requires --out-dir and takes no reference")
+        report = run_suite(output)
+        return dict(reference_source=report["reference_source"], cases=list(report["cases"]),
+                    release_drill=report["release_drill"], validation_status=report["validation_status"])
+    if not reference:
+        raise ValueError("paired requires --reference")
+    report = paired_report(reference)
+    if output:
+        with (external_directory(output, private=report["reference_source"] == LICENSED) / "pairs.json").open("x", encoding="utf-8") as f:
+            json.dump(report, f, allow_nan=False, indent=2, sort_keys=True)
+    return report

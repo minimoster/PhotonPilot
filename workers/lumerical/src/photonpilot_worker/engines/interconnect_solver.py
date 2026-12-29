@@ -26,7 +26,8 @@ from ..device_packs import (
 from ..device_packs.builders_active import build_interconnect_project
 from ..device_packs.surrogates import _effective_index_analytic
 from ..guardrails import resolve_stack
-from ..physics_gates_v2 import effective_tier, expected_provenance_status, tier_cost
+from ..solvers.registry import RegisteredAdapter
+from ..physics_gates_v2 import expected_provenance_status
 from .passive_common import (
     load_upstream_artifacts,
     resolve_approved_mapping,
@@ -609,22 +610,16 @@ _CIRCUIT_METRIC_ALIASES = {
 }
 
 
-class InterconnectSolverAdapter:
+class InterconnectSolverAdapter(RegisteredAdapter):
     """Universal v2 INTERCONNECT adapter supporting native .icp ONA and offline complex S-matrix network synthesis."""
 
     engine = "interconnect"
 
-    def __init__(self, spec: dict[str, Any] | None = None, *, api: Any = None, approved: dict[str, tuple[str, str, str]] | None = None):
-        self.api = api
-        self.approved = approved
-        tier = effective_tier(spec) if spec else "L2_high_fidelity_lumerical"
-        self.fidelity_tier = tier
-        self.estimated_unit_cost = tier_cost(tier)
-
-    def run(
+    def _solve(
         self,
         spec: dict[str, Any],
         *,
+        dispatch,
         progress=lambda _msg: None,
         delay: float = 0.0,
         source: Path | None = None,
@@ -635,12 +630,7 @@ class InterconnectSolverAdapter:
         emit_sparam: bool = True,
         upstream_files: dict[str, Path] | None = None,
     ) -> dict[str, Any]:
-        if spec.get("engine") != self.engine:
-            raise ValueError(f"InterconnectSolverAdapter cannot run engine '{spec.get('engine')}'")
         wls = wavelength_grid(spec)
-        tier = effective_tier(spec)
-        self.fidelity_tier = tier
-        self.estimated_unit_cost = tier_cost(tier)
         provenance, validation_status = expected_provenance_status(spec)
         pack_id = spec["device_pack"]
         src = spec["project_source"]
@@ -664,12 +654,9 @@ class InterconnectSolverAdapter:
             )
 
         tuples, nominals = resolve_trial_tuples(spec)
-        trial_outputs: list[tuple[str, str, dict[str, Any]]] = []
 
-        if spec["execution_mode"] == "demo":
-            use_l1 = tier == "L1_fast_physics"
-            if use_l1 and (src.get("stack_id") or "soi_220nm") != "soi_220nm":
-                raise ValueError("GUARDRAIL_REJECTED: L1_fast_physics supports only soi_220nm stack")
+        def offline(use_l1: bool):
+            trial_outputs = []
             for idx, (cid, kid, vals) in enumerate(tuples, 1):
                 if cancelled():
                     raise InterruptedError("Cancelled")
@@ -686,7 +673,9 @@ class InterconnectSolverAdapter:
                 trial_outputs.append((cid, kid, data))
             solver_adapter = "interconnect_l1_network" if use_l1 else "interconnect_analytic_demo"
             assumptions = (_L1_ASSUMPTIONS if use_l1 else _DEMO_ASSUMPTIONS) + extra_assumptions
-        else:
+            return trial_outputs, solver_adapter, assumptions
+
+        def native():
             if work_dir is None:
                 raise ValueError("work_dir is required for native interconnect execution")
             use_api = api if api is not None else self.api
@@ -719,6 +708,9 @@ class InterconnectSolverAdapter:
             trial_outputs = [(cid, kid, data) for (cid, kid, _), data in zip(tuples, raw)]
             solver_adapter = "interconnect_lumerical"
             assumptions = _NATIVE_ASSUMPTIONS + extra_assumptions
+            return trial_outputs, solver_adapter, assumptions
+
+        trial_outputs, solver_adapter, assumptions = dispatch(offline, native)
 
         # Assemble schema-compliant v2 Result with circuit_summary, s_matrix, and strict passivity check.
         nominal_by_cid = {cid: data for cid, kid, data in trial_outputs if kid == "nominal"}
@@ -821,7 +813,7 @@ class InterconnectSolverAdapter:
             "schema_version": "2.0",
             "provenance": provenance,
             "validation_status": validation_status,
-            "fidelity_tier": tier,
+            "fidelity_tier": self.fidelity_tier,
             "estimated_unit_cost": self.estimated_unit_cost,
             "solver_adapter": solver_adapter,
             "summary": f"interconnect ({pack_id}): {passing}/{len(candidate_results)} trials pass numeric goals. {label}",
@@ -849,6 +841,8 @@ class InterconnectSolverAdapter:
                 ports=all_ports or list(ports_for_pack(pack_id, src.get("builder_id"), spec.get("port_mappings"))),
                 metadata={
                     "provenance": provenance,
+                    "backend_id": self.backend_id,
+                    "fidelity_tier": self.fidelity_tier,
                     "validation_status": validation_status,
                     "engine": "interconnect",
                     "device_pack": pack_id,

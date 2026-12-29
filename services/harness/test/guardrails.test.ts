@@ -250,3 +250,24 @@ test('directions never reflect numbers or layout summaries and messages clip at 
     assert.equal([...out.diagnostic.violations[0]!.summary].length, 300);
   }
 });
+
+test('solver_backend is optional, stack-aware and never silently replaced', () => {
+  const spec = base();
+  const validate = () => validateV2(spec, request);
+  const rejects = (pattern: RegExp) => assert.throws(validate, pattern);
+  spec.fidelity_tier = 'L1_fast_physics';
+  spec.max_cost_units = 10;
+  spec.solver_backend = 'l1_scipy_fdms';
+  assert.equal(validate().solver_backend, spec.solver_backend);
+  spec.project_source.stack_id = 'sin_400nm';
+  rejects(/GUARDRAIL_REJECTED/);
+  spec.project_source.stack_id = 'soi_220nm';
+  for (const id of ['l1_femwell', 'l1_scipy_fvm', 'l2_lumerical_native', 'unknown', 'l0_analytic']) {
+    spec.solver_backend = id;
+    rejects(/GUARDRAIL_REJECTED/);
+  }
+  for (const id of [null, '', 0, 'BAD']) {
+    spec.solver_backend = id;
+    rejects(/SCHEMA_ERROR/);
+  }
+});

@@ -1,5 +1,117 @@
 {
   "version": "1",
+  "solver_backends": {
+    "l0_analytic": {
+      "tier": "L0_analytic",
+      "engines": [
+        "fdtd",
+        "mode_fde",
+        "mode_eme",
+        "mode_varfdtd",
+        "interconnect",
+        "heat"
+      ],
+      "stacks": [
+        "soi_220nm",
+        "sin_400nm",
+        "custom"
+      ],
+      "enabled": true,
+      "default": true,
+      "provenance": "analytic-demo",
+      "validation_status": "demo_only"
+    },
+    "l1_scipy_fdms": {
+      "tier": "L1_fast_physics",
+      "engines": [
+        "fdtd",
+        "mode_fde",
+        "mode_eme",
+        "mode_varfdtd",
+        "interconnect"
+      ],
+      "stacks": [
+        "soi_220nm"
+      ],
+      "enabled": true,
+      "default": true,
+      "provenance": "open-numerical",
+      "validation_status": "needs_review"
+    },
+    "l1_scipy_fvm": {
+      "tier": "L1_fast_physics",
+      "engines": [
+        "heat"
+      ],
+      "stacks": [
+        "soi_220nm"
+      ],
+      "enabled": true,
+      "default": true,
+      "provenance": "open-numerical",
+      "validation_status": "needs_review"
+    },
+    "l2_lumerical_native": {
+      "uploaded_only_stacks": ["custom"],
+      "tier": "L2_high_fidelity_lumerical",
+      "engines": [
+        "fdtd",
+        "mode_fde",
+        "mode_eme",
+        "mode_varfdtd",
+        "interconnect",
+        "heat"
+      ],
+      "stacks": [
+        "soi_220nm",
+        "sin_400nm",
+        "custom"
+      ],
+      "enabled": true,
+      "default": true,
+      "provenance": "lumerical",
+      "validation_status": "needs_review"
+    },
+    "l1_sax_jax": {
+      "tier": "L1_fast_physics",
+      "engines": [
+        "interconnect"
+      ],
+      "stacks": [
+        "soi_220nm"
+      ],
+      "enabled": false,
+      "default": false,
+      "provenance": "open-numerical",
+      "validation_status": "needs_review"
+    },
+    "l1_femwell": {
+      "tier": "L1_fast_physics",
+      "engines": [
+        "mode_fde"
+      ],
+      "stacks": [
+        "soi_220nm"
+      ],
+      "enabled": false,
+      "default": false,
+      "provenance": "open-numerical",
+      "validation_status": "needs_review"
+    },
+    "l1_pymeep": {
+      "tier": "L1_fast_physics",
+      "engines": [
+        "fdtd"
+      ],
+      "stacks": [
+        "soi_220nm"
+      ],
+      "enabled": false,
+      "default": false,
+      "provenance": "open-numerical",
+      "validation_status": "needs_review"
+    }
+  },
   "stacks": {
     "soi_220nm": {
       "stack_id": "soi_220nm",

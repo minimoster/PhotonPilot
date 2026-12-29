@@ -27,7 +27,10 @@ def load_api():
 def session(host, project=None, api=None, *, edit=True):
     if host not in HOSTS.values() or (project and HOSTS.get(Path(project).suffix.lower()) != host):
         raise ValueError("Invalid host or project extension")
-    app = getattr(api if api is not None else load_api(), host)(hide=True)
+    constructor = getattr(api if api is not None else load_api(), host, None)
+    if not callable(constructor):
+        raise ImportError("lumerical_unavailable")
+    app = constructor(hide=True)
     try:
         if project:
             app.load(str(Path(project).resolve()))
