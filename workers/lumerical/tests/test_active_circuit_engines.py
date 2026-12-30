@@ -668,6 +668,48 @@ class ActiveCircuitEnginesTest(unittest.TestCase):
             expected = -10 * math.log10(max(1e-12, min(powers)))
             self.assertAlmostEqual(row["metrics_map"]["insertion_loss_db"], expected, places=6)
 
+        from benchmarks.photonbench_mini.l2_reference import build_pairing_contract, _verified_values
+
+        # Changing only the export order must preserve the complex MZI amplitudes.
+        reordered = copy.deepcopy(dc_spec)
+        reordered["port_mappings"] = [
+            dict(port_id=k, monitor_object=k, result_dataset="S", mode_index=1)
+            for k in ("p1", "p3", "p2", "p4")
+        ]
+        reordered_dir = self.root / "dc_reordered"
+        FDTDSolverAdapter(reordered).run(reordered, work_dir=reordered_dir)
+        reordered_path = reordered_dir / "artifacts" / "directional_coupler.sparam"
+        self.assertIn("# ports: p1,p3,p2,p4", reordered_path.read_text())
+
+        for target in ("p3", "p4"):
+            plan = copy.deepcopy(mzi_sw)
+            plan["upstream_artifacts"] = ring_spec["upstream_artifacts"]
+            goal = dict(id="il", metric="insertion_loss_db", comparator="lte", threshold=4)
+            if target == "p4":
+                goal.update(port_in="p1", port_out="p4")
+            plan["goals_v2"] = [goal]
+            files = {"asset_dc_1": sparam_path}
+            result = select(plan).run(plan, upstream_files=files)
+            alternate = copy.deepcopy(plan)
+            alternate["upstream_artifacts"][0]["sha256"] = hashlib.sha256(reordered_path.read_bytes()).hexdigest()
+            other = select(alternate).run(alternate, upstream_files={"asset_dc_1": reordered_path})
+            self.assertEqual(result["s_matrix"], other["s_matrix"])
+            contract = build_pairing_contract(plan, result, upstream_files=files)
+            self.assertEqual(contract["signal_ports"], [target])
+            row = result["candidate_results"][0]
+            verified = _verified_values(plan, result, row, contract)
+            self.assertEqual(verified["insertion_loss_db"] > 4, target == "p3")
+            # Fixed synthetic spectrum with a brighter complementary channel.
+            losses = {"p3": 13.278822, "p4": 0.832103}
+            for sample in result["s_matrix"]:
+                for port, loss in losses.items():
+                    sample["outputs"][port] = [10 ** (-loss / 20), 0.0]
+            row["metrics_map"]["insertion_loss_db"] = losses[target]
+            self.assertAlmostEqual(_verified_values(plan, result, row, contract)["insertion_loss_db"], losses[target])
+            row["metrics_map"]["insertion_loss_db"] = losses["p4" if target == "p3" else "p3"]
+            with self.assertRaisesRegex(ValueError, "inconsistent"):
+                _verified_values(plan, result, row, contract)
+
         wdm = {
             "version": "2.0",
             "template": "universal-lumerical-v2",

@@ -353,6 +353,12 @@ func validateCircuitTrial(s Spec, samples []SMatrixSample, row CandidateResult) 
 				}
 			} else if x.Outputs["p3"] == nil || x.Outputs["p4"] == nil || len(x.Outputs) > 4 || len(x.Outputs) == 4 && x.Outputs["p1"] == nil {
 				return fmt.Errorf("invalid four-port MZI outputs")
+			} else {
+				// p2 is a placeholder. A dark bar is legitimate if the cross port carries light.
+				for _, port := range []string{"p3", "p4"} {
+					z := x.Outputs[port]
+					hasTransmission = hasTransmission || z[0]*z[0]+z[1]*z[1] > 0
+				}
 			}
 		}
 		if sax {
@@ -363,6 +369,9 @@ func validateCircuitTrial(s Spec, samples []SMatrixSample, row CandidateResult) 
 			z := x.Outputs["p2"]
 			hasTransmission = hasTransmission || z[0]*z[0]+z[1]*z[1] > 0
 		}
+	}
+	if offlineMZI && !splitter && !hasTransmission {
+		return fmt.Errorf("zero MZI spectrum")
 	}
 	if sax && !hasTransmission {
 		return fmt.Errorf("zero SAX spectrum")
@@ -411,7 +420,7 @@ func validateCircuitTrial(s Spec, samples []SMatrixSample, row CandidateResult) 
 			power := z[0]*z[0] + z[1]*z[1]
 			lo, hi = min(lo, power), max(hi, power)
 		}
-		if !finite(lo) || !finite(hi) || !sax && !rl && hi == 0 {
+		if !finite(lo) || !finite(hi) || !sax && !rl && hi == 0 && !(offlineMZI && !splitter) {
 			return fmt.Errorf("empty or zero circuit transmission")
 		}
 		want := -10 * math.Log10(max(1e-12, lo))

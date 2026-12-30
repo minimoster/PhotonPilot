@@ -543,6 +543,10 @@ func (a *API) bindMZICoupler(state *State, project string, spec *Spec) error {
 		if scanner.Err() != nil || !constantEqual(hex.EncodeToString(h.Sum(nil)), ref.SHA256) {
 			return fmt.Errorf("invalid MZI coupler digest")
 		}
+		// Export order follows the approved monitor mapping. Compare named ports.
+		if len(ports) == 4 && ports[0] == "p1" {
+			slices.Sort(ports[1:])
+		}
 		spec.fourPortCoupler = slices.Equal(ports, []string{"p1", "p2", "p3", "p4"})
 		if !spec.fourPortCoupler && !slices.Equal(ports, []string{"p1", "p2", "p3"}) {
 			return fmt.Errorf("invalid MZI coupler ports")

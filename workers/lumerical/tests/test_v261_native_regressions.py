@@ -1002,6 +1002,23 @@ class V261NativeRegressionsTest(unittest.TestCase):
             self.assertEqual(eme_res["solver_telemetry"]["status"], "not_converged")
             self.assertEqual(eme_res["evidence_bundle"]["gates"][0]["status"], "needs_review")
 
+    def test_builtin_ona_band_uses_observed_channel(self):
+        spec = _icp_spec("")
+        del spec["upstream_artifacts"]
+        grid = [1545, 1547.5, 1550, 1552.5, 1555]
+        spec["wavelength_nm"]["points"] = len(grid)
+        tr = {"wavelength_nm": grid, "TE0 transmission": [0.1j, 0.9j, 0.95j, 0.1j, 0.1j]}
+        for ports in ({}, {"port_in": "p1", "port_out": "p2"}):
+            with tempfile.TemporaryDirectory() as tmp:
+                spec["goals_v2"] = [
+                    dict(id=m, metric=m, band_nm=[1547, 1551], comparator=cmp, threshold=1, **ports)
+                    for m, cmp in (("insertion_loss_db", "lte"), ("extinction_ratio_db", "gte"))
+                ]
+                result = InterconnectSolverAdapter(api=_make_api(icp_tr=tr)).run(spec, work_dir=Path(tmp))
+                metrics = result["candidate_results"][0]["metrics_map"]
+                self.assertAlmostEqual(metrics["insertion_loss_db"], 0.915150, places=6)
+                self.assertAlmostEqual(metrics["extinction_ratio_db"], 0.469622, places=6)
+
     def test_interconnect_scoped_port_and_band_goals(self):
         # ONA observes only p2 with 0.95 / 0.1 / 0.1 across 1545 / 1550 / 1555 nm.
         with tempfile.TemporaryDirectory() as tmp:

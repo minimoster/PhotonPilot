@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -13,7 +14,7 @@ func TestOfflineMZICompletion(t *testing.T) {
 		for _, swap := range []bool{false, true} {
 			cases := []string{"valid", "first", "middle", "all", "duplicate-header"}
 			if n == 4 {
-				cases = append(cases, "explicit-p4")
+				cases = append(cases, "explicit-p4", "dark", "reordered", "invalid-set")
 			}
 			for _, bad := range cases {
 				t.Run(fmt.Sprintf("%d/swap=%t/%s", n, swap, bad), func(t *testing.T) {
@@ -38,6 +39,12 @@ func checkOfflineMZI(t *testing.T, n int, swap bool, bad string) {
 	if bad == "duplicate-header" {
 		header += header
 	}
+	if bad == "reordered" {
+		header = "# ports: p1,p3,p2,p4\n"
+	}
+	if bad == "invalid-set" {
+		header = "# ports: p1,p3,p3,p4\n"
+	}
 	asset := f.upload("splitter.sparam", header)
 	s.UpstreamArtifacts[0].AssetID = asset.ID
 	r.BackendID, r.FidelityTier, r.SolverAdapter = s.SolverBackend, s.FidelityTier, "interconnect_analytic_demo"
@@ -50,6 +57,15 @@ func checkOfflineMZI(t *testing.T, n int, swap bool, bad string) {
 			outputs["p3"], outputs["p2"], outputs["p4"] = outputs["p2"], []float64{.002, 0}, []float64{.2, 0}
 		}
 		r.SMatrix = append(r.SMatrix, SMatrixSample{CandidateID: "a", CornerID: "nominal", WavelengthNM: 1545 + 2.5*float64(i), PortIn: "p1", Outputs: outputs})
+	}
+	if bad == "dark" {
+		s.UpstreamArtifacts = nil
+		for _, x := range r.SMatrix {
+			x.Outputs["p3"] = []float64{0, 0}
+		}
+		r.CandidateResults[0].MetricsMap = map[string]float64{"insertion_loss_db": 120, "IL_max_db": 120}
+		r.CandidateResults[0].GoalVerdicts["loss"] = false
+		r.CandidateResults[0].NumericPasses = false
 	}
 	if bad == "explicit-p4" {
 		s.GoalsV2[0].PortIn, s.GoalsV2[0].PortOut = "p1", "p4"
@@ -66,7 +82,14 @@ func checkOfflineMZI(t *testing.T, n int, swap bool, bad string) {
 	if got == nil {
 		t.Fatal("no lease")
 	}
+	original, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i, x := range r.SMatrix {
+		if bad == "dark" {
+			x.Outputs["p4"] = []float64{0, 0}
+		}
 		if !member(bad, "first", "middle", "all") || bad == "first" && i != 0 || bad == "middle" && i != len(r.SMatrix)/2 {
 			continue
 		}
@@ -85,11 +108,19 @@ func checkOfflineMZI(t *testing.T, n int, swap bool, bad string) {
 	code, b := f.do("POST", "/api/worker/runs/"+run.ID+"/complete", f.completePayload("cpu", lease, *got, r), testWorkerToken)
 	stored := f.api.Store.Snapshot().Runs[run.ID]
 	t.Logf("HTTP %d status=%s sealed=%t IL=%v", code, stored.Status, stored.Result != nil, r.CandidateResults[0].MetricsMap["insertion_loss_db"])
-	if bad == "valid" || bad == "explicit-p4" {
+	if member(bad, "valid", "explicit-p4", "reordered") {
 		if code != 200 || stored.Result == nil || stored.Status != "completed" {
 			t.Fatalf("valid: %s", b)
 		}
 	} else if code != 400 || !strings.Contains(string(b), "invalid_result") || stored.Result != nil || stored.Status == "completed" {
-		t.Fatal("accepted corrupt ports")
+		t.Fatalf("invalid rejection: %d %s", code, b)
+	} else if !member(bad, "duplicate-header", "invalid-set") {
+		var clean Result
+		if err := json.Unmarshal(original, &clean); err != nil {
+			t.Fatal(err)
+		}
+		if code, b := f.do("POST", "/api/worker/runs/"+run.ID+"/complete", f.completePayload("cpu", lease, *got, clean), testWorkerToken); code != 200 {
+			t.Fatalf("same lease retry: %d %s", code, b)
+		}
 	}
 }

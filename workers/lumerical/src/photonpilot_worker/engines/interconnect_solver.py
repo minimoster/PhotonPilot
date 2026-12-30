@@ -241,6 +241,11 @@ def validate_circuit_sparam(spec: dict[str, Any], sparam_model: dict[str, Any]) 
     if pack_id == "interconnect_circuit" and builder_id == "thermo_optic_mzi_switch":
         if len(ports) == 3 and ports != ["p1", "p2", "p3"]:
             raise ValueError(f"1x2 MZI splitter .sparam requires canonical ports ['p1', 'p2', 'p3'], got {ports}")
+        if len(ports) > 3:
+            if len(ports) != 4 or ports[0] != "p1" or set(ports) != {"p1", "p2", "p3", "p4"}:
+                raise ValueError("Invalid four-port MZI coupler ports")
+            if any((branch, "p1") not in by_pair for branch in ("p2", "p3")):
+                raise ValueError("Missing named MZI transmission blocks")
         # INTERCONNECT ONA extracts fundamental TE0 (mode 1) only; reject non-mode-1 / non-TE0 upstream models.
         for pname, midx in (sparam_model.get("mode_indices") or {}).items():
             if midx != 1:
@@ -623,6 +628,10 @@ def _evaluate_circuit_trial(
             if has_refl and refl_list:
                 circuit_metrics["return_loss_min_db"] = round(min(-10.0 * math.log10(r) for r in refl_list), 6)
         else:
+            if sparam_model is not None:
+                # The directional coupler exports named through (p2) and cross (p3) blocks.
+                # Canonicalize the local lookup only, preserving the original asset metadata.
+                sparam_model = dict(sparam_model, ports=["p1", "p2", "p3", "p4"])
             p3_list: list[float] = []
             p4_list: list[float] = []
             er_list: list[float] = []
@@ -1118,7 +1127,7 @@ class InterconnectSolverAdapter(RegisteredAdapter):
                         if any(req_out not in out for _, out in scoped_samples):
                             raise ValueError(f"Goal '{g['id']}' requires unobserved output port '{req_out}'")
                         target_ports = (req_out,)
-                    elif src.get("builder_id") == "thermo_optic_mzi_switch":
+                    elif spec["execution_mode"] == "demo" and src.get("builder_id") == "thermo_optic_mzi_switch":
                         target_ports = ("p2",) if sparam_model and len(sparam_model["ports"]) == 3 else ("p3",)
                     else:
                         obs_ports = list(scoped_samples[0][1].keys())
