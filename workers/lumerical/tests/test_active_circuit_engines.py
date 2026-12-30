@@ -658,6 +658,50 @@ class ActiveCircuitEnginesTest(unittest.TestCase):
         p3_pi = s_pi["outputs"]["p3"][0] ** 2 + s_pi["outputs"]["p3"][1] ** 2
         p4_pi = s_pi["outputs"]["p4"][0] ** 2 + s_pi["outputs"]["p4"][1] ** 2
         self.assertNotEqual(p3_off > p4_off, p3_pi > p4_pi)
+        # Unscoped IL stays on p3 even when the complementary output is brighter.
+        for row in mzi_res["candidate_results"]:
+            powers = [
+                sum(v * v for v in sample["outputs"]["p3"])
+                for sample in mzi_res["s_matrix"]
+                if sample["candidate_id"] == row["candidate_id"] and sample["corner_id"] == row["corner_id"]
+            ]
+            expected = -10 * math.log10(max(1e-12, min(powers)))
+            self.assertAlmostEqual(row["metrics_map"]["insertion_loss_db"], expected, places=6)
+
+        from benchmarks.photonbench_mini.l2_reference import build_pairing_contract, _verified_values
+
+        # Changing only the export order must preserve the complex MZI amplitudes.
+        reordered = copy.deepcopy(dc_spec)
+        reordered["port_mappings"] = [
+            dict(port_id=k, monitor_object=k, result_dataset="S", mode_index=1)
+            for k in ("p1", "p3", "p2", "p4")
+        ]
+        reordered_dir = self.root / "dc_reordered"
+        FDTDSolverAdapter(reordered).run(reordered, work_dir=reordered_dir)
+        reordered_path = reordered_dir / "artifacts" / "directional_coupler.sparam"
+        self.assertIn("# ports: p1,p3,p2,p4", reordered_path.read_text())
+
+        for target in ("p3", "p4"):
+            plan = copy.deepcopy(mzi_sw)
+            plan["upstream_artifacts"] = ring_spec["upstream_artifacts"]
+            goal = dict(id="il", metric="insertion_loss_db", comparator="lte", threshold=4)
+            if target == "p4":
+                goal.update(port_in="p1", port_out="p4")
+            plan["goals_v2"] = [goal]
+            files = {"asset_dc_1": sparam_path}
+            result = select(plan).run(plan, upstream_files=files)
+            alternate = copy.deepcopy(plan)
+            alternate["upstream_artifacts"][0]["sha256"] = hashlib.sha256(reordered_path.read_bytes()).hexdigest()
+            other = select(alternate).run(alternate, upstream_files={"asset_dc_1": reordered_path})
+            self.assertEqual(result["s_matrix"], other["s_matrix"])
+            contract = build_pairing_contract(plan, result, upstream_files=files)
+            self.assertEqual(contract["signal_ports"], [target])
+            row = result["candidate_results"][0]
+            verified = _verified_values(plan, result, row, contract)
+            self.assertEqual(verified["insertion_loss_db"] > 4, target == "p3")
+            row["metrics_map"]["insertion_loss_db"] += 1
+            with self.assertRaisesRegex(ValueError, "inconsistent"):
+                _verified_values(plan, result, row, contract)
 
         wdm = {
             "version": "2.0",

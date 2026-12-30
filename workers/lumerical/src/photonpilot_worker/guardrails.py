@@ -182,11 +182,18 @@ def backend_key(spec):
     tier = spec.get("fidelity_tier", "L2_high_fidelity_lumerical" if native else "L0_analytic")
     source = spec.get("project_source") or {}
     stack = source.get("stack_id", "soi_220nm")
+    if engine == "interconnect" and any(
+            delta != 0 and canonical_param(spec.get("device_pack"), name) == "heater_power_mw"
+            for corner in spec.get("corners", ()) for name, delta in corner.get("offsets", {}).items()):
+        raise UnsupportedBackend("GUARDRAIL_REJECTED: fixed nominal heater drive cannot have corner offsets")
     matches = [
         key for key, cap in CATALOG["solver_backends"].items()
         if (key == spec["solver_backend"] if "solver_backend" in spec else cap["default"])
         and cap["enabled"] and tier == cap["tier"]
         and engine in cap["engines"] and stack in cap["stacks"]
+        and ("device_pack" not in cap or (
+            spec.get("device_pack") == cap["device_pack"] and source.get("builder_id") == cap["builder_id"]
+            and source.get("mode") == "parameterized_builder" and source.get("stack_id") == stack))
         and (stack not in cap.get("uploaded_only_stacks", ()) or source.get("mode") == "uploaded_asset")
     ]
     if (len(matches) != 1 or spec["execution_mode"] not in ("demo", "lumerical")
@@ -233,6 +240,13 @@ def violation(spec):
         backend_key(spec)
     except UnsupportedBackend as exc:
         return str(exc)
+    if spec.get("solver_backend") == "l1_sax_jax":
+        refs = spec.get("upstream_artifacts") or []
+        if (len(refs) != 1 or refs[0].get("role") != "sparam_compact_model"
+                or (spec.get("wavelength_nm") or {}).get("points", 0) < 2):
+            return "SAX MZI requires one upstream splitter and at least two wavelengths"
+        if any(m.get("mode_index", 1) != 1 for m in spec.get("port_mappings", ())):
+            return "SAX MZI requires TE0"
     if "fidelity_tier" in spec:
         from .solvers.base import TIERS
         if spec["max_trials"] * TIERS[spec["fidelity_tier"]] > spec["max_cost_units"]:

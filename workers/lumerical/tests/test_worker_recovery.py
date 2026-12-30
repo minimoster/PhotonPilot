@@ -24,8 +24,10 @@ class WorkerRecovery(unittest.TestCase):
         client = Client("http://localhost", "offline")
         self.worker = Worker(client, "local", "demo", Path(directory.name))
         self.open = self.enterContext(patch.object(client.opener, "open"))
-        self.sleep = self.enterContext(patch("photonpilot_worker.worker.time.sleep"))
-        self.enterContext(patch("photonpilot_worker.worker.time.monotonic", return_value=100))
+        self.enterContext(patch("photonpilot_worker.worker.sax_missing", return_value=["sax", "jax"]))
+        clock = self.enterContext(patch("photonpilot_worker.worker.time"))
+        self.sleep = clock.sleep
+        clock.monotonic.return_value = 100
         self.enterContext(patch("sys.stderr", new=io.StringIO()))
 
     def test_poll_recovery(self):

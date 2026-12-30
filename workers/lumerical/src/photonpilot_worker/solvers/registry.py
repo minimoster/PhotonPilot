@@ -35,6 +35,12 @@ def _scipy(adapter, spec, **options):
     return adapter._solve(spec, dispatch=lambda offline, native: offline(True), **options)
 
 
+def _sax(adapter, spec, **options):
+    from ..engines.sax_jax_solver import runtime
+    runtime()
+    return adapter._solve(spec, dispatch=lambda offline, native: offline(True), **options)
+
+
 def _native(adapter, spec, **options):
     try:
         return adapter._solve(spec, dispatch=lambda offline, native: native(), **options)
@@ -42,6 +48,7 @@ def _native(adapter, spec, **options):
         raise DependencyMissing("dependency_missing: Lumerical Python API unavailable") from exc
 
 
+register("l1_sax_jax", _sax)
 register("l0_analytic", _analytic)
 register("l1_scipy_fdms", _scipy)
 register("l1_scipy_fvm", _scipy)

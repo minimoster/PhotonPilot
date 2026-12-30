@@ -322,8 +322,9 @@ Malformed IDs return SCHEMA_ERROR. Unknown, disabled or incompatible choices
 return GUARDRAIL_REJECTED. CLI and MCP `preflight_guardrails` resolve capabilities
 without opening a host. Runtime availability is checked separately. An enabled
 but unregistered backend, missing SciPy or unavailable native Python API raises
-DependencyMissing. No other backend is attempted. L1 reservations
-`l1_sax_jax`, `l1_femwell`, and `l1_pymeep` are disabled.
+DependencyMissing. No other backend is attempted. Workers advertise
+`l1_sax_jax` only after the pinned CPU smoke passes for the SOI 220 nm MZI
+circuit described in P2b-3. `l1_femwell` and `l1_pymeep` remain disabled.
 
 To add a plugin, declare the reviewed capability in the catalog with
 `default: false`, enable it in a coordinated deployment and call
@@ -476,4 +477,29 @@ There is no native launcher, license client or process-kill CLI in P2a-1.
   - `OPEN_SOURCE_WORKER_TOKEN` (or `PHOTONPILOT_OPEN_SOURCE_WORKER_TOKEN`, optional alongside `WORKER_TOKEN` for single-token local dev) authenticates remote/WSL2 open-source workers under scope `open_source`. Open-source credentials are rejected with `403 forbidden_scope` on user APIs, `execution_mode=lumerical`, `L2_high_fidelity_lumerical`, commercial backends (`l2_lumerical_native`), or `full`-scope worker IDs/leases. `scripts/dev.mjs` strips all `*WORKER_TOKEN*` variables from the Pi Harness environment.
   - Asset transfer between Go and workers uses opaque `asset_id` + bidirectional SHA-256 verification: Go requires a valid matching `X-Content-SHA256` header on all worker artifact uploads (`POST /worker/runs/{id}/artifacts`), verifies on-disk content SHA-256 before serving worker downloads, and Python requires an exact matching `X-Asset-Id` response header and symlink-free job directory containment before writing downloaded artifacts to disk.
   - Remote/WSL2 payloads and whitelisted text asset bodies (`.sparam`, `.json`, `.txt`, `.csv`) containing Windows drive paths (`C:\...`, `D:/...`), UNC paths (`\\...`), or commercial license markers (`LM_LICENSE_FILE`, `ANSYS_LICENSE`, `FLEXLM_LICENSE`, `lumapi`, etc.) are rejected fail-closed on Go outbound claim/download, Go inbound upload (`400 forbidden_host_path`), and Python in-memory validation prior to writing to disk; non-whitelisted/unverified binary assets are blocked from remote/open-source worker exchange.
-  - `python -m photonpilot_worker.open_source_worker` (or `scripts/start-wsl2-open-source-worker.sh`, which uses an explicit `env -i` allowlist to block all `ANSYS*`/`LUMERICAL*`/`FLEXLM*`/`*LICENSE*`/`WORKER_TOKEN` variables) provides the outbound-only WSL2/Linux idle open-source worker skeleton with real `importlib.util.find_spec` optional dependency probing (`scipy`, `sax`, `jax`, `femwell`, `meep`), zero `lumapi`/license imports, SHA-256 upstream asset verification, and safe refusal of unimplemented P2b-3/4/5 solvers.
+  - `python -m photonpilot_worker.open_source_worker` (or `scripts/start-wsl2-open-source-worker.sh`, which uses an explicit `env -i` allowlist to block all `ANSYS*`/`LUMERICAL*`/`FLEXLM*`/`*LICENSE*`/`WORKER_TOKEN` variables) provides the outbound-only WSL2/Linux open-source worker with real `importlib.util.find_spec` optional dependency probing (`scipy`, `sax`, `jax`, `femwell`, `meep`), zero `lumapi`/license imports, SHA-256 upstream asset verification, and safe refusal of unimplemented femwell and PyMeep solvers.
+
+### P2b-3 · Optional SAX/JAX CPU MZI
+
+Install `workers/lumerical[sax-jax]` in the solver interpreter. Registration requires a
+successful isolated CPU float64 SAX network and gradient smoke. Restart after changing
+dependencies. Explicit `l1_sax_jax` selects `interconnect_sax_jax` only for demo-mode
+`L1_fast_physics`, INTERCONNECT, `soi_220nm`, and the `interconnect_circuit` parameterized
+`thermo_optic_mzi_switch`. Default routing stays unchanged. Provenance is
+`open-numerical` with `needs_review`.
+
+Approval requires one splitter and at least two wavelengths. Nonzero corner
+offsets on heater power are rejected. Every SAX trial reports TE0 mode indices
+for p1 and p2 on the complete ordered grid. Go recomputes loss from raw complex
+amplitudes within each metric's band before sealing. Reflection goals use p1 to
+p1. A stale frozen contract digest fails queued jobs on restart with a
+`contract_digest_changed` event and preserves the prior approval for review.
+
+One SHA-256 pinned TE0 three-port splitter supplies S21 and S31 on the covered
+wavelength grid. The upper arm adds delta length and phase, the lower uses the
+base length, and an ideal Y combines to p2. S11 is optional for transmission
+and required for return loss. The diagnostic compares the JAX derivative of mean
+p2 power per radian with a central difference at ±1e-5 rad (absolute tolerance
+1e-9 or relative 1e-7). This checks differentiation only. Legacy L1 thermal
+estimates retain pitch, trench width, temperature, power, resistance, crosstalk
+and boundary flux fields under strict decoding.

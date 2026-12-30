@@ -413,18 +413,28 @@ def build_pairing_contract(spec, result=None, *, upstream_files=None):
         elif has_sparam:
             upstream_planes = {"p1": 0.0, "p2": 0.0, "p3": 0.0}
 
-        if explicit_outs:
-            signal_ports = [next(iter(explicit_outs))]
-        elif obs_ports is not None:
-            if "p3" in obs_ports and "p4" in obs_ports:
-                signal_ports = ["p3", "p4"]
-            elif "p2" in obs_ports:
-                signal_ports = ["p2"]
-            else:
-                signal_ports = [p for p in obs_ports if p != p_in] or list(obs_ports)
+        native = spec.get("execution_mode") == "lumerical"
+        splitter = has_sparam and len(upstream_planes) == 3
+        if native:
+            mapped = ports_for_pack(pack_id, builder, spec.get("port_mappings"))
+            if len(mapped) < 2 or mapped[0] != p_in or mapped[1] == p_in:
+                raise ValueError("Invalid ONA channel mapping")
+            default_port = mapped[1]
+            allowed = {default_port}
+            valid_outputs = (allowed,)
         else:
-            signal_ports = ["p2"] if (has_sparam or spec.get("execution_mode") == "lumerical") else ["p3", "p4"]
-        topology = "1x2_splitter_y_branch_mzi" if signal_ports == ["p2"] else "2x2_mzi_switch"
+            default_port = "p2" if splitter else "p3"
+            allowed = {"p2"} if splitter else {"p3", "p4"}
+            required = {"p2"} if splitter else {"p2", "p3", "p4"}
+            valid_outputs = (required, required | {"p1"})
+        # _observed_s_ports checks that every wavelength and trial has the same outputs.
+        if obs_ports is not None and set(obs_ports) not in valid_outputs:
+            raise ValueError("Pairing contract mismatch on MZI signal_ports")
+        targets = {g.get("port_out") or default_port for g in spec["goals_v2"]}
+        if len(targets) != 1 or not targets <= allowed:
+            raise ValueError("Invalid or conflicting MZI output ports")
+        signal_ports = list(targets)
+        topology = "1x2_splitter_y_branch_mzi" if native or splitter else "2x2_mzi_switch"
         formulas = {}
         for goal in spec["goals_v2"]:
             metric = goal["metric"]
@@ -432,10 +442,7 @@ def build_pairing_contract(spec, result=None, *, upstream_files=None):
                 raise ValueError("No raw evidence verifier for goal")
             band = goal.get("band_nm")
             scope = f" over [{band[0]}, {band[1]}] nm" if band else " over full wavelength grid"
-            if len(signal_ports) == 1:
-                formulas[metric] = f"max_wl(-10*log10(max(1e-12, |S({signal_ports[0]}, {p_in}, wl)|^2))){scope}"
-            else:
-                formulas[metric] = f"max_wl(-10*log10(max(1e-12, max(|S(p, {p_in}, wl)|^2 for p in {signal_ports})))){scope}"
+            formulas[metric] = f"max_wl(-10*log10(max(1e-12, |S({signal_ports[0]}, {p_in}, wl)|^2))){scope}"
         formulas["passivity_gate"] = "max_wl(sum(|S(p, p_in, wl)|^2)) <= 1.002"
         ref_planes = {
             "definition": "circuit_port_reference",
@@ -578,6 +585,12 @@ def _verified_values(spec, result, row, contract=None):
     elif engine == "interconnect" and spec["project_source"].get("builder_id") == "thermo_optic_mzi_switch":
         contract = contract or build_pairing_contract(spec, result)
         samples = _samples(spec, result, key, expected_port_in=contract["excitation_port"])
+        # Check the entire trial before band selection. A single dark channel is valid.
+        channels = contract["signal_ports"] if spec["execution_mode"] == "lumerical" else (
+            ("p2",) if contract["reference_planes"]["topology"] == "1x2_splitter_y_branch_mzi" else ("p3", "p4")
+        )
+        if not any(any(s["outputs"][port]) for s in samples for port in channels):
+            raise ValueError("Zero MZI transmission across the entire spectrum")
         raw = {}
         for goal in spec["goals_v2"]:
             if goal["metric"] not in ("insertion_loss_db", "IL_max_db") or goal.get("port_in", "p1") != "p1":
@@ -589,11 +602,10 @@ def _verified_values(spec, result, row, contract=None):
                     raise ValueError("Missing circuit sub-band evidence")
             else:
                 scoped = samples
-            req_out = goal.get("port_out")
-            outputs = (req_out,) if req_out else tuple(contract["signal_ports"])
-            if not outputs or any(not all(port in s["outputs"] for port in outputs) for s in scoped):
+            port, = contract["signal_ports"]
+            if (goal.get("port_out") or port) != port or any(port not in s["outputs"] for s in scoped):
                 raise ValueError("Missing circuit transmission evidence")
-            powers = [max(sum(x * x for x in s["outputs"][port]) for port in outputs) for s in scoped]
+            powers = [sum(x * x for x in s["outputs"][port]) for s in scoped]
             raw[goal["metric"]] = -10 * log10(max(1e-12, min(powers)))
     else:
         raise ValueError("No raw evidence verifier for this calibration case")

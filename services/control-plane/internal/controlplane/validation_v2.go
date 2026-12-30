@@ -149,6 +149,9 @@ func ValidateSpecV2(s Spec, b Budget) error {
 		}
 		corners[c.ID] = true
 		for k, v := range c.Offsets {
+			if s.Engine == "interconnect" && v != 0 && canonicalParam(s.DevicePack, k) == "heater_power_mw" {
+				return rejectPDK("fixed nominal heater drive cannot have corner offsets")
+			}
 			if !params[k] || !finite(v) || c.ID == "nominal" && v != 0 {
 				return fmt.Errorf("invalid corner offset")
 			}
@@ -178,10 +181,16 @@ func ValidateSpecV2(s Spec, b Budget) error {
 			return fmt.Errorf("invalid solver settings")
 		}
 	}
+	if s.SolverBackend == "l1_sax_jax" && (w.Points < 2 || len(s.UpstreamArtifacts) != 1 || s.UpstreamArtifacts[0].Role != "sparam_compact_model") {
+		return rejectPDK("SAX MZI requires one upstream splitter and at least two wavelengths")
+	}
 	ports := map[string]bool{}
 	for _, m := range s.PortMappings {
 		if !validText(m.PortID) || ports[m.PortID] || !validText(m.MonitorObject) || !validText(m.ResultDataset) || m.ModeIndex < 1 || m.ModeIndex > 128 || !member(m.Direction, "", "forward", "backward") {
 			return fmt.Errorf("invalid port mapping")
+		}
+		if s.SolverBackend == "l1_sax_jax" && m.ModeIndex != 1 {
+			return rejectPDK("SAX MZI requires TE0")
 		}
 		ports[m.PortID] = true
 	}

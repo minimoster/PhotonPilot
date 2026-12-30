@@ -53,7 +53,7 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(preflight_guardrails(dict(spec, max_cost_units=10))["status"], "ok")
 
     def test_full_matrix(self):
-        self.assertEqual(len(registry._REGISTRY), 18)
+        self.assertEqual(len(registry._REGISTRY), 19)
         for case in SUITE:
             for tier, backend in [("L0_analytic", "l0_analytic"),
                                   (L1, "l1_scipy_fvm" if case.engine == "heat" else "l1_scipy_fdms"),
@@ -66,6 +66,9 @@ class BackendTest(unittest.TestCase):
                 spec["solver_backend"] = backend
                 self.assertEqual(preflight_guardrails(spec)["backend_id"], backend)
                 for key in CATALOG["solver_backends"].keys() - {backend}:
+                    if key == "l1_sax_jax" and tier == L1 and case.name == "circuit":
+                        self.assertEqual(select(dict(spec, solver_backend=key)).backend_id, key)
+                        continue
                     bad = dict(spec, solver_backend=key)
                     self.assertEqual(preflight_guardrails(bad)["diagnostic"]["code"], "GUARDRAIL_REJECTED")
                     with self.assertRaisesRegex(ValueError, "GUARDRAIL_REJECTED"):

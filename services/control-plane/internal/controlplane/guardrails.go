@@ -11,6 +11,8 @@ import (
 )
 
 type backendCapability struct {
+	DevicePack       string   `json:"device_pack"`
+	BuilderID        string   `json:"builder_id"`
 	UploadedOnly     []string `json:"uploaded_only_stacks"`
 	Tier, Provenance string
 	Engines, Stacks  []string
@@ -211,7 +213,9 @@ func resolveBackend(s Spec) (BackendID, error) {
 	tier := effectiveTier(s)
 	var found BackendID
 	for id, cap := range pdk.Backends {
-		if (slices.Contains(cap.UploadedOnly, stack) && (s.ProjectSource == nil || s.ProjectSource.Mode != "uploaded_asset")) ||
+		if (cap.DevicePack != "" && (s.DevicePack != cap.DevicePack || s.ProjectSource == nil ||
+			s.ProjectSource.BuilderID != cap.BuilderID || s.ProjectSource.Mode != "parameterized_builder" || s.ProjectSource.StackID == "")) ||
+			(slices.Contains(cap.UploadedOnly, stack) && (s.ProjectSource == nil || s.ProjectSource.Mode != "uploaded_asset")) ||
 			!cap.Enabled || cap.Tier != tier || !slices.Contains(cap.Engines, s.Engine) || !slices.Contains(cap.Stacks, stack) ||
 			(s.SolverBackend == "" && !cap.Default) || (s.SolverBackend != "" && s.SolverBackend != id) {
 			continue

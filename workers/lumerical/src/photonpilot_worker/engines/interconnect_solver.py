@@ -241,6 +241,14 @@ def validate_circuit_sparam(spec: dict[str, Any], sparam_model: dict[str, Any]) 
     if pack_id == "interconnect_circuit" and builder_id == "thermo_optic_mzi_switch":
         if len(ports) == 3 and ports != ["p1", "p2", "p3"]:
             raise ValueError(f"1x2 MZI splitter .sparam requires canonical ports ['p1', 'p2', 'p3'], got {ports}")
+        if len(ports) > 3:
+            required = {"p1", "p2", "p3"}
+            if spec.get("execution_mode") != "lumerical":
+                required.add("p4")
+            if len(ports) != 4 or len(set(ports)) != 4 or ports[0] != "p1" or not required.issubset(ports):
+                raise ValueError("Invalid four-port MZI coupler ports")
+            if any((branch, "p1") not in by_pair for branch in ("p2", "p3")):
+                raise ValueError("Missing named MZI transmission blocks")
         # INTERCONNECT ONA extracts fundamental TE0 (mode 1) only; reject non-mode-1 / non-TE0 upstream models.
         for pname, midx in (sparam_model.get("mode_indices") or {}).items():
             if midx != 1:
@@ -323,6 +331,7 @@ def _evaluate_circuit_trial(
 ) -> dict[str, Any]:
     """Frequency-domain complex S-matrix / transfer-matrix circuit solve for Pack E & MZI."""
     pack_id = spec["device_pack"]
+    is_sax = spec.get("solver_backend") == "l1_sax_jax"
     pack = get_pack(pack_id)
     src = spec["project_source"]
     builder_id = src.get("builder_id")
@@ -565,6 +574,7 @@ def _evaluate_circuit_trial(
             p2_list: list[float] = []
             refl_list: list[float] = []
             has_refl = ("p1", "p1") in sparam_model["by_pair"]
+            arms = []
             for wl in wavelengths_nm:
                 neff_w, _ = _waveguide_dispersion(wl, stack, width_nm, use_l1=use_l1)
                 neff_nom, _ = _waveguide_dispersion(wl, stack, nom_w, use_l1=use_l1)
@@ -573,10 +583,20 @@ def _evaluate_circuit_trial(
                 dphi_corner = 2.0 * math.pi * (neff_w - neff_nom) * arm_l / (wl * 1e-3)
                 a1 = 10.0 ** (-(loss_db_cm * (arm_l + delta_l) * 1e-4) / 20.0)
                 a2 = 10.0 ** (-(loss_db_cm * arm_l * 1e-4) / 20.0)
-                e1 = a1 * cmath.exp(1j * (beta * (arm_l + delta_l) + dphi_th + dphi_corner))
+                e1 = a1 * cmath.exp(1j * (beta * (arm_l + delta_l) + dphi_corner))
                 e2 = a2 * cmath.exp(1j * (beta * arm_l))
-                # Ideal 1x2 Y-branch combiner (S12 = S13 = 1/sqrt(2)), matching Lumerical Waveguide Y Branch.
-                s21 = (t_c * e1 + k_c * e2) / math.sqrt(2.0)
+                arms.append((t_c, k_c, e1, e2, r_bus))
+
+            if is_sax:
+                from .sax_jax_solver import solve_mzi
+                t, k, upper, lower, _ = zip(*arms)
+                fields, grad, fd = solve_mzi(t, k, upper, lower, dphi_th)
+                extra_diag.append(f"Mean p2 power derivative / rad: JAX={grad:.12g}, central={fd:.12g}, "
+                                  f"h=1e-5 rad, abs_error={abs(grad - fd):.3g}")
+            else:
+                fields = [(t * u * cmath.exp(1j * dphi_th) + k * l) / math.sqrt(2.0)
+                          for t, k, u, l, _ in arms]
+            for wl, s21, (_, _, _, _, r_bus) in zip(wavelengths_nm, fields, arms, strict=True):
                 outputs = {"p2": s21}
                 if r_bus is not None:
                     outputs["p1"] = r_bus
@@ -611,12 +631,15 @@ def _evaluate_circuit_trial(
             if has_refl and refl_list:
                 circuit_metrics["return_loss_min_db"] = round(min(-10.0 * math.log10(r) for r in refl_list), 6)
         else:
+            if sparam_model is not None and pack_id == "interconnect_circuit" and builder_id == "thermo_optic_mzi_switch":
+                # The directional coupler exports named through (p2) and cross (p3) blocks.
+                # Canonicalize the local lookup only, preserving the original asset metadata.
+                sparam_model = dict(sparam_model, ports=["p1", "p2", "p3", "p4"])
             p3_list: list[float] = []
             p4_list: list[float] = []
             er_list: list[float] = []
             il_list: list[float] = []
             refl_list = []
-            phases: list[float] = []
             has_refl = True
             for wl in wavelengths_nm:
                 neff_w, _ = _waveguide_dispersion(wl, stack, width_nm, use_l1=use_l1)
@@ -658,10 +681,9 @@ def _evaluate_circuit_trial(
                 p3_list.append(p3)
                 p4_list.append(p4)
                 er_list.append(abs(10.0 * math.log10(p3 / p4)))
-                il_list.append(-10.0 * math.log10(max(p3, p4)))
+                il_list.append(-10.0 * math.log10(p3))
                 if r_bus is not None:
                     refl_list.append(max(1e-12, norm["p1"][0] ** 2 + norm["p1"][1] ** 2))
-                phases.append(cmath.phase(s31 if p3 >= p4 else s41))
 
             fsr_nm = (
                 (wl_mid * wl_mid * 1e-3) / max(ng_mid * abs(delta_l), 1e-6)
@@ -691,9 +713,11 @@ def _evaluate_circuit_trial(
     return {
         "ports": ports,
         "s_by_wl": s_by_wl,
-        "mode_table": [{"mode_index": 1, "neff": round(neff_mid, 6), "overlap": 0.99}],
+        "mode_table": [] if is_sax else [{"mode_index": 1, "neff": round(neff_mid, 6), "overlap": 0.99}],
         "circuit_metrics": circuit_metrics,
-        "solver_telemetry": {"status": "converged", "residual": 1e-8, "diverged": False},
+        "solver_telemetry": ({"status": "not_converged", "diverged": False}
+                             if is_sax
+                             else {"status": "converged", "residual": 1e-8, "diverged": False}),
         "extra_diagnosis": extra_diag,
     }
 
@@ -903,6 +927,7 @@ def _extract_native_interconnect(
 _CIRCUIT_METRIC_ALIASES = {
     "il_db": "insertion_loss_db",
     "il_max_db": "IL_max_db",
+    "ER_db": "extinction_ratio_db",
     "er_db": "extinction_ratio_db",
     "er_min_db": "ER_min_db",
     "return_loss_db": "return_loss_min_db",
@@ -944,6 +969,12 @@ class InterconnectSolverAdapter(RegisteredAdapter):
         sparam_model = load_validated_sparam(sparam_entry["path"], wls) if sparam_entry is not None else None
         if sparam_model is not None:
             validate_circuit_sparam(spec, sparam_model)
+        if self.backend_id == "l1_sax_jax":
+            if (len(upstream) != 1 or not sparam_model or sparam_model["ports"] != ["p1", "p2", "p3"]
+                    or not spec["upstream_artifacts"][0].get("sha256")):
+                raise ValueError("GUARDRAIL_REJECTED: SAX requires one three-port splitter .sparam")
+            if not all(math.isfinite(wl) and wl > 0 for wl in wls) or any(a >= b for a, b in zip(wls, wls[1:])):
+                raise ValueError("Invalid SAX wavelength grid")
         tmap_entry = next((u for u in upstream if u["role"] == "temperature_map"), None)
         thermal_meta = read_thermal_mat(tmap_entry["path"])["metadata"] if tmap_entry is not None else None
 
@@ -978,6 +1009,9 @@ class InterconnectSolverAdapter(RegisteredAdapter):
                 trial_outputs.append((cid, kid, data))
             solver_adapter = "interconnect_l1_network" if use_l1 else "interconnect_analytic_demo"
             assumptions = (_L1_ASSUMPTIONS if use_l1 else _DEMO_ASSUMPTIONS) + extra_assumptions
+            if self.backend_id == "l1_sax_jax":
+                solver_adapter = "interconnect_sax_jax"
+                assumptions.append("SAX CPU float64 forward MZI, ideal Y combiner, fixed nominal drive.")
             return trial_outputs, solver_adapter, assumptions
 
         def native():
@@ -1040,7 +1074,9 @@ class InterconnectSolverAdapter(RegisteredAdapter):
         summary_metrics: dict[str, float] = {}
 
         for cid, kid, data in trial_outputs:
-            metrics_map = dict(data["circuit_metrics"])
+            # Scoped goals overwrite output keys, never the source for full-spectrum aliases.
+            full_spectrum = data["circuit_metrics"]
+            metrics_map = dict(full_spectrum)
             nom = nominal_by_cid.get(cid)
             if nom is not None:
                 metrics_map["ER_change_max_db"] = round(
@@ -1071,6 +1107,12 @@ class InterconnectSolverAdapter(RegisteredAdapter):
                 if req_in and req_in != p_in:
                     raise ValueError(f"Goal '{g['id']}' requires unobserved input port '{req_in}' (observed '{p_in}')")
 
+                if self.backend_id == "l1_sax_jax":
+                    expected_port = "p1" if canonical == "return_loss_min_db" else "p2"
+                    if req_out and req_out != expected_port:
+                        raise ValueError(f"SAX MZI {m_key} requires p1 to {expected_port}")
+                    if canonical == "return_loss_min_db":
+                        req_out = "p1"
                 if req_out or band is not None:
                     if not s_by_wl_trial:
                         raise ValueError(f"Goal '{g['id']}' requires scoped S-parameter evidence not produced by engine 'interconnect'")
@@ -1088,21 +1130,22 @@ class InterconnectSolverAdapter(RegisteredAdapter):
                         if any(req_out not in out for _, out in scoped_samples):
                             raise ValueError(f"Goal '{g['id']}' requires unobserved output port '{req_out}'")
                         target_ports = (req_out,)
+                    elif spec["execution_mode"] == "demo" and src.get("builder_id") == "thermo_optic_mzi_switch":
+                        target_ports = ("p2",) if sparam_model and len(sparam_model["ports"]) == 3 else ("p3",)
                     else:
                         obs_ports = list(scoped_samples[0][1].keys())
                         if len(obs_ports) == 1:
                             target_ports = (obs_ports[0],)
-                        elif (
-                            src.get("builder_id") == "thermo_optic_mzi_switch"
-                            and all("p3" in out and "p4" in out for _, out in scoped_samples)
-                        ):
-                            target_ports = ("p3", "p4")
                         elif len(ports) >= 2 and all(ports[1] in out for _, out in scoped_samples):
                             target_ports = (ports[1],)
                         else:
                             raise ValueError(f"Goal '{g['id']}' requires explicit port_out for multi-channel INTERCONNECT evidence")
 
-                    if canonical in ("insertion_loss_db", "IL_max_db"):
+                    if canonical == "return_loss_min_db" and self.backend_id == "l1_sax_jax":
+                        peak = max(out["p1"][0] ** 2 + out["p1"][1] ** 2 for _, out in scoped_samples)
+                        val = round(-10.0 * math.log10(max(1e-12, peak)), 6)
+                        metrics_map[m_key] = val
+                    elif canonical in ("insertion_loss_db", "IL_max_db"):
                         scoped_pows = [
                             max(
                                 1e-12,
@@ -1129,8 +1172,8 @@ class InterconnectSolverAdapter(RegisteredAdapter):
                 else:
                     if m_key not in metrics_map:
                         alias = _CIRCUIT_METRIC_ALIASES.get(m_key)
-                        if alias and alias in metrics_map:
-                            metrics_map[m_key] = metrics_map[alias]
+                        if alias and alias in full_spectrum:
+                            metrics_map[m_key] = full_spectrum[alias]
                         else:
                             raise ValueError(f"Metric '{m_key}' required by goal '{g['id']}' was not produced by engine 'interconnect'")
                     val = float(metrics_map[m_key])
@@ -1159,6 +1202,7 @@ class InterconnectSolverAdapter(RegisteredAdapter):
                     "corner_id": kid,
                     "wavelength_nm": float(wl),
                     "port_in": p_in,
+                    **({"mode_indices": {"p1": 1, "p2": 1}} if self.backend_id == "l1_sax_jax" else {}),
                     "outputs": outputs,
                 })
             if kid == "nominal":

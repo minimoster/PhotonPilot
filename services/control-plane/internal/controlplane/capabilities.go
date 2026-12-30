@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -46,8 +47,8 @@ var (
 	// SemVer 2.0 pattern: major.minor.patch[-prerelease][+build], optional leading v.
 	workerVersionPattern = regexp.MustCompile(`^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$`)
 	winDrivePathPattern  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])[a-z]:[\\/]`)
-	winUNCPathPattern    = regexp.MustCompile(`(?:^|[\s"'=(\[,;])\\\\(?:[A-Za-z0-9_.-]+\\|[?.]\\)`)
-	licenseLeakPattern   = regexp.MustCompile(`(?i)\b(?:lm_license_file|ansyslmd_license_file|ansysli_servers|ansys_license|lumerical_python_path|lumerical_mapping_file|flexlm_license|lumapi)\b`)
+	winUNCPathPattern    = regexp.MustCompile(`\\\\(?:[A-Za-z0-9_.-]+\\|[?.]\\)`)
+	licenseLeakPattern   = regexp.MustCompile(`(?i)\b(?:lm_license_file|ansyslmd_license_file|ansysli_servers|ansys_license(?:_file)?|lumerical_python_path|lumerical_mapping_file|flexlm_license(?:_file)?|lumapi)\b`)
 
 	remoteAllowedTextKinds = map[string]bool{
 		"sparam": true,
@@ -302,6 +303,12 @@ func expectedV2SolverAdapter(frozen FrozenCapabilities) (string, bool) {
 			return "", false
 		}
 		return frozen.Engine + "_analytic_demo", true
+	case "l1_sax_jax":
+		if frozen.ExecutionMode != "demo" || frozen.FidelityTier != "L1_fast_physics" || frozen.Engine != "interconnect" ||
+			frozen.StackID != "soi_220nm" || frozen.DevicePack != "interconnect_circuit" {
+			return "", false
+		}
+		return "interconnect_sax_jax", true
 	case "l1_scipy_fdms":
 		if frozen.ExecutionMode != "demo" || frozen.FidelityTier != "L1_fast_physics" {
 			return "", false
@@ -489,6 +496,61 @@ func (a *API) verifyAssetOnDisk(asset Asset, remoteCheck bool) error {
 	}
 	if !constantEqual(hex.EncodeToString(h.Sum(nil)), asset.SHA256) {
 		return fmt.Errorf("asset digest mismatch on disk")
+	}
+	return nil
+}
+
+// Bind the offline MZI before examining any worker-supplied samples.
+func (a *API) bindMZICoupler(state *State, project string, spec *Spec) error {
+	if spec.Engine != "interconnect" || spec.ExecutionMode != "demo" || spec.SolverBackend == "l1_sax_jax" || spec.ProjectSource == nil || spec.ProjectSource.BuilderID != "thermo_optic_mzi_switch" {
+		return nil
+	}
+	found := false
+	for _, ref := range spec.UpstreamArtifacts {
+		if ref.Role != "sparam_compact_model" {
+			continue
+		}
+		asset, ok := state.Assets[ref.AssetID]
+		if found || !ok || asset.ID != ref.AssetID || asset.ProjectID != project || asset.Kind != artifactKinds[ref.Role] || !constantEqual(asset.SHA256, ref.SHA256) {
+			return fmt.Errorf("invalid MZI coupler binding")
+		}
+		found = true
+		f, _, err := a.openAssetFile(asset.ID)
+		if err != nil {
+			return fmt.Errorf("unavailable MZI coupler")
+		}
+		defer f.Close()
+		h := sha256.New()
+		scanner := bufio.NewScanner(io.TeeReader(f, h))
+		var ports []string
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if !strings.HasPrefix(line, "#") {
+				continue
+			}
+			key, value, ok := strings.Cut(line[1:], ":")
+			if !ok || strings.TrimSpace(key) != "ports" {
+				continue
+			}
+			if ports != nil {
+				return fmt.Errorf("duplicate MZI ports")
+			}
+			ports = strings.Split(value, ",")
+			for i, p := range ports {
+				ports[i] = strings.TrimSpace(p)
+			}
+		}
+		if scanner.Err() != nil || !constantEqual(hex.EncodeToString(h.Sum(nil)), ref.SHA256) {
+			return fmt.Errorf("invalid MZI coupler digest")
+		}
+		// Export order follows the approved monitor mapping. Compare named ports.
+		if len(ports) == 4 && ports[0] == "p1" {
+			slices.Sort(ports[1:])
+		}
+		spec.fourPortCoupler = slices.Equal(ports, []string{"p1", "p2", "p3", "p4"})
+		if !spec.fourPortCoupler && !slices.Equal(ports, []string{"p1", "p2", "p3"}) {
+			return fmt.Errorf("invalid MZI coupler ports")
+		}
 	}
 	return nil
 }

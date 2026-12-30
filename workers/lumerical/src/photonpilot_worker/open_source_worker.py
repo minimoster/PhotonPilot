@@ -1,4 +1,4 @@
-"""WSL2 / Linux idle open-source worker skeleton (P2b-2).
+"""WSL2 / Linux open-source worker.
 
 Outbound-only connection to the Go control plane using an independent open-source
 worker token. Never listens on inbound sockets, never imports lumapi or commercial
@@ -18,12 +18,13 @@ import signal
 import socket
 import sys
 import time
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__
-from .guardrails import ALL_PACKS, CATALOG, contract_digest, diagnosis
-from .worker import CONTROL_ERRORS, Client, InvalidResponse, _ensure_safe_dir_within, detect_runtime_kind
+from .guardrails import ALL_PACKS, CATALOG, backend_key, contract_digest, diagnosis
+from .worker import Worker, sax_missing, CONTROL_ERRORS, Client, InvalidResponse, _ensure_safe_dir_within, detect_runtime_kind
 
 # Optional open-source backend dependencies probed via importlib.util.find_spec.
 OPEN_SOURCE_BACKEND_MODULES: dict[str, tuple[str, ...]] = {
@@ -34,15 +35,13 @@ OPEN_SOURCE_BACKEND_MODULES: dict[str, tuple[str, ...]] = {
     "l1_pymeep": ("meep",),
 }
 
-# P2b-2 ships an idle open-source scheduling & lease skeleton only;
-# SAX (P2b-3), femwell (P2b-4), and PyMeep (P2b-5) physical solvers are deferred.
-IMPLEMENTED_OPEN_SOURCE_BACKENDS: tuple[str, ...] = ()
+IMPLEMENTED_OPEN_SOURCE_BACKENDS: tuple[str, ...] = ("l1_sax_jax",)
 
-_WIN_DRIVE_RE = re.compile(r"(?i)(?:^|[^a-z0-9_])[a-z]:[\\/]")
-_WIN_UNC_RE = re.compile(r"""(?:^|[\s"'=(\[,;])\\\\(?:[A-Za-z0-9_.-]+\\|[?.]\\)""")
+_WIN_DRIVE_RE = re.compile(r"(?ai)(?:^|[^a-z0-9_])[a-z]:[\\/]")
+_WIN_UNC_RE = re.compile(r"""\\\\(?:[A-Za-z0-9_.-]+\\|[?.]\\)""")
 _LICENSE_LEAK_RE = re.compile(
-    r"(?i)\b(?:lm_license_file|ansyslmd_license_file|ansysli_servers|ansys_license|"
-    r"lumerical_python_path|lumerical_mapping_file|flexlm_license|lumapi)\b"
+    r"(?ai)\b(?:lm_license_file|ansyslmd_license_file|ansysli_servers|ansys_license(?:_file)?|"
+    r"lumerical_python_path|lumerical_mapping_file|flexlm_license(?:_file)?|lumapi)\b"
 )
 ALLOWED_REMOTE_TEXT_SUFFIXES = frozenset({".sparam", ".json", ".txt", ".csv"})
 
@@ -102,7 +101,7 @@ def probe_open_source_capabilities(
 ) -> dict[str, Any]:
     """Probe real optional Python packages and emit exact open-source capabilities.
 
-    Backends with missing dependencies, disabled catalog entries, unimplemented P2b-3/4/5
+    Backends with missing dependencies, disabled catalog entries, unimplemented
     solvers, or commercial provenance are never advertised as ready.
     """
     detected_kind, detected_platform = detect_runtime_kind()
@@ -114,6 +113,7 @@ def probe_open_source_capabilities(
     engines: set[str] = set()
     tiers: set[str] = set()
     stacks: set[str] = set()
+    packs: set[str] = set()
 
     implemented_set = set(implemented_backends)
     for backend_id, modules in OPEN_SOURCE_BACKEND_MODULES.items():
@@ -121,6 +121,8 @@ def probe_open_source_capabilities(
         if not cap or cap.get("provenance") == "lumerical" or cap.get("tier") == "L2_high_fidelity_lumerical":
             continue
         missing = [mod for mod in modules if not _module_available(mod, find_spec_fn)]
+        if not missing and backend_id == "l1_sax_jax" and backend_id in implemented_set:
+            missing = sax_missing(sys.executable)
         if missing:
             missing_dependencies[backend_id] = missing
             continue
@@ -129,13 +131,14 @@ def probe_open_source_capabilities(
             engines.update(cap.get("engines", ()))
             tiers.add(cap["tier"])
             stacks.update(cap.get("stacks", ()))
+            packs.update([cap["device_pack"]] if "device_pack" in cap else ALL_PACKS)
 
     return {
         "engines": sorted(engines),
         "backends": sorted(ready_backends),
         "tiers": sorted(tiers),
         "stacks": sorted(stacks),
-        "packs": list(ALL_PACKS) if ready_backends else [],
+        "packs": sorted(packs),
         "worker_version": __version__,
         "contract_digest": contract_digest(),
         "max_concurrency": max_concurrency,
@@ -147,7 +150,7 @@ def probe_open_source_capabilities(
 
 
 class OpenSourceWorker:
-    """Outbound-only WSL2/Linux open-source worker skeleton with SHA-256 asset checks."""
+    """Outbound-only WSL2/Linux open-source worker with SHA-256 asset checks."""
 
     def __init__(
         self,
@@ -182,14 +185,21 @@ class OpenSourceWorker:
         self.platform_name = platform_name
         self.work_root = Path(raw_root).resolve()
         self.work_root.mkdir(parents=True, exist_ok=True)
+        self._caps = None
+        self.runner = None
         self.stopping = False
         self.active_jobs = 0
 
     def stop(self, *_):
         self.stopping = True
+        if self.runner:
+            self.runner.stop()
 
     def capabilities(self) -> dict[str, Any]:
-        return probe_open_source_capabilities(
+        # Match the full worker: smoke once per process, never during a live lease.
+        if self._caps is not None:
+            return {**self._caps, "active_jobs": self.active_jobs}
+        self._caps = probe_open_source_capabilities(
             implemented_backends=self.implemented_backends,
             find_spec_fn=self.find_spec_fn,
             max_concurrency=self.max_concurrency,
@@ -197,6 +207,7 @@ class OpenSourceWorker:
             runtime_kind=self.runtime_kind,
             platform_name=self.platform_name,
         )
+        return dict(self._caps)
 
     def register(self) -> dict[str, Any]:
         caps = self.capabilities()
@@ -331,27 +342,42 @@ class OpenSourceWorker:
             backend_id = str(frozen.get("backend_id") or (run.get("spec") or {}).get("solver_backend") or "")
             if backend_id == "l2_lumerical_native":
                 raise ValueError("Open-source worker refuses commercial backend l2_lumerical_native")
-            self.fetch_upstream_artifacts(run, lease_token, lease_id, work_dir)
+            manifest = self.fetch_upstream_artifacts(run, lease_token, lease_id, work_dir)
             caps = self.capabilities()
-            if not backend_id or backend_id not in caps["backends"]:
+            if backend_id != "l1_sax_jax" or backend_id not in caps["backends"]:
                 msg = (
-                    f"Unsupported open-source solver backend '{backend_id or 'unspecified'}' in P2b-2 idle worker "
+                    f"Unsupported open-source solver backend '{backend_id or 'unspecified'}' "
                     f"(no silent downgrade permitted)"
                 )
                 diag = diagnosis("GUARDRAIL_REJECTED", msg)["diagnostic"]
                 self.client.post(endpoint + "/fail", {**credentials, "error": msg, "diagnostic": diag})
                 return
-            msg = f"Open-source P2b-2 skeleton does not execute physical solver '{backend_id}' yet"
-            diag = diagnosis("GUARDRAIL_REJECTED", msg)["diagnostic"]
-            self.client.post(endpoint + "/fail", {**credentials, "error": msg, "diagnostic": diag})
+            spec = run["spec"]
+            expected = dict(execution_mode="demo", engine="interconnect", fidelity_tier="L1_fast_physics",
+                            device_pack="interconnect_circuit")
+            if (spec.get("version") != "2.0" or spec.get("solver_backend") != backend_id
+                    or any(spec.get(k) != v for k, v in expected.items())
+                    or any(frozen.get(k) != v for k, v in dict(expected, backend_id=backend_id,
+                           stack_id="soi_220nm", contract_digest=contract_digest()).items())
+                    or len(manifest) != 1 or manifest[0]["role"] != "sparam_compact_model"
+                    or not spec["upstream_artifacts"][0].get("sha256")):
+                raise ValueError("SAX job does not match frozen capabilities or pinned splitter")
+            backend_key(spec)
+            # Never write job files through pre-existing lease-directory links.
+            with TemporaryDirectory(dir=work_dir) as isolated:
+                self.runner = Worker(self.client, self.id, "demo", Path(isolated))
+                self.runner.run_job(run, lease_token, lease_id, verified_manifest=manifest)
         except Exception as exc:
             try:
+                if contains_forbidden_host_content(str(exc)):
+                    exc = ValueError("Rejected unsafe open-source payload")
                 diag = diagnosis("GUARDRAIL_REJECTED", str(exc)[:300])["diagnostic"]
                 self.client.post(endpoint + "/fail", {**credentials, "error": str(exc)[:1500], "diagnostic": diag})
             except CONTROL_ERRORS:
                 pass
             raise
         finally:
+            self.runner = None
             self.active_jobs = max(0, self.active_jobs - 1)
 
     def serve(self, once: bool = False, *, poll_interval: float = 1.0, heartbeat_interval: float = 10.0) -> None:
@@ -369,7 +395,14 @@ class OpenSourceWorker:
                     last_heartbeat = now
                 claim = self.claim_once()
                 if claim["run"] is not None:
-                    self.handle_job(claim["run"], claim.get("lease_token", ""), claim.get("lease_id", ""))
+                    try:
+                        self.handle_job(claim["run"], claim.get("lease_token", ""), claim.get("lease_id", ""))
+                    except Exception as exc:
+                        # handle_job already reports failures with the original lease.
+                        # Never retry the job or echo untrusted payloads here.
+                        if once:
+                            raise
+                        print(f"Open-source job stopped: {type(exc).__name__}", file=sys.stderr, flush=True)
                     if once:
                         return
                 elif once:
@@ -423,7 +456,7 @@ def main(argv: list[str] | None = None) -> int:
     worker = OpenSourceWorker(client, worker_id, work_dir, max_concurrency=max_conc, runtime_kind=runtime_kind)
     signal.signal(signal.SIGINT, worker.stop)
     signal.signal(signal.SIGTERM, worker.stop)
-    print(f"PhotonPilot WSL2/Linux idle open-source worker id={worker_id} url={control_url}", flush=True)
+    print(f"PhotonPilot WSL2/Linux open-source worker id={worker_id} url={control_url}", flush=True)
     worker.serve(once=args.once)
     return 0
 
