@@ -164,14 +164,16 @@ def _validate_sax_spectra(spec, result):
         metrics = row["metrics_map"]
         if not losses.intersection(metrics):
             raise ValueError("Missing SAX insertion loss")
+        transmission = [sum(x*x for x in s["outputs"]["p2"]) for s in samples]
+        if not any(transmission):
+            raise ValueError("Zero SAX transmission spectrum")
         for name in losses.intersection(metrics):
             goal = goals.get(name, {})
             if goal.get("port_in", "p1") != "p1" or goal.get("port_out", "p2") != "p2":
                 raise ValueError("Invalid SAX transmission ports")
             lo, hi = goal.get("band_nm") or (grid[0], grid[-1])
-            powers = [sum(x*x for x in s["outputs"]["p2"]) for s in samples
-                      if lo - 1e-9 <= s["wavelength_nm"] <= hi + 1e-9]
-            if not powers or max(powers) == 0 or abs(metrics[name] + 10*math.log10(max(1e-12, min(powers)))) > 5.01e-7:
+            powers = [power for wl, power in zip(grid, transmission) if lo - 1e-9 <= wl <= hi + 1e-9]
+            if not powers or abs(metrics[name] + 10*math.log10(max(1e-12, min(powers)))) > 5.01e-7:
                 raise ValueError("SAX insertion loss inconsistent with raw spectrum")
 
 

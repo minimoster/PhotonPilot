@@ -145,6 +145,35 @@ class MZI(unittest.TestCase):
                         self.assertAlmostEqual(row["metrics_map"][alias], expected, places=5)
                         self.assertFalse(row["goal_verdicts"][alias])
 
+    def test_dark_band_with_transmission_outside(self):
+        write_sparam(self.sp, [
+            dict(candidate_id="baseline", corner_id="nominal", port_in="p1", wavelength_nm=wl,
+                 outputs={"p2": [a, 0.], "p3": [a, 0.]})
+            for wl, a in ((1545., .68), (1547., 0.), (1547.5, 0.), (1550., 0.),
+                          (1551., 0.), (1552.5, .68), (1555., .68))
+        ], ports=["p1", "p2", "p3"])
+        self.pin()
+        goal = self.spec["goals_v2"][0]
+        goal.update(port_in="p1", port_out="p2", band_nm=[1547., 1551.])
+        result = select(self.spec).run(self.spec, upstream_files={"splitter": self.sp})
+        validate_result_v2(result, self.spec)
+        row = result["candidate_results"][0]
+        self.assertEqual(row["metrics_map"]["insertion_loss_db"], 120.)
+        self.assertFalse(row["numeric_passes"])
+        for sample in result["s_matrix"][1:3]:
+            self.assertEqual(sample["outputs"]["p2"], [0., 0.])
+        for mutation in ("empty", "forged", "dark"):
+            spec, bad = deepcopy(self.spec), deepcopy(result)
+            if mutation == "empty":
+                spec["goals_v2"][0]["band_nm"] = [1548., 1549.]
+            elif mutation == "forged":
+                bad["candidate_results"][0]["metrics_map"]["insertion_loss_db"] = 119.
+            else:
+                for sample in bad["s_matrix"]:
+                    sample["outputs"]["p2"] = [0., 0.]
+            with self.assertRaises(ValueError):
+                validate_result_v2(bad, spec)
+
     def test_raw_evidence_required(self):
         result = self.solve()["result"]
         for kind in ("empty", "single", "zero", "mode", "metric"):

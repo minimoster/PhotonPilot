@@ -158,3 +158,85 @@ func TestRemoteSharedBodyCorpus(t *testing.T) {
 		}
 	}
 }
+
+func TestOfflineSplitterMappingOrder(t *testing.T) {
+	s, r := saxPlan(), saxEvidence()
+	s.SolverBackend = "l1_scipy_fdms"
+	r.BackendID = s.SolverBackend
+	r.SolverAdapter = "interconnect_l1_network"
+	for _, order := range [][]string{{"p1", "p2", "p3"}, {"p1", "p3", "p2"}} {
+		s.PortMappings = nil
+		for _, port := range order {
+			s.PortMappings = append(s.PortMappings, PortMapping{PortID: port, ModeIndex: 1})
+		}
+		if err := ValidateResultV2(r, s); err != nil {
+			t.Errorf("%v: %v", order, err)
+		}
+	}
+	for _, x := range r.SMatrix {
+		x.Outputs["p3"] = x.Outputs["p2"]
+		delete(x.Outputs, "p2")
+	}
+	if ValidateResultV2(r, s) == nil {
+		t.Fatal("accepted p3 instead of p2")
+	}
+}
+
+func TestSaxDarkBand(t *testing.T) {
+	s, r := saxPlan(), saxEvidence()
+	row := r.CandidateResults[0]
+	row.MetricsMap["insertion_loss_db"] = 120
+	row.MetricsMap["IL_max_db"] = 120
+	row.GoalVerdicts["loss"] = false
+	r.CandidateResults[0].NumericPasses = false
+	for _, x := range r.SMatrix[1:] {
+		x.Outputs["p2"][1] = 0
+	}
+	if err := ValidateResultV2(r, s); err != nil {
+		t.Fatal(err)
+	}
+	row.MetricsMap["insertion_loss_db"] = 119
+	if ValidateResultV2(r, s) == nil {
+		t.Fatal("accepted forged loss")
+	}
+	row.MetricsMap["insertion_loss_db"] = 120
+	s.GoalsV2[0].BandNM = []float64{1551, 1552}
+	if ValidateResultV2(r, s) == nil {
+		t.Fatal("accepted empty band")
+	}
+	s.GoalsV2[0].BandNM = []float64{1550, 1600}
+	r.SMatrix[0].Outputs["p2"][1] = 0
+	if ValidateResultV2(r, s) == nil {
+		t.Fatal("accepted entirely dark spectrum")
+	}
+}
+
+func TestThermalTrenchPresence(t *testing.T) {
+	for _, raw := range []string{`{}`, `{"trench_width_um":0}`, `{"trench_width_um":0.5}`, `{"unknown":0}`} {
+		var estimate ThermalEstimate
+		dec := json.NewDecoder(strings.NewReader(raw))
+		dec.DisallowUnknownFields()
+		err := dec.Decode(&estimate)
+		if strings.Contains(raw, "unknown") {
+			if err == nil {
+				t.Fatal("accepted unknown field")
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := json.Marshal(estimate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got, want map[string]float64
+		json.Unmarshal(b, &got)
+		json.Unmarshal([]byte(raw), &want)
+		a, ok := got["trench_width_um"]
+		v, present := want["trench_width_um"]
+		if ok != present || a != v {
+			t.Errorf("%s became %s", raw, b)
+		}
+	}
+}
