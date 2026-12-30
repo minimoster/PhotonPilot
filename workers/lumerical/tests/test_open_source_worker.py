@@ -82,10 +82,13 @@ class OpenSourceCapabilityAndDigestTests(unittest.TestCase):
         self.assertNotIn("l2_lumerical_native", caps["backends"])
         self.assertNotIn("l2_lumerical_native", caps["missing_dependencies"])
 
-        # Even if sax/jax/femwell/meep were installed, P2b-2 idle skeleton never advertises them ready.
+        # Module discovery alone cannot prove CPU initialization.
+        probe = patch("photonpilot_worker.open_source_worker.sax_missing", return_value=["sax", "jax"])
+        probe.start()
+        self.addCleanup(probe.stop)
         caps_all_present = probe_open_source_capabilities(find_spec_fn=lambda _: object())
         self.assertEqual(caps_all_present["backends"], [])
-        self.assertEqual(caps_all_present["missing_dependencies"], {})
+        self.assertEqual(caps_all_present["missing_dependencies"], {"l1_sax_jax": ["sax", "jax"]})
 
         # When an enabled open-source backend is implemented AND deps exist, it is advertised;
         # missing scipy removes it cleanly without falling back.

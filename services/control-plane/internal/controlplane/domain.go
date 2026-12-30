@@ -216,10 +216,20 @@ type ModeEvidence struct {
 	TE1Overlap float64  `json:"te1_overlap"`
 }
 type ThermalEstimate struct {
-	ThermalResidual float64 `json:"thermal_residual,omitempty"`
-	Width           float64 `json:"width_um"`
-	PPi             float64 `json:"p_pi_mw"`
-	Crosstalk       float64 `json:"relative_thermal_crosstalk"`
+	TrenchWidth       float64 `json:"trench_width_um,omitempty"`
+	CrosstalkRatio    float64 `json:"crosstalk_ratio,omitempty"`
+	DeltaTCore        float64 `json:"delta_t_core_k,omitempty"`
+	DeltaTAdjacent    float64 `json:"delta_t_adjacent_k,omitempty"`
+	MaxTHeater        float64 `json:"max_t_heater_k,omitempty"`
+	MinT              float64 `json:"min_t_k,omitempty"`
+	ThermalResistance float64 `json:"r_th_k_per_mw,omitempty"`
+	HeaterPower       float64 `json:"heater_power_mw,omitempty"`
+	BoundaryFluxRatio float64 `json:"boundary_flux_ratio,omitempty"`
+	Pitch             float64 `json:"pitch_um,omitempty"`
+	ThermalResidual   float64 `json:"thermal_residual,omitempty"`
+	Width             float64 `json:"width_um"`
+	PPi               float64 `json:"p_pi_mw"`
+	Crosstalk         float64 `json:"relative_thermal_crosstalk"`
 }
 type Result struct {
 	SchemaVersion     string            `json:"schema_version,omitempty"`

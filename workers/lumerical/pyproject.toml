@@ -10,6 +10,7 @@ requires-python = ">=3.11"
 dependencies = ["jsonschema>=4.20,<5"]
 
 [project.optional-dependencies]
+sax-jax = ["sax==0.14.7", "jax==0.6.2", "jaxlib==0.6.2"]
 physics = ["numpy>=1.26", "scipy>=1.11"]
 lumerical = ["ansys-lumerical-core>=0.3,<0.5"]
 

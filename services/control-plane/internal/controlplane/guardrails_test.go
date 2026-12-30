@@ -366,3 +366,29 @@ func TestDispatchSchemaAndBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSaxFrozenAndThermalPitch(t *testing.T) {
+	s := Spec{Engine: "interconnect", ExecutionMode: "demo", FidelityTier: "L1_fast_physics", SolverBackend: "l1_sax_jax", DevicePack: "interconnect_circuit", ProjectSource: &ProjectSource{Mode: "parameterized_builder", StackID: "soi_220nm", BuilderID: "thermo_optic_mzi_switch"}}
+	if id, err := resolveBackend(s); err != nil || id != s.SolverBackend {
+		t.Fatal(id, err)
+	}
+	f := FrozenCapabilities{Engine: s.Engine, ExecutionMode: s.ExecutionMode, BackendID: s.SolverBackend, FidelityTier: s.FidelityTier, StackID: s.ProjectSource.StackID, DevicePack: s.DevicePack}
+	if !validSolverAdapterForFrozen("2.0", f, Result{SolverAdapter: "interconnect_sax_jax"}) || validSolverAdapterForFrozen("2.0", f, Result{SolverAdapter: "interconnect_l1_network"}) {
+		t.Fatal("wrong adapter binding")
+	}
+	s.ProjectSource.BuilderID = "wdm_ring_bank"
+	if _, err := resolveBackend(s); err == nil {
+		t.Fatal("accepted non-MZI")
+	}
+	s.ProjectSource.BuilderID = "thermo_optic_mzi_switch"
+	s.ProjectSource.StackID = "sin_400nm"
+	if _, err := resolveBackend(s); err == nil {
+		t.Fatal("accepted SiN")
+	}
+	var result Result
+	dec := json.NewDecoder(strings.NewReader(`{"thermal_estimates":[{"pitch_um":42}]}`))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&result); err != nil || result.ThermalEstimates[0].Pitch != 42 {
+		t.Fatal(err)
+	}
+}

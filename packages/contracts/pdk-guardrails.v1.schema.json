@@ -146,6 +146,8 @@
             ],
             "additionalProperties": false,
             "properties": {
+              "device_pack": { "const": "interconnect_circuit" },
+              "builder_id": { "const": "thermo_optic_mzi_switch" },
               "uploaded_only_stacks": {
                 "type": "array",
                 "uniqueItems": true,

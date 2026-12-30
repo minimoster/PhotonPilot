@@ -302,6 +302,12 @@ func expectedV2SolverAdapter(frozen FrozenCapabilities) (string, bool) {
 			return "", false
 		}
 		return frozen.Engine + "_analytic_demo", true
+	case "l1_sax_jax":
+		if frozen.ExecutionMode != "demo" || frozen.FidelityTier != "L1_fast_physics" || frozen.Engine != "interconnect" ||
+			frozen.StackID != "soi_220nm" || frozen.DevicePack != "interconnect_circuit" {
+			return "", false
+		}
+		return "interconnect_sax_jax", true
 	case "l1_scipy_fdms":
 		if frozen.ExecutionMode != "demo" || frozen.FidelityTier != "L1_fast_physics" {
 			return "", false

@@ -105,6 +105,8 @@ export function resolveBackend(s) {
   const matches = Object.entries(catalog.solver_backends).filter(([key, entry]) =>
     (id === undefined ? entry.default : key === id) && entry.enabled &&
     entry.tier === tier && entry.engines.includes(s.engine) && entry.stacks.includes(stack) &&
+    (!entry.device_pack || (entry.device_pack === s.device_pack && entry.builder_id === source.builder_id &&
+      source.mode === 'parameterized_builder' && source.stack_id === stack)) &&
     (!entry.uploaded_only_stacks?.includes(stack) || source.mode === 'uploaded_asset'));
   if (matches.length !== 1 || native !== (tier === 'L2_high_fidelity_lumerical')) {
     return reject('Unsupported solver_backend, engine, tier, mode or stack');

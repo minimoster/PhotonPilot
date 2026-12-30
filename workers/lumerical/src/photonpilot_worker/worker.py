@@ -485,6 +485,33 @@ class Client:
         return digest, target
 
 
+def sax_environment():
+    allowed = {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE",
+               "APPDATA", "LOCALAPPDATA", "LD_LIBRARY_PATH"}
+    return {**{k: os.environ[k] for k in allowed if k in os.environ},
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1]), "JAX_PLATFORMS": "cpu"}
+
+
+def sax_missing(python: str) -> list[str]:
+    # Probe in the actual solver interpreter. A native initialization crash must
+    # never take down registration or enable an untested backend.
+    if not python or not os.path.isfile(python):
+        return ["sax", "jax"]
+    if os.path.abspath(python) == os.path.abspath(sys.executable):
+        missing = [m for m in ("sax", "jax") if not _has_module(m)]
+        if missing:
+            return missing
+    try:
+        check = subprocess.run(
+            [python, "-c", "from photonpilot_worker.engines.sax_jax_solver import smoke; smoke(); print('sax-cpu-ok')"],
+            env=sax_environment(), timeout=45, capture_output=True, check=False)
+        if check.returncode == 0 and check.stdout.strip().endswith(b"sax-cpu-ok"):
+            return []
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ["sax", "jax"]
+
+
 def solver_environment() -> dict[str, str]:
     allowed = {"PATH", "PYTHONPATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "LD_LIBRARY_PATH", "DISPLAY", "QT_QPA_PLATFORM"}
     return  {key: value for key, value in os.environ.items() if key in allowed or key.startswith(("LUMERICAL_", "ANSYS", "LM_LICENSE")) and not any(part in key.upper() for part in ("TOKEN", "SECRET", "PASSWORD", "KEY"))}
@@ -612,13 +639,20 @@ class Worker:
             engines = sorted(ALL_V2_ENGINES)
             stacks = list(ALL_STACKS)
             packs = list(ALL_PACKS)
+            sax_errors = sax_missing(self._resolve_l1_python()[0])
+            if sax_errors:
+                missing_dependencies["l1_sax_jax"] = sax_errors
+            else:
+                backends.append("l1_sax_jax")
+                tiers.append("L1_fast_physics")
             l1_missing = self._probe_l1_scipy_missing()
             if l1_missing:
                 missing_dependencies["l1_scipy_fdms"] = list(l1_missing)
                 missing_dependencies["l1_scipy_fvm"] = list(l1_missing)
             else:
                 backends.extend(["l1_scipy_fdms", "l1_scipy_fvm"])
-                tiers.append("L1_fast_physics")
+                if "L1_fast_physics" not in tiers:
+                    tiers.append("L1_fast_physics")
         else:
             if ADAPTERS:
                 available = probe_capabilities()["engines"]
@@ -733,7 +767,7 @@ class Worker:
             raise InvalidResponse("Invalid lease token")
         lease.encode("utf-8")
 
-    def run_job(self, run: dict[str, Any], lease: str, lease_id: str = "") -> None:
+    def run_job(self, run: dict[str, Any], lease: str, lease_id: str = "", *, verified_manifest=None) -> None:
         self._validate_job(run, lease)
         run_id = run["id"]
         # Lease-specific directories prevent an old attempt overwriting a new one.
@@ -762,8 +796,10 @@ class Worker:
             spec = run.get("spec") or {}
             if spec.get("version") == "2.0" and spec.get("upstream_artifacts"):
                 upstream_dir = work_dir / "upstream"
-                manifest: list[dict[str, str]] = []
-                for ref in spec["upstream_artifacts"]:
+                # Open-source jobs already fetched and scanned the pinned assets.
+                manifest: list[dict[str, str]] = list(verified_manifest or ())
+                pending = spec["upstream_artifacts"] if verified_manifest is None else ()
+                for ref in pending:
                     up_kwargs = {"expected_sha256": ref.get("sha256", ""), "trusted_root": self.work_root}
                     if lease_id:
                         up_kwargs["lease_id"] = lease_id
@@ -782,6 +818,7 @@ class Worker:
                         "sha256": digest,
                         "path": str(local_path.resolve()),
                     })
+                _ensure_safe_dir_within(self.work_root, upstream_dir)
                 (upstream_dir / "manifest.json").write_text(
                     json.dumps(manifest, allow_nan=False, indent=2), encoding="utf-8"
                 )
@@ -789,16 +826,20 @@ class Worker:
             result_file = work_dir / "result.json"
             result_file.unlink(missing_ok=True)
             job_file.write_text(json.dumps(run, allow_nan=False, ensure_ascii=False), encoding="utf-8")
-            self.client.post(endpoint + "/events", {**credentials, "type": "progress", "message": "Starting isolated analytic demonstration" if self.mode == "demo" else "Starting native experiment"})
+            message = "Starting isolated analytic demonstration" if self.mode == "demo" else "Starting native experiment"
+            if spec.get("fidelity_tier") == "L1_fast_physics":
+                message = "Starting isolated open numerical experiment"
+            self.client.post(endpoint + "/events", {**credentials, "type": "progress", "message": message})
             python_bin = os.path.abspath(sys.executable)
             if run.get("spec", {}).get("fidelity_tier") == "L1_fast_physics" and run["spec"]["execution_mode"] == "demo":
                 # Host-controlled path, never supplied by user spec or model.
-                python_bin, _ = self._resolve_l1_python()
+                if verified_manifest is None:
+                    python_bin, _ = self._resolve_l1_python()
                 if not python_bin:
                     raise FileNotFoundError("Configured PHOTONPILOT_L1_PYTHON executable was not found on PATH")
             command = [python_bin, "-m", "photonpilot_worker.execute", "--job-file", str(job_file), "--result-file", str(result_file), "--work-dir", str(work_dir), "--source-file", str(source.resolve())]
             # Provider and control-plane tokens are not passed to the solver child.
-            child_env = solver_environment()
+            child_env = sax_environment() if spec.get("solver_backend") == "l1_sax_jax" else solver_environment()
             # Progress includes µm; redirected logs must also work on Windows GBK hosts.
             child_env["PYTHONIOENCODING"] = "utf-8"
             # The job cwd differs from the worker cwd; preserve import/config
@@ -887,7 +928,10 @@ class Worker:
             if self.active is not None:
                 terminate_tree(self.active)
             try:
-                self.client.post(endpoint + "/fail", {**credentials, **failure_data, "error": str(exc)[:1500]})
+                if verified_manifest is not None:
+                    self.client.post(endpoint + "/fail", {**credentials, "error": "Open-source SAX job failed"})
+                else:
+                    self.client.post(endpoint + "/fail", {**credentials, **failure_data, "error": str(exc)[:1500]})
             except CONTROL_ERRORS:
                 # A cancelled/expired lease must remain terminal. Never retry completion.
                 pass

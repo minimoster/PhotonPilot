@@ -187,6 +187,9 @@ def backend_key(spec):
         if (key == spec["solver_backend"] if "solver_backend" in spec else cap["default"])
         and cap["enabled"] and tier == cap["tier"]
         and engine in cap["engines"] and stack in cap["stacks"]
+        and ("device_pack" not in cap or (
+            spec.get("device_pack") == cap["device_pack"] and source.get("builder_id") == cap["builder_id"]
+            and source.get("mode") == "parameterized_builder" and source.get("stack_id") == stack))
         and (stack not in cap.get("uploaded_only_stacks", ()) or source.get("mode") == "uploaded_asset")
     ]
     if (len(matches) != 1 or spec["execution_mode"] not in ("demo", "lumerical")

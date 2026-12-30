@@ -73,6 +73,8 @@
       "validation_status": "needs_review"
     },
     "l1_sax_jax": {
+      "device_pack": "interconnect_circuit",
+      "builder_id": "thermo_optic_mzi_switch",
       "tier": "L1_fast_physics",
       "engines": [
         "interconnect"
@@ -80,7 +82,7 @@
       "stacks": [
         "soi_220nm"
       ],
-      "enabled": false,
+      "enabled": true,
       "default": false,
       "provenance": "open-numerical",
       "validation_status": "needs_review"
