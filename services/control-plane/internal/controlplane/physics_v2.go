@@ -329,12 +329,12 @@ func validateCircuitTrial(s Spec, samples []SMatrixSample, row CandidateResult) 
 		return fmt.Errorf("incomplete circuit spectrum")
 	}
 	mzi := s.ProjectSource != nil && s.ProjectSource.BuilderID == "thermo_optic_mzi_switch"
-	// The offline Y combiner has one output regardless of splitter mapping order.
-	splitter := mzi && s.ExecutionMode == "demo" &&
-		!(samples[0].Outputs["p3"] != nil && samples[0].Outputs["p4"] != nil) &&
-		slices.ContainsFunc(s.UpstreamArtifacts, func(a Artifact) bool { return a.Role == "sparam_compact_model" })
+	offlineMZI := mzi && s.ExecutionMode == "demo" && !sax
+	splitter := offlineMZI && !s.fourPortCoupler && slices.ContainsFunc(s.UpstreamArtifacts, func(a Artifact) bool { return a.Role == "sparam_compact_model" })
 	input, output := "p1", "p2"
-	if !sax && !splitter && len(s.PortMappings) >= 2 {
+	if offlineMZI && !splitter {
+		output = "p3"
+	} else if !offlineMZI && !sax && len(s.PortMappings) >= 2 {
 		input, output = s.PortMappings[0].PortID, s.PortMappings[1].PortID
 	}
 	hasTransmission := false
@@ -342,6 +342,18 @@ func validateCircuitTrial(s Spec, samples []SMatrixSample, row CandidateResult) 
 		expected := w.Start + (w.Stop-w.Start)*float64(i)/float64(max(1, w.Points-1))
 		if x.WavelengthNM != expected || i > 0 && samples[i-1].WavelengthNM >= x.WavelengthNM || x.PortIn != input {
 			return fmt.Errorf("invalid circuit grid or input")
+		}
+		if offlineMZI {
+			if x.NativeT != nil || x.Outputs["p2"] == nil {
+				return fmt.Errorf("invalid offline MZI outputs")
+			}
+			if splitter {
+				if len(x.Outputs) > 2 || len(x.Outputs) == 2 && x.Outputs["p1"] == nil {
+					return fmt.Errorf("splitter MZI requires p2 with optional S11")
+				}
+			} else if x.Outputs["p3"] == nil || x.Outputs["p4"] == nil || len(x.Outputs) > 4 || len(x.Outputs) == 4 && x.Outputs["p1"] == nil {
+				return fmt.Errorf("invalid four-port MZI outputs")
+			}
 		}
 		if sax {
 			if !maps.Equal(x.ModeIndices, map[string]int{"p1": 1, "p2": 1}) || x.Outputs["p2"] == nil ||
@@ -382,7 +394,7 @@ func validateCircuitTrial(s Spec, samples []SMatrixSample, row CandidateResult) 
 			port = "p1"
 		}
 		if goal.PortOut != "" {
-			if (sax || splitter) && goal.PortOut != port {
+			if (sax || splitter) && goal.PortOut != port || offlineMZI && !splitter && !member(goal.PortOut, "p3", "p4") {
 				return fmt.Errorf("invalid MZI metric port")
 			}
 			port = goal.PortOut
@@ -397,10 +409,6 @@ func validateCircuitTrial(s Spec, samples []SMatrixSample, row CandidateResult) 
 				return fmt.Errorf("missing circuit output %s", port)
 			}
 			power := z[0]*z[0] + z[1]*z[1]
-			if mzi && !sax && goal.PortOut == "" && x.Outputs["p3"] != nil && x.Outputs["p4"] != nil {
-				a, b := x.Outputs["p3"], x.Outputs["p4"]
-				power = max(a[0]*a[0]+a[1]*a[1], b[0]*b[0]+b[1]*b[1])
-			}
 			lo, hi = min(lo, power), max(hi, power)
 		}
 		if !finite(lo) || !finite(hi) || !sax && !rl && hi == 0 {

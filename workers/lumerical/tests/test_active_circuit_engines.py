@@ -658,6 +658,15 @@ class ActiveCircuitEnginesTest(unittest.TestCase):
         p3_pi = s_pi["outputs"]["p3"][0] ** 2 + s_pi["outputs"]["p3"][1] ** 2
         p4_pi = s_pi["outputs"]["p4"][0] ** 2 + s_pi["outputs"]["p4"][1] ** 2
         self.assertNotEqual(p3_off > p4_off, p3_pi > p4_pi)
+        # Unscoped IL stays on p3 even when the complementary output is brighter.
+        for row in mzi_res["candidate_results"]:
+            powers = [
+                sum(v * v for v in sample["outputs"]["p3"])
+                for sample in mzi_res["s_matrix"]
+                if sample["candidate_id"] == row["candidate_id"] and sample["corner_id"] == row["corner_id"]
+            ]
+            expected = -10 * math.log10(max(1e-12, min(powers)))
+            self.assertAlmostEqual(row["metrics_map"]["insertion_loss_db"], expected, places=6)
 
         wdm = {
             "version": "2.0",

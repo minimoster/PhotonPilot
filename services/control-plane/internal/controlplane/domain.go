@@ -156,6 +156,8 @@ type CircuitSummary struct {
 	MetricsMap map[string]float64 `json:"metrics_map"`
 }
 type Spec struct {
+	// Derived on a completion-local copy from the pinned asset, never from JSON.
+	fourPortCoupler   bool
 	Engine            string          `json:"engine,omitempty"`
 	DevicePack        string          `json:"device_pack,omitempty"`
 	ProjectSource     *ProjectSource  `json:"project_source,omitempty"`

@@ -697,7 +697,11 @@ func (a *API) complete(w http.ResponseWriter, r *http.Request) {
 		if !validSolverAdapterForFrozen(run.Spec.Version, frozen, in.Result) {
 			return httpError{400, "identity_mismatch", "Result solver_adapter does not match approval-frozen engine and backend"}
 		}
-		if err = ValidateResult(in.Result, *run.Spec); err != nil {
+		reviewSpec := *run.Spec
+		if err = a.bindMZICoupler(s, run.ProjectID, &reviewSpec); err != nil {
+			return httpError{400, "invalid_result", err.Error()}
+		}
+		if err = ValidateResult(in.Result, reviewSpec); err != nil {
 			return httpError{400, "invalid_result", err.Error()}
 		}
 		for _, v := range in.Result.ProducedArtifacts {
@@ -706,7 +710,7 @@ func (a *API) complete(w http.ResponseWriter, r *http.Request) {
 				return httpError{400, "invalid_artifact", "Produced artifact provenance mismatch"}
 			}
 		}
-		if err = reviewPhysics(&in.Result, *run.Spec, s.Assets[run.SourceAssetID].SHA256); err != nil {
+		if err = reviewPhysics(&in.Result, reviewSpec, s.Assets[run.SourceAssetID].SHA256); err != nil {
 			return httpError{400, "invalid_result", err.Error()}
 		}
 		if in.Result.PhysicsStatus == "physically_invalid" {

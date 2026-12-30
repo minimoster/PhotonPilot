@@ -628,7 +628,6 @@ def _evaluate_circuit_trial(
             er_list: list[float] = []
             il_list: list[float] = []
             refl_list = []
-            phases: list[float] = []
             has_refl = True
             for wl in wavelengths_nm:
                 neff_w, _ = _waveguide_dispersion(wl, stack, width_nm, use_l1=use_l1)
@@ -670,10 +669,9 @@ def _evaluate_circuit_trial(
                 p3_list.append(p3)
                 p4_list.append(p4)
                 er_list.append(abs(10.0 * math.log10(p3 / p4)))
-                il_list.append(-10.0 * math.log10(max(p3, p4)))
+                il_list.append(-10.0 * math.log10(p3))
                 if r_bus is not None:
                     refl_list.append(max(1e-12, norm["p1"][0] ** 2 + norm["p1"][1] ** 2))
-                phases.append(cmath.phase(s31 if p3 >= p4 else s41))
 
             fsr_nm = (
                 (wl_mid * wl_mid * 1e-3) / max(ng_mid * abs(delta_l), 1e-6)
@@ -1120,15 +1118,12 @@ class InterconnectSolverAdapter(RegisteredAdapter):
                         if any(req_out not in out for _, out in scoped_samples):
                             raise ValueError(f"Goal '{g['id']}' requires unobserved output port '{req_out}'")
                         target_ports = (req_out,)
+                    elif src.get("builder_id") == "thermo_optic_mzi_switch":
+                        target_ports = ("p2",) if sparam_model and len(sparam_model["ports"]) == 3 else ("p3",)
                     else:
                         obs_ports = list(scoped_samples[0][1].keys())
                         if len(obs_ports) == 1:
                             target_ports = (obs_ports[0],)
-                        elif (
-                            src.get("builder_id") == "thermo_optic_mzi_switch"
-                            and all("p3" in out and "p4" in out for _, out in scoped_samples)
-                        ):
-                            target_ports = ("p3", "p4")
                         elif len(ports) >= 2 and all(ports[1] in out for _, out in scoped_samples):
                             target_ports = (ports[1],)
                         else:

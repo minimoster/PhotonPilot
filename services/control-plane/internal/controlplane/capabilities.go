@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -495,6 +496,57 @@ func (a *API) verifyAssetOnDisk(asset Asset, remoteCheck bool) error {
 	}
 	if !constantEqual(hex.EncodeToString(h.Sum(nil)), asset.SHA256) {
 		return fmt.Errorf("asset digest mismatch on disk")
+	}
+	return nil
+}
+
+// Bind the offline MZI before examining any worker-supplied samples.
+func (a *API) bindMZICoupler(state *State, project string, spec *Spec) error {
+	if spec.Engine != "interconnect" || spec.ExecutionMode != "demo" || spec.SolverBackend == "l1_sax_jax" || spec.ProjectSource == nil || spec.ProjectSource.BuilderID != "thermo_optic_mzi_switch" {
+		return nil
+	}
+	found := false
+	for _, ref := range spec.UpstreamArtifacts {
+		if ref.Role != "sparam_compact_model" {
+			continue
+		}
+		asset, ok := state.Assets[ref.AssetID]
+		if found || !ok || asset.ID != ref.AssetID || asset.ProjectID != project || asset.Kind != artifactKinds[ref.Role] || !constantEqual(asset.SHA256, ref.SHA256) {
+			return fmt.Errorf("invalid MZI coupler binding")
+		}
+		found = true
+		f, _, err := a.openAssetFile(asset.ID)
+		if err != nil {
+			return fmt.Errorf("unavailable MZI coupler")
+		}
+		defer f.Close()
+		h := sha256.New()
+		scanner := bufio.NewScanner(io.TeeReader(f, h))
+		var ports []string
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if !strings.HasPrefix(line, "#") {
+				continue
+			}
+			key, value, ok := strings.Cut(line[1:], ":")
+			if !ok || strings.TrimSpace(key) != "ports" {
+				continue
+			}
+			if ports != nil {
+				return fmt.Errorf("duplicate MZI ports")
+			}
+			ports = strings.Split(value, ",")
+			for i, p := range ports {
+				ports[i] = strings.TrimSpace(p)
+			}
+		}
+		if scanner.Err() != nil || !constantEqual(hex.EncodeToString(h.Sum(nil)), ref.SHA256) {
+			return fmt.Errorf("invalid MZI coupler digest")
+		}
+		spec.fourPortCoupler = slices.Equal(ports, []string{"p1", "p2", "p3", "p4"})
+		if !spec.fourPortCoupler && !slices.Equal(ports, []string{"p1", "p2", "p3"}) {
+			return fmt.Errorf("invalid MZI coupler ports")
+		}
 	}
 	return nil
 }
