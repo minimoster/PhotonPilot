@@ -141,12 +141,23 @@ class OpenSourceCapabilityAndDigestTests(unittest.TestCase):
 
         # --probe-only succeeds cleanly with no token and outputs contract_digest.
         buf = io.StringIO()
-        with patch("sys.stdout", buf):
+        with patch("sys.stdout", buf), patch("photonpilot_worker.open_source_worker.sax_missing",
+                                              return_value=["sax", "jax"]):
             rc = open_source_main(["--probe-only"])
         self.assertEqual(rc, 0)
         probed = json.loads(buf.getvalue())
         self.assertEqual(probed["backends"], [])
         self.assertEqual(probed["contract_digest"], contract_digest())
+
+    def test_shared_remote_body_cases(self):
+        for case in json.loads((ROOT / "remote-body-cases.json").read_text(encoding="utf-8")):
+            with self.subTest(case=case):
+                body = case["text"].encode()
+                if case["reject"]:
+                    with self.assertRaises(ValueError):
+                        validate_remote_artifact_bytes(".sparam", body)
+                else:
+                    validate_remote_artifact_bytes(".sparam", body)
 
     def test_host_path_and_license_isolation_guards(self):
         for bad in (

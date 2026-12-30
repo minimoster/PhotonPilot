@@ -322,8 +322,9 @@ Malformed IDs return SCHEMA_ERROR. Unknown, disabled or incompatible choices
 return GUARDRAIL_REJECTED. CLI and MCP `preflight_guardrails` resolve capabilities
 without opening a host. Runtime availability is checked separately. An enabled
 but unregistered backend, missing SciPy or unavailable native Python API raises
-DependencyMissing. No other backend is attempted. L1 reservations
-`l1_sax_jax`, `l1_femwell`, and `l1_pymeep` are disabled.
+DependencyMissing. No other backend is attempted. Workers advertise
+`l1_sax_jax` only after the pinned CPU smoke passes for the SOI 220 nm MZI
+circuit described in P2b-3. `l1_femwell` and `l1_pymeep` remain disabled.
 
 To add a plugin, declare the reviewed capability in the catalog with
 `default: false`, enable it in a coordinated deployment and call
@@ -486,6 +487,13 @@ dependencies. Explicit `l1_sax_jax` selects `interconnect_sax_jax` only for demo
 `L1_fast_physics`, INTERCONNECT, `soi_220nm`, and the `interconnect_circuit` parameterized
 `thermo_optic_mzi_switch`. Default routing stays unchanged. Provenance is
 `open-numerical` with `needs_review`.
+
+Approval requires one splitter and at least two wavelengths. Nonzero corner
+offsets on heater power are rejected. Every SAX trial reports TE0 mode indices
+for p1 and p2 on the complete ordered grid. Go recomputes loss from raw complex
+amplitudes within each metric's band before sealing. Reflection goals use p1 to
+p1. A stale frozen contract digest fails queued jobs on restart with a
+`contract_digest_changed` event and preserves the prior approval for review.
 
 One SHA-256 pinned TE0 three-port splitter supplies S21 and S31 on the covered
 wavelength grid. The upper arm adds delta length and phase, the lower uses the

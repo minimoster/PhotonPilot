@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
-import { knowledge, resolveBackend } from '../../../packages/contracts/guardrails.mjs';
+import { knowledge, preflight, resolveBackend } from '../../../packages/contracts/guardrails.mjs';
 import { validateSpecV2Draft } from '../src/lab-data.ts';
 
 test('shared preflight restricts explicit SAX to the SOI MZI builder', () => {
@@ -9,6 +9,14 @@ test('shared preflight restricts explicit SAX to the SOI MZI builder', () => {
   const spec = { project_source, solver_backend: 'l1_sax_jax', device_pack: 'interconnect_circuit',
     engine: 'interconnect', fidelity_tier: 'L1_fast_physics', execution_mode: 'demo' };
   assert.equal(resolveBackend(spec).backend_id, 'l1_sax_jax');
+  const plan = { ...spec, max_trials: 2, max_cost_units: 20, wavelength_nm: { start: 1545, stop: 1555, points: 5 },
+    parameters: [{ name: 'power_mw', unit: 'mW' }], candidates: [{ values: { power_mw: 5 } }],
+    corners: [{ id: 'nominal', offsets: {} }, { id: 'hot', offsets: { power_mw: 0 } }],
+    goals_v2: [{ metric: 'insertion_loss_db', comparator: 'lte', threshold: 4 }],
+    upstream_artifacts: [{ role: 'sparam_compact_model', asset_id: 'splitter' }] };
+  assert.equal(preflight(plan), null);
+  assert.equal(preflight({ ...plan, upstream_artifacts: [] })?.code, 'GUARDRAIL_REJECTED');
+  assert.equal(preflight({ ...plan, corners: [{ id: 'hot', offsets: { power_mw: 5 } }] })?.code, 'GUARDRAIL_REJECTED');
   for (const change of [{ builder_id: 'wdm_ring_bank' }, { stack_id: 'sin_400nm' }]) {
     assert.equal(resolveBackend({ ...spec, project_source: { ...project_source, ...change } }).code, 'GUARDRAIL_REJECTED');
   }

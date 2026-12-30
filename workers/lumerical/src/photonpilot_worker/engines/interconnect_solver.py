@@ -1095,8 +1095,12 @@ class InterconnectSolverAdapter(RegisteredAdapter):
                 if req_in and req_in != p_in:
                     raise ValueError(f"Goal '{g['id']}' requires unobserved input port '{req_in}' (observed '{p_in}')")
 
-                if self.backend_id == "l1_sax_jax" and req_out and req_out != "p2":
-                    raise ValueError("SAX MZI transmission requires p1 to p2")
+                if self.backend_id == "l1_sax_jax":
+                    expected_port = "p1" if canonical == "return_loss_min_db" else "p2"
+                    if req_out and req_out != expected_port:
+                        raise ValueError(f"SAX MZI {m_key} requires p1 to {expected_port}")
+                    if canonical == "return_loss_min_db":
+                        req_out = "p1"
                 if req_out or band is not None:
                     if not s_by_wl_trial:
                         raise ValueError(f"Goal '{g['id']}' requires scoped S-parameter evidence not produced by engine 'interconnect'")
@@ -1128,7 +1132,11 @@ class InterconnectSolverAdapter(RegisteredAdapter):
                         else:
                             raise ValueError(f"Goal '{g['id']}' requires explicit port_out for multi-channel INTERCONNECT evidence")
 
-                    if canonical in ("insertion_loss_db", "IL_max_db"):
+                    if canonical == "return_loss_min_db" and self.backend_id == "l1_sax_jax":
+                        peak = max(out["p1"][0] ** 2 + out["p1"][1] ** 2 for _, out in scoped_samples)
+                        val = round(-10.0 * math.log10(max(1e-12, peak)), 6)
+                        metrics_map[m_key] = val
+                    elif canonical in ("insertion_loss_db", "IL_max_db"):
                         scoped_pows = [
                             max(
                                 1e-12,
@@ -1185,6 +1193,7 @@ class InterconnectSolverAdapter(RegisteredAdapter):
                     "corner_id": kid,
                     "wavelength_nm": float(wl),
                     "port_in": p_in,
+                    **({"mode_indices": {"p1": 1, "p2": 1}} if self.backend_id == "l1_sax_jax" else {}),
                     "outputs": outputs,
                 })
             if kid == "nominal":

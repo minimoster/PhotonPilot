@@ -148,6 +148,15 @@ func New(c Config) (*API, error) {
 				addEvent(s, id, "failed", r.Error, nil)
 				continue
 			}
+			if r.Status == "queued" && r.RequiredCapabilities != nil && r.RequiredCapabilities.ContractDigest != ContractDigest() {
+				r.Status = "failed"
+				r.Error = "contract_digest_changed: approved contract is stale. Review and resubmit."
+				r.Diagnostic = diagnostic("GUARDRAIL_REJECTED", r.Error)
+				r.UpdatedAt = now
+				s.Runs[id] = r
+				addEvent(s, id, "contract_digest_changed", r.Error, diagnosticData(r.Diagnostic))
+				continue
+			}
 			if r.Status == "queued" && r.RequiredCapabilities == nil {
 				migrated := false
 				if r.Spec != nil &&

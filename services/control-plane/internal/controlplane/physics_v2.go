@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"math/big"
 	"reflect"
 	"slices"
@@ -319,6 +320,99 @@ func validateNativeMMITrial(samples []SMatrixSample, row CandidateResult, goals 
 	return nil
 }
 
+// Scopes are per metric. A band-limited insertion_loss_db must not change
+// the unscoped IL_max_db reported alongside it.
+func validateCircuitTrial(s Spec, samples []SMatrixSample, row CandidateResult) error {
+	w := s.WavelengthNM
+	sax := s.SolverBackend == "l1_sax_jax"
+	if w.Points < 1 || len(samples) != w.Points || sax && w.Points < 2 {
+		return fmt.Errorf("incomplete circuit spectrum")
+	}
+	input, output := "p1", "p2"
+	if !sax && len(s.PortMappings) >= 2 {
+		input, output = s.PortMappings[0].PortID, s.PortMappings[1].PortID
+	}
+	for i, x := range samples {
+		expected := w.Start + (w.Stop-w.Start)*float64(i)/float64(max(1, w.Points-1))
+		if x.WavelengthNM != expected || i > 0 && samples[i-1].WavelengthNM >= x.WavelengthNM || x.PortIn != input {
+			return fmt.Errorf("invalid circuit grid or input")
+		}
+		if sax {
+			if !maps.Equal(x.ModeIndices, map[string]int{"p1": 1, "p2": 1}) || x.Outputs["p2"] == nil ||
+				len(x.Outputs) > 2 || len(x.Outputs) == 2 && x.Outputs["p1"] == nil || x.NativeT != nil {
+				return fmt.Errorf("SAX requires TE0 p1 to p2 with optional S11")
+			}
+		}
+	}
+	// Ring peak estimates include off-grid resonances. Only scoped goals,
+	// native ONA and MZI transmission losses are derived from sampled power.
+	mzi := s.ProjectSource != nil && s.ProjectSource.BuilderID == "thermo_optic_mzi_switch"
+	scopes := map[string]GoalV2{}
+	for _, goal := range s.GoalsV2 {
+		scopes[goal.Metric] = goal
+	}
+	hasIL := false
+	for name, reported := range row.MetricsMap {
+		il := member(name, "insertion_loss_db", "IL_max_db", "il_db", "il_max_db")
+		rl := member(name, "return_loss_min_db", "return_loss_db", "rl_min_db")
+		er := member(name, "extinction_ratio_db", "ER_min_db", "ER_db", "er_db", "er_min_db")
+		if !il && !(sax && (rl || er)) {
+			continue
+		}
+		hasIL = hasIL || il
+		goal := scopes[name]
+		if !sax && !mzi && s.ExecutionMode != "lumerical" && goal.PortOut == "" && len(goal.BandNM) == 0 {
+			continue
+		}
+		if goal.PortIn != "" && goal.PortIn != input {
+			return fmt.Errorf("invalid circuit excitation")
+		}
+		port := output
+		if rl {
+			port = "p1"
+		}
+		if goal.PortOut != "" {
+			if sax && goal.PortOut != port {
+				return fmt.Errorf("invalid SAX metric port")
+			}
+			port = goal.PortOut
+		}
+		lo, hi := math.Inf(1), 0.
+		for _, x := range samples {
+			if b := goal.BandNM; len(b) == 2 && (x.WavelengthNM < b[0]-1e-9 || x.WavelengthNM > b[1]+1e-9) {
+				continue
+			}
+			z, ok := x.Outputs[port]
+			if !ok {
+				return fmt.Errorf("missing circuit output %s", port)
+			}
+			power := z[0]*z[0] + z[1]*z[1]
+			if mzi && !sax && goal.PortOut == "" && x.Outputs["p3"] != nil && x.Outputs["p4"] != nil {
+				a, b := x.Outputs["p3"], x.Outputs["p4"]
+				power = max(a[0]*a[0]+a[1]*a[1], b[0]*b[0]+b[1]*b[1])
+			}
+			lo, hi = min(lo, power), max(hi, power)
+		}
+		if !finite(lo) || !finite(hi) || !rl && hi == 0 {
+			return fmt.Errorf("empty or zero circuit transmission")
+		}
+		want := -10 * math.Log10(max(1e-12, lo))
+		if rl {
+			want = -10 * math.Log10(max(1e-12, hi))
+		}
+		if er {
+			want = 10 * math.Log10(max(1e-12, hi)/max(1e-12, lo))
+		}
+		if math.Abs(reported-want) > 5.01e-7 {
+			return fmt.Errorf("%s inconsistent with raw circuit spectrum", name)
+		}
+	}
+	if sax && !hasIL {
+		return fmt.Errorf("missing SAX insertion loss")
+	}
+	return nil
+}
+
 func ValidateResultV2(r Result, s Spec) error {
 	if s.Version != "2.0" || r.SchemaVersion != "2.0" || len(r.CandidateResults) != s.MaxTrials || strings.TrimSpace(r.Summary) == "" || len(r.Summary) > 12000 || r.Metrics != nil || r.Spectra != nil || r.ModeData != nil || r.ThermalEstimates != nil || r.Native != nil || r.Heldout != nil || r.TE1Leakage != nil || r.Extrapolated {
 		return fmt.Errorf("invalid universal result envelope")
@@ -450,6 +544,9 @@ func ValidateResultV2(r Result, s Spec) error {
 			return fmt.Errorf("invalid or split S column")
 		}
 		columns[key] = true
+		if s.Engine == "interconnect" {
+			spectra[key.trial] = append(spectra[key.trial], sample)
+		}
 		if nativeMMI {
 			if previous := spectra[key.trial]; len(previous) > 0 && (previous[0].NativeT == nil) != (sample.NativeT == nil) {
 				return fmt.Errorf("partial native MMI power")
@@ -467,6 +564,20 @@ func ValidateResultV2(r Result, s Spec) error {
 		for port, z := range sample.Outputs {
 			if !validText(port) || len(z) != 2 || !finite(z[0]) || !finite(z[1]) {
 				return fmt.Errorf("invalid complex amplitude")
+			}
+		}
+	}
+	if s.Engine == "interconnect" {
+		for _, row := range r.CandidateResults {
+			if err := validateCircuitTrial(s, spectra[trial{row.CandidateID, row.CornerID}], row); err != nil {
+				return err
+			}
+			if id == "l1_sax_jax" && r.CircuitSummary != nil && row.CandidateID == s.Candidates[0].ID && row.CornerID == "nominal" {
+				for name, value := range r.CircuitSummary.MetricsMap {
+					if v, ok := row.MetricsMap[name]; !ok || v != value {
+						return fmt.Errorf("SAX circuit summary inconsistent with nominal trial")
+					}
+				}
 			}
 		}
 	}

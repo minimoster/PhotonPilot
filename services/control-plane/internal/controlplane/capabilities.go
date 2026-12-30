@@ -46,8 +46,8 @@ var (
 	// SemVer 2.0 pattern: major.minor.patch[-prerelease][+build], optional leading v.
 	workerVersionPattern = regexp.MustCompile(`^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$`)
 	winDrivePathPattern  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])[a-z]:[\\/]`)
-	winUNCPathPattern    = regexp.MustCompile(`(?:^|[\s"'=(\[,;])\\\\(?:[A-Za-z0-9_.-]+\\|[?.]\\)`)
-	licenseLeakPattern   = regexp.MustCompile(`(?i)\b(?:lm_license_file|ansyslmd_license_file|ansysli_servers|ansys_license|lumerical_python_path|lumerical_mapping_file|flexlm_license|lumapi)\b`)
+	winUNCPathPattern    = regexp.MustCompile(`\\\\(?:[A-Za-z0-9_.-]+\\|[?.]\\)`)
+	licenseLeakPattern   = regexp.MustCompile(`(?i)\b(?:lm_license_file|ansyslmd_license_file|ansysli_servers|ansys_license(?:_file)?|lumerical_python_path|lumerical_mapping_file|flexlm_license(?:_file)?|lumapi)\b`)
 
 	remoteAllowedTextKinds = map[string]bool{
 		"sparam": true,

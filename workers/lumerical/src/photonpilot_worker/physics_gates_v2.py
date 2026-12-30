@@ -145,6 +145,36 @@ def _validate_fdtd_spectra(spec: dict, result: dict) -> None:
             raise ValueError("goal_verdict_consistency: FDTD verdict mismatch")
 
 
+def _validate_sax_spectra(spec, result):
+    from .engines.passive_common import wavelength_grid
+
+    grid = wavelength_grid(spec)
+    trials = {}
+    for sample in result.get("s_matrix") or ():
+        if (sample["port_in"] != "p1" or sample.get("mode_indices") != {"p1": 1, "p2": 1}
+                or set(sample["outputs"]) not in ({"p2"}, {"p1", "p2"}) or sample.get("native_t") is not None):
+            raise ValueError("SAX requires TE0 p1 to p2 with optional S11")
+        trials.setdefault((sample["candidate_id"], sample["corner_id"]), []).append(sample)
+    goals = {g["metric"]: g for g in spec["goals_v2"]}
+    losses = {"insertion_loss_db", "IL_max_db", "il_db", "il_max_db"}
+    for row in result["candidate_results"]:
+        samples = trials.get((row["candidate_id"], row["corner_id"]), [])
+        if len(grid) < 2 or [s["wavelength_nm"] for s in samples] != grid:
+            raise ValueError("Incomplete SAX wavelength grid")
+        metrics = row["metrics_map"]
+        if not losses.intersection(metrics):
+            raise ValueError("Missing SAX insertion loss")
+        for name in losses.intersection(metrics):
+            goal = goals.get(name, {})
+            if goal.get("port_in", "p1") != "p1" or goal.get("port_out", "p2") != "p2":
+                raise ValueError("Invalid SAX transmission ports")
+            lo, hi = goal.get("band_nm") or (grid[0], grid[-1])
+            powers = [sum(x*x for x in s["outputs"]["p2"]) for s in samples
+                      if lo - 1e-9 <= s["wavelength_nm"] <= hi + 1e-9]
+            if not powers or max(powers) == 0 or abs(metrics[name] + 10*math.log10(max(1e-12, min(powers)))) > 5.01e-7:
+                raise ValueError("SAX insertion loss inconsistent with raw spectrum")
+
+
 def validate_result_v2(result: dict[str, Any], spec: dict[str, Any]) -> None:
     """Validate universal v2 result envelope with parity to Go ValidateResultV2."""
     if spec.get("version") != "2.0" or result.get("schema_version") != "2.0":
@@ -272,6 +302,8 @@ def validate_result_v2(result: dict[str, Any], spec: dict[str, Any]) -> None:
                 or not is_finite(z[1])
             ):
                 raise ValueError("invalid complex amplitude")
+    if backend_id == "l1_sax_jax":
+        _validate_sax_spectra(spec, result)
     if spec.get("engine") == "fdtd":
         _validate_fdtd_spectra(spec, result)
     if peak_power(s_matrix) > 1.002:

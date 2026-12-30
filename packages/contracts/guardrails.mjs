@@ -150,6 +150,10 @@ export function preflight(s) {
   if ((s.fidelity_tier === undefined) !== (s.max_cost_units === undefined)) return schema;
   const issue = resolveBackend(s);
   if (issue.code) return issue;
+  if (issue.backend_id === 'l1_sax_jax' && (s.upstream_artifacts?.length !== 1 ||
+      s.upstream_artifacts[0]?.role !== 'sparam_compact_model' || !(s.wavelength_nm?.points >= 2) ||
+      !Array.isArray(s.port_mappings ?? []) || (s.port_mappings ?? []).some(m => !m || (m.mode_index ?? 1) !== 1)))
+    return reject('SAX MZI requires one upstream splitter, TE0 and at least two wavelengths');
   const cap = s.max_cost_units;
   if (cap !== undefined) {
     if (!Number.isInteger(cap) || cap < 1 || cap > 1000000) return schema;
@@ -182,6 +186,8 @@ export function preflight(s) {
     seenCanonical.add(canon);
     const rule = catalog.packs[s.device_pack]?.[canon];
     for (const row of s.candidates) for (const corner of s.corners) {
+      if (s.engine === 'interconnect' && canon === 'heater_power_mw' && (corner.offsets?.[p.name] ?? 0) !== 0)
+        return reject('Fixed nominal heater drive cannot have corner offsets');
       const x = row.values?.[p.name] + (corner.offsets?.[p.name] ?? 0);
       if (!Number.isFinite(x)) return schema;
       for (const [key, names] of Object.entries(catalog.geometry)) {

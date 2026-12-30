@@ -1,0 +1,66 @@
+[
+  {
+    "text": "# origin:\\\\host\\share",
+    "reject": true
+  },
+  {
+    "text": "# origin=\\\\host\\share",
+    "reject": true
+  },
+  {
+    "text": "# \"\\\\host\\share\"",
+    "reject": true
+  },
+  {
+    "text": "# '\\\\host\\share'",
+    "reject": true
+  },
+  {
+    "text": "# \\\\?\\UNC\\host\\share",
+    "reject": true
+  },
+  {
+    "text": "# origin:D:\\archive",
+    "reject": true
+  },
+  {
+    "text": "# ANSYS_LICENSE_FILE=synthetic",
+    "reject": true
+  },
+  {
+    "text": "# AnSysLmD_LiCeNsE_FiLe=synthetic",
+    "reject": true
+  },
+  {
+    "text": "# lm_license_file=x",
+    "reject": true
+  },
+  {
+    "text": "# FLEXLM_LICENSE=x",
+    "reject": true
+  },
+  {
+    "text": "# ansys_license=x",
+    "reject": true
+  },
+  {
+    "text": "# ANSYSLI_SERVERS=x",
+    "reject": true
+  },
+  {
+    "text": "# lumapi",
+    "reject": true
+  },
+  {
+    "text": "# origin:splitter.sparam",
+    "reject": false
+  },
+  {
+    "text": "# ports: p1,p2,p3",
+    "reject": false
+  },
+  {
+    "text": "# licensed_review: required",
+    "reject": false
+  }
+]

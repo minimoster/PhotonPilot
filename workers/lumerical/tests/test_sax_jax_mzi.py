@@ -1,4 +1,5 @@
 """P2b-3. Only the optional CPU suite imports SAX/JAX."""
+from copy import deepcopy
 from hashlib import sha256
 from importlib.util import find_spec
 import json
@@ -13,7 +14,8 @@ from benchmarks.photonbench_mini.l2_reference import offline_run, paired_report,
 from benchmarks.photonbench_mini.m6_workstation import SUITE, case_spec, run_suite
 from photonpilot_worker.engines.sax_jax_solver import solve_mzi
 from photonpilot_worker.engines.sparam import write_sparam
-from photonpilot_worker.guardrails import backend_key, contract_digest
+from photonpilot_worker.guardrails import backend_key, contract_digest, preflight_guardrails
+from photonpilot_worker.physics_gates_v2 import validate_result_v2
 from photonpilot_worker.open_source_worker import OpenSourceWorker
 from photonpilot_worker.solvers import select
 from photonpilot_worker.solvers.l1_fdms import DependencyMissing
@@ -38,6 +40,21 @@ class Contract(unittest.TestCase):
                        dict(project_source=dict(spec["project_source"], builder_id="wdm_ring_bank"))):
             with self.assertRaisesRegex(ValueError, "GUARDRAIL_REJECTED"):
                 backend_key(dict(spec, **change))
+
+    def test_splitter_and_nominal_drive(self):
+        spec = circuit()
+        self.assertEqual(preflight_guardrails(spec)["diagnostic"]["code"], "GUARDRAIL_REJECTED")
+        spec.update(max_trials=2, max_cost_units=20, upstream_artifacts=[
+            dict(asset_id="splitter", role="sparam_compact_model", sha256="a"*64)])
+        for name, value in (("heater_power_mw", 5), ("p_pi_mw", 20)):
+            spec["parameters"].append(dict(name=name, target_object="heater", property=name, unit="mW"))
+            spec["candidates"][0]["values"][name] = value
+        spec["corners"].append(dict(id="hot", offsets={"heater_power_mw": 0}))
+        self.assertEqual(preflight_guardrails(spec)["status"], "ok")
+        spec["corners"][1]["offsets"]["heater_power_mw"] = 5
+        self.assertEqual(preflight_guardrails(spec)["diagnostic"]["code"], "GUARDRAIL_REJECTED")
+        with self.assertRaisesRegex(ValueError, "fixed nominal"):
+            select(spec)
 
     def test_no_fallback(self):
         with patch("photonpilot_worker.engines.sax_jax_solver.runtime", side_effect=DependencyMissing()):
@@ -97,6 +114,34 @@ class MZI(unittest.TestCase):
         self.assertAlmostEqual(result["candidate_results"][0]["metrics_map"]["insertion_loss_db"],
                                -10 * math.log10(min(power)), places=6)
 
+    def test_raw_evidence_required(self):
+        result = self.solve()["result"]
+        for kind in ("empty", "single", "zero", "mode", "metric"):
+            bad = deepcopy(result)
+            if kind in ("empty", "single"):
+                bad["s_matrix"] = bad["s_matrix"][:int(kind == "single")]
+            elif kind == "zero":
+                for row in bad["s_matrix"]:
+                    row["outputs"]["p2"] = [0., 0.]
+            elif kind == "mode":
+                bad["s_matrix"][0]["mode_indices"]["p2"] = 2
+            else:
+                bad["candidate_results"][0]["metrics_map"]["IL_max_db"] += .1
+            with self.assertRaises(ValueError):
+                validate_result_v2(bad, self.spec)
+
+    def test_reflection_port(self):
+        for metric in ("return_loss_db", "return_loss_min_db"):
+            for scope in ({}, dict(port_in="p1", port_out="p1", band_nm=[1547., 1551.])):
+                self.spec["goals_v2"] = [dict(id="rl", metric=metric, comparator="gte", threshold=20, **scope)]
+                result = select(self.spec).run(self.spec, upstream_files={"splitter": self.sp})
+                self.assertAlmostEqual(result["candidate_results"][0]["metrics_map"][metric],
+                                       -20 * math.log10(.02), places=6)
+        for metric, port in (("return_loss_db", "p2"), ("insertion_loss_db", "p1")):
+            self.spec["goals_v2"][0].update(metric=metric, port_out=port)
+            with self.assertRaises(ValueError):
+                select(self.spec).run(self.spec, upstream_files={"splitter": self.sp})
+
     def test_sparse_evidence(self):
         for port in ("p2", "p3"):
             self.fixture(port)
@@ -146,9 +191,25 @@ class MZI(unittest.TestCase):
         frozen = dict(execution_mode="demo", engine="interconnect", backend_id=BACKEND,
                       fidelity_tier="L1_fast_physics", stack_id="soi_220nm",
                       device_pack="interconnect_circuit", contract_digest=contract_digest())
-        worker.handle_job(dict(id="run", execution_mode="demo", required_capabilities=frozen,
-                               spec=self.spec, budget=dict(max_trials=1, max_cost_units=10, timeout_seconds=90)),
-                          "lease", "id")
+        good = dict(id="run", execution_mode="demo", required_capabilities=frozen,
+                    spec=self.spec, budget=dict(max_trials=1, max_cost_units=10, timeout_seconds=90))
+        bad = dict(good, id="bad", spec=dict(self.spec, upstream_artifacts=[]))
+        claims = iter([dict(run=bad, lease_token="first", lease_id="id1"),
+                       dict(run=good, lease_token="second", lease_id="id2")])
+
+        def claim():
+            item = next(claims, None)
+            if item is None:
+                worker.stop()
+                return {"run": None}
+            return item
+
+        with patch.object(worker, "claim_once", side_effect=claim):
+            worker.serve(poll_interval=0, heartbeat_interval=300)
+        failures = [c.args for c in client.post.call_args_list if c.args[0].endswith("/fail")]
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0][0], "/worker/runs/bad/fail")
+        self.assertEqual(failures[0][1]["diagnostic"]["code"], "GUARDRAIL_REJECTED")
         endpoint, payload = client.post.call_args.args
         self.assertTrue(endpoint.endswith("/complete"), endpoint)
         result = json.loads(payload)["result"]

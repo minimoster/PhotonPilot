@@ -863,6 +863,15 @@ func TestLegacyQueuedSnapshotMigrationM1(t *testing.T) {
 			Budget: Budget{MaxTrials: 1, TimeoutSeconds: 300}, RequireReview: true,
 			Spec: &validLegacySpec, RequiredCapabilities: nil, CreatedAt: now, UpdatedAt: now,
 		}
+		stale := st.Runs["run_legacy_ok"]
+		stale.ID = "run_stale"
+		frozen, err := resolveRequiredCapabilities(*stale.Spec)
+		if err != nil {
+			return err
+		}
+		frozen.ContractDigest = strings.Repeat("a", 64)
+		stale.RequiredCapabilities = &frozen
+		st.Runs[stale.ID] = stale
 		st.Runs["run_legacy_bad"] = Run{
 			ID: "run_legacy_bad", ProjectID: f.project.ID, Title: "Legacy broken", Request: "test",
 			Workflow: "design", Runtime: "demo", ExecutionMode: "demo", Status: "queued",
@@ -892,6 +901,19 @@ func TestLegacyQueuedSnapshotMigrationM1(t *testing.T) {
 	f.api, f.server = restarted, srv
 
 	snap := restarted.Store.Snapshot()
+	stale := snap.Runs["run_stale"]
+	if stale.Status != "failed" || stale.Diagnostic == nil || stale.RequiredCapabilities.ContractDigest != strings.Repeat("a", 64) || !strings.Contains(stale.Error, "contract_digest_changed") {
+		t.Fatalf("stale approval silently reused or mutated: %+v", stale)
+	}
+	found := false
+	for _, event := range snap.Events {
+		if event.RunID == stale.ID && event.Type == "contract_digest_changed" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("missing contract change event")
+	}
 	migrated := snap.Runs["run_legacy_ok"]
 	if migrated.Status != "queued" || migrated.RequiredCapabilities == nil || migrated.RequiredCapabilities.BackendID != "l0_analytic" {
 		t.Fatalf("valid legacy queued run not migrated: %+v", migrated)

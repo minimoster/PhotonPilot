@@ -37,11 +37,11 @@ OPEN_SOURCE_BACKEND_MODULES: dict[str, tuple[str, ...]] = {
 
 IMPLEMENTED_OPEN_SOURCE_BACKENDS: tuple[str, ...] = ("l1_sax_jax",)
 
-_WIN_DRIVE_RE = re.compile(r"(?i)(?:^|[^a-z0-9_])[a-z]:[\\/]")
-_WIN_UNC_RE = re.compile(r"""(?:^|[\s"'=(\[,;])\\\\(?:[A-Za-z0-9_.-]+\\|[?.]\\)""")
+_WIN_DRIVE_RE = re.compile(r"(?ai)(?:^|[^a-z0-9_])[a-z]:[\\/]")
+_WIN_UNC_RE = re.compile(r"""\\\\(?:[A-Za-z0-9_.-]+\\|[?.]\\)""")
 _LICENSE_LEAK_RE = re.compile(
-    r"(?i)\b(?:lm_license_file|ansyslmd_license_file|ansysli_servers|ansys_license|"
-    r"lumerical_python_path|lumerical_mapping_file|flexlm_license|lumapi)\b"
+    r"(?ai)\b(?:lm_license_file|ansyslmd_license_file|ansysli_servers|ansys_license(?:_file)?|"
+    r"lumerical_python_path|lumerical_mapping_file|flexlm_license(?:_file)?|lumapi)\b"
 )
 ALLOWED_REMOTE_TEXT_SUFFIXES = frozenset({".sparam", ".json", ".txt", ".csv"})
 
@@ -395,7 +395,14 @@ class OpenSourceWorker:
                     last_heartbeat = now
                 claim = self.claim_once()
                 if claim["run"] is not None:
-                    self.handle_job(claim["run"], claim.get("lease_token", ""), claim.get("lease_id", ""))
+                    try:
+                        self.handle_job(claim["run"], claim.get("lease_token", ""), claim.get("lease_id", ""))
+                    except Exception as exc:
+                        # handle_job already reports failures with the original lease.
+                        # Never retry the job or echo untrusted payloads here.
+                        if once:
+                            raise
+                        print(f"Open-source job stopped: {type(exc).__name__}", file=sys.stderr, flush=True)
                     if once:
                         return
                 elif once:
