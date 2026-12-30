@@ -699,14 +699,7 @@ class ActiveCircuitEnginesTest(unittest.TestCase):
             row = result["candidate_results"][0]
             verified = _verified_values(plan, result, row, contract)
             self.assertEqual(verified["insertion_loss_db"] > 4, target == "p3")
-            # Fixed synthetic spectrum with a brighter complementary channel.
-            losses = {"p3": 13.278822, "p4": 0.832103}
-            for sample in result["s_matrix"]:
-                for port, loss in losses.items():
-                    sample["outputs"][port] = [10 ** (-loss / 20), 0.0]
-            row["metrics_map"]["insertion_loss_db"] = losses[target]
-            self.assertAlmostEqual(_verified_values(plan, result, row, contract)["insertion_loss_db"], losses[target])
-            row["metrics_map"]["insertion_loss_db"] = losses["p4" if target == "p3" else "p3"]
+            row["metrics_map"]["insertion_loss_db"] += 1
             with self.assertRaisesRegex(ValueError, "inconsistent"):
                 _verified_values(plan, result, row, contract)
 

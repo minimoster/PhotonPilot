@@ -242,7 +242,10 @@ def validate_circuit_sparam(spec: dict[str, Any], sparam_model: dict[str, Any]) 
         if len(ports) == 3 and ports != ["p1", "p2", "p3"]:
             raise ValueError(f"1x2 MZI splitter .sparam requires canonical ports ['p1', 'p2', 'p3'], got {ports}")
         if len(ports) > 3:
-            if len(ports) != 4 or ports[0] != "p1" or set(ports) != {"p1", "p2", "p3", "p4"}:
+            required = {"p1", "p2", "p3"}
+            if spec.get("execution_mode") != "lumerical":
+                required.add("p4")
+            if len(ports) != 4 or len(set(ports)) != 4 or ports[0] != "p1" or not required.issubset(ports):
                 raise ValueError("Invalid four-port MZI coupler ports")
             if any((branch, "p1") not in by_pair for branch in ("p2", "p3")):
                 raise ValueError("Missing named MZI transmission blocks")
@@ -628,7 +631,7 @@ def _evaluate_circuit_trial(
             if has_refl and refl_list:
                 circuit_metrics["return_loss_min_db"] = round(min(-10.0 * math.log10(r) for r in refl_list), 6)
         else:
-            if sparam_model is not None:
+            if sparam_model is not None and pack_id == "interconnect_circuit" and builder_id == "thermo_optic_mzi_switch":
                 # The directional coupler exports named through (p2) and cross (p3) blocks.
                 # Canonicalize the local lookup only, preserving the original asset metadata.
                 sparam_model = dict(sparam_model, ports=["p1", "p2", "p3", "p4"])

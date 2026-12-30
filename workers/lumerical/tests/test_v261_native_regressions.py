@@ -1002,6 +1002,118 @@ class V261NativeRegressionsTest(unittest.TestCase):
             self.assertEqual(eme_res["solver_telemetry"]["status"], "not_converged")
             self.assertEqual(eme_res["evidence_bundle"]["gates"][0]["status"], "needs_review")
 
+    def test_mzi_calibration_requires_complete_outputs(self):
+        from benchmarks.photonbench_mini.l2_reference import offline_run, measurements
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = _icp_spec("")
+            spec.update(execution_mode="demo", solver_backend="l0_analytic", fidelity_tier="L0_analytic", max_cost_units=1)
+            spec["wavelength_nm"].update(start=1530, stop=1570, points=9)
+            del spec["upstream_artifacts"]
+            dc = dict(spec, engine="fdtd", device_pack="directional_coupler",
+                      project_source=dict(spec["project_source"], builder_id="dc"),
+                      parameters=[dict(name="gap", target_object="coupler_region", property="gap", unit="nm", bounds=[80, 800])],
+                      candidates=[dict(id="dc0", values=dict(gap=320))],
+                      goals_v2=[dict(id="il", metric="IL_max_db", comparator="lte", threshold=20)],
+                      port_mappings=[dict(port_id=k, monitor_object=k, result_dataset="S", mode_index=1)
+                                     for k in ("p1", "p3", "p2", "p4")])
+            from photonpilot_worker.solvers import select
+            select(dc).run(dc, work_dir=root)
+            sp = root / "artifacts/directional_coupler.sparam"
+            spec["wavelength_nm"].update(start=1545, stop=1555, points=3)
+            for files in ({}, {"mmi": sp}):
+                if files:
+                    spec["upstream_artifacts"] = [dict(role="sparam_compact_model", asset_id="mmi",
+                                                       sha256=hashlib.sha256(sp.read_bytes()).hexdigest())]
+                clean = offline_run(spec, upstream_files=files)
+                values, _ = measurements(clean, "L0_analytic", upstream_files=files)
+                self.assertAlmostEqual(values["c0", "nominal"]["insertion_loss_db"], 0.898062 if files else 120, places=6)
+                if not files:
+                    # Both outputs can be dark locally if transmission exists outside the band.
+                    band = deepcopy(spec)
+                    band["goals_v2"][0]["band_nm"] = [1549, 1551]
+                    local = offline_run(band)
+                    local["result"]["s_matrix"][1]["outputs"]["p4"] = [0, 0]
+                    attach_evidence_v2(band, local["result"])
+                    checked, _ = measurements(local, "L0_analytic")
+                    self.assertEqual(checked["c0", "nominal"]["insertion_loss_db"], 120)
+                for bad in ("missing", "extra", "middle", "zero"):
+                    with self.subTest(bad=bad, asset=bool(files)):
+                        record = deepcopy(clean)
+                        for j, sample in enumerate(record["result"]["s_matrix"]):
+                            out = sample["outputs"]
+                            if bad == "missing":
+                                del out["p4"]
+                            elif bad == "extra":
+                                out["aux"] = [0, 0]
+                            elif bad == "middle" and j == 1:
+                                out["aux"] = out.pop("p4")
+                            elif bad == "zero":
+                                out["p3"] = out["p4"] = [0, 0]
+                        attach_evidence_v2(spec, record["result"])
+                        with self.assertRaises(ValueError):
+                            measurements(record, "L0_analytic", upstream_files=files)
+
+
+    def test_mzi_named_coupler_and_calibration(self):
+        from benchmarks.photonbench_mini.l2_reference import offline_run, measurements
+        from photonpilot_worker.solvers import select
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for names in (("p1", "p2", "p3", "p4"), ("in", "bar", "cross", "aux"), ("p1", "p2", "p3", "aux")):
+                with self.subTest(names=names):
+                    sp = root / "dc.sparam"
+                    outputs = dict(zip(names, ([0.02, 0], [0.76, 0], [0, -0.60], [0.001, 0])))
+                    write_sparam(sp, [
+                        dict(candidate_id="c0", corner_id="nominal", wavelength_nm=wl, port_in=names[0], outputs=outputs)
+                        for wl in (1545, 1547.5, 1550, 1552.5, 1555)
+                    ], ports=list(names))
+                    spec = _icp_spec(hashlib.sha256(sp.read_bytes()).hexdigest())
+                    files = {"mmi": sp}
+                    if names[0] == "p1" and names[-1] == "aux":
+                        tr = {"wavelength_nm": [1545, 1550, 1555], "TE0 transmission": [0.89j] * 3}
+                        r = InterconnectSolverAdapter(api=_make_api(icp_tr=tr)).run(spec, work_dir=root / "ona", upstream_files=files)
+                        self.assertAlmostEqual(r["candidate_results"][0]["metrics_map"]["insertion_loss_db"], 1.0122, places=6)
+                        continue
+                    spec.update(execution_mode="demo", solver_backend="l0_analytic", fidelity_tier="L0_analytic", max_cost_units=1)
+                    spec["wavelength_nm"]["points"] = 5
+                    if names[0] == "in":
+                        spec["device_pack"] = spec["project_source"]["builder_id"] = "mzi_interferometer"
+                        spec["parameters"] = [dict(name="arm_length", target_object="mzi_arms", property="x span", unit="um", bounds=[10, 5000])]
+                        spec["candidates"][0]["values"] = {"arm_length": 200}
+                        r = select(spec).run(spec, upstream_files=files)
+                        self.assertAlmostEqual(r["candidate_results"][0]["metrics_map"]["insertion_loss_db"], 13.278822, places=6)
+                        continue
+                    for port, expected in (("p3", 13.278822179), ("p4", 0.832103233)):
+                        if port == "p4":
+                            spec["goals_v2"][0].update(port_in="p1", port_out=port)
+                        record = offline_run(spec, upstream_files=files)
+                        self.assertEqual(record["pairing_contract"]["signal_ports"], [port])
+                        measured, _ = measurements(record, "L0_analytic", upstream_files=files)
+                        self.assertAlmostEqual(measured["c0", "nominal"]["insertion_loss_db"], expected, places=8)
+                        self.assertEqual(record["result"]["candidate_results"][0]["numeric_passes"], port == "p4")
+
+    def test_mzi_ona_mapped_channel(self):
+        from benchmarks.photonbench_mini.l2_reference import build_pairing_contract, measurements, L2
+
+        for port in ("p2", "p3"):
+            with tempfile.TemporaryDirectory() as tmp:
+                spec = _icp_spec("")
+                del spec["upstream_artifacts"]
+                spec["port_mappings"] = [dict(port_id=k, monitor_object=k, result_dataset="S", mode_index=1) for k in ("p1", port)]
+                spec["goals_v2"][0].update(port_in="p1", port_out=port)
+                tr = {"wavelength_nm": [1545, 1550, 1555], "TE0 transmission": [0.9j] * 3}
+                r = InterconnectSolverAdapter(api=_make_api(icp_tr=tr)).run(spec, work_dir=Path(tmp))
+                record = dict(spec=spec, result=attach_evidence_v2(spec, r), elapsed_s=0.1, mock_session=True)
+                measured, _ = measurements(record, L2)
+                self.assertAlmostEqual(measured["c0", "nominal"]["insertion_loss_db"], 0.915150, places=6)
+                spec["goals_v2"][0]["port_out"] = "p3" if port == "p2" else "p2"
+                with self.assertRaises(ValueError):
+                    build_pairing_contract(spec, r)
+
+
     def test_builtin_ona_band_uses_observed_channel(self):
         spec = _icp_spec("")
         del spec["upstream_artifacts"]

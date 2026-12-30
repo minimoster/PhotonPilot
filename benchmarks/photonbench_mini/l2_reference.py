@@ -413,19 +413,28 @@ def build_pairing_contract(spec, result=None, *, upstream_files=None):
         elif has_sparam:
             upstream_planes = {"p1": 0.0, "p2": 0.0, "p3": 0.0}
 
-        single_output = spec.get("execution_mode") == "lumerical" or (
-            has_sparam and len(upstream_planes) == 3
-        )
-        if single_output and obs_ports is not None and set(obs_ports) - {"p1", "p2"}:
+        native = spec.get("execution_mode") == "lumerical"
+        splitter = has_sparam and len(upstream_planes) == 3
+        if native:
+            mapped = ports_for_pack(pack_id, builder, spec.get("port_mappings"))
+            if len(mapped) < 2 or mapped[0] != p_in or mapped[1] == p_in:
+                raise ValueError("Invalid ONA channel mapping")
+            default_port = mapped[1]
+            allowed = {default_port}
+            valid_outputs = (allowed,)
+        else:
+            default_port = "p2" if splitter else "p3"
+            allowed = {"p2"} if splitter else {"p3", "p4"}
+            required = {"p2"} if splitter else {"p2", "p3", "p4"}
+            valid_outputs = (required, required | {"p1"})
+        # _observed_s_ports checks that every wavelength and trial has the same outputs.
+        if obs_ports is not None and set(obs_ports) not in valid_outputs:
             raise ValueError("Pairing contract mismatch on MZI signal_ports")
-        default_port = "p2" if single_output else "p3"
         targets = {g.get("port_out") or default_port for g in spec["goals_v2"]}
-        if len(targets) != 1 or not targets <= ({"p2"} if single_output else {"p3", "p4"}):
+        if len(targets) != 1 or not targets <= allowed:
             raise ValueError("Invalid or conflicting MZI output ports")
         signal_ports = list(targets)
-        if obs_ports is not None and signal_ports[0] not in obs_ports:
-            raise ValueError("Missing circuit transmission evidence")
-        topology = "1x2_splitter_y_branch_mzi" if signal_ports == ["p2"] else "2x2_mzi_switch"
+        topology = "1x2_splitter_y_branch_mzi" if native or splitter else "2x2_mzi_switch"
         formulas = {}
         for goal in spec["goals_v2"]:
             metric = goal["metric"]
@@ -576,6 +585,12 @@ def _verified_values(spec, result, row, contract=None):
     elif engine == "interconnect" and spec["project_source"].get("builder_id") == "thermo_optic_mzi_switch":
         contract = contract or build_pairing_contract(spec, result)
         samples = _samples(spec, result, key, expected_port_in=contract["excitation_port"])
+        # Check the entire trial before band selection. A single dark channel is valid.
+        channels = contract["signal_ports"] if spec["execution_mode"] == "lumerical" else (
+            ("p2",) if contract["reference_planes"]["topology"] == "1x2_splitter_y_branch_mzi" else ("p3", "p4")
+        )
+        if not any(any(s["outputs"][port]) for s in samples for port in channels):
+            raise ValueError("Zero MZI transmission across the entire spectrum")
         raw = {}
         for goal in spec["goals_v2"]:
             if goal["metric"] not in ("insertion_loss_db", "IL_max_db") or goal.get("port_in", "p1") != "p1":
