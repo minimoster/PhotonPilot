@@ -114,6 +114,37 @@ class MZI(unittest.TestCase):
         self.assertAlmostEqual(result["candidate_results"][0]["metrics_map"]["insertion_loss_db"],
                                -10 * math.log10(min(power)), places=6)
 
+    def test_full_spectrum_aliases_are_order_independent(self):
+        self.spec["parameters"].append(dict(name="delta_length_um", target_object="wg_arm_1",
+                                            property="length", unit="um", bounds=[0., 500.]))
+        self.spec["candidates"][0]["values"]["delta_length_um"] = 20.
+        # The largest reflection lies outside the goal band.
+        write_sparam(self.sp, [
+            dict(candidate_id="baseline", corner_id="nominal", port_in="p1", wavelength_nm=wl,
+                 outputs={"p1": [.1 if wl == 1545 else .02, 0.], "p2": [.68, 0.], "p3": [.68, 0.]})
+            for wl in (1545., 1547.5, 1550., 1552.5, 1555.)], ports=["p1", "p2", "p3"])
+        self.pin()
+        for canonical, aliases, port, expected in (
+            ("insertion_loss_db", ("il_db",), "p2", 2.026362),
+            ("IL_max_db", ("il_max_db",), "p2", 2.026362),
+            ("extinction_ratio_db", ("er_db", "ER_db"), "p2", 1.609851),
+            ("ER_min_db", ("er_min_db",), "p2", 1.609851),
+            ("return_loss_min_db", ("return_loss_db", "rl_min_db"), "p1", 20.),
+        ):
+            band = dict(id="band", metric=canonical, port_in="p1", port_out=port,
+                        band_nm=[1547., 1551.], comparator="lte", threshold=1.)
+            full = [dict(id=a, metric=a, comparator="lte", threshold=1.) for a in aliases]
+            for goals in ([band, *full], [*full, band]):
+                with self.subTest(metric=canonical, first=goals[0]["id"]):
+                    self.spec["goals_v2"] = goals
+                    result = select(self.spec).run(self.spec, upstream_files={"splitter": self.sp})
+                    validate_result_v2(result, self.spec)
+                    row = result["candidate_results"][0]
+                    self.assertNotEqual(row["metrics_map"][canonical], expected)
+                    for alias in aliases:
+                        self.assertAlmostEqual(row["metrics_map"][alias], expected, places=5)
+                        self.assertFalse(row["goal_verdicts"][alias])
+
     def test_raw_evidence_required(self):
         result = self.solve()["result"]
         for kind in ("empty", "single", "zero", "mode", "metric"):

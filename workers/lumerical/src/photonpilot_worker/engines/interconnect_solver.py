@@ -1064,7 +1064,9 @@ class InterconnectSolverAdapter(RegisteredAdapter):
         summary_metrics: dict[str, float] = {}
 
         for cid, kid, data in trial_outputs:
-            metrics_map = dict(data["circuit_metrics"])
+            # Scoped goals overwrite output keys, never the source for full-spectrum aliases.
+            full_spectrum = data["circuit_metrics"]
+            metrics_map = dict(full_spectrum)
             nom = nominal_by_cid.get(cid)
             if nom is not None:
                 metrics_map["ER_change_max_db"] = round(
@@ -1163,8 +1165,8 @@ class InterconnectSolverAdapter(RegisteredAdapter):
                 else:
                     if m_key not in metrics_map:
                         alias = _CIRCUIT_METRIC_ALIASES.get(m_key)
-                        if alias and alias in metrics_map:
-                            metrics_map[m_key] = metrics_map[alias]
+                        if alias and alias in full_spectrum:
+                            metrics_map[m_key] = full_spectrum[alias]
                         else:
                             raise ValueError(f"Metric '{m_key}' required by goal '{g['id']}' was not produced by engine 'interconnect'")
                     val = float(metrics_map[m_key])
