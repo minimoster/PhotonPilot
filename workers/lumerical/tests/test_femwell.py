@@ -1,0 +1,137 @@
+from copy import deepcopy
+from importlib.util import find_spec
+import os
+import sys
+import unittest
+from unittest.mock import Mock, patch
+
+from benchmarks.photonbench_mini.l2_reference import L1, OFFLINE, compare, measurements, offline_run
+from benchmarks.photonbench_mini.m6_workstation import SUITE, case_spec
+from photonpilot_worker.engines import femwell_solver as fem
+from photonpilot_worker.guardrails import preflight_guardrails
+from photonpilot_worker.open_source_worker import probe_open_source_capabilities
+from photonpilot_worker.physics_gates_v2 import validate_result_v2
+from photonpilot_worker.solvers import select
+from photonpilot_worker.solvers.l1_fdms import DependencyMissing
+from photonpilot_worker.worker import femwell_environment, femwell_missing
+
+
+def strip():
+    spec = case_spec(next(c for c in SUITE if c.name == "waveguide"))
+    return dict(spec, solver_backend="l1_femwell", fidelity_tier=L1, max_cost_units=10)
+
+
+class Contract(unittest.TestCase):
+    def test_uninstalled_backend(self):
+        if find_spec("femwell") is not None or sys.platform != "linux":
+            self.skipTest("requires a Linux environment without the extra")
+        self.assertNotIn("l1_femwell", probe_open_source_capabilities(implemented_backends=("l1_femwell",))["backends"])
+        with self.assertRaisesRegex(DependencyMissing, "dependency_missing"):
+            select(strip()).run(strip())
+
+    def test_scope_and_settings(self):
+        s = strip()
+        self.assertEqual(preflight_guardrails(s)["backend_id"], "l1_femwell")
+        for change in (dict(engine="mode_eme"), dict(device_pack="rib_waveguide"),
+                       dict(solver_backend="l1_pymeep"), dict(fidelity_tier="L0_analytic"),
+                       dict(execution_mode="lumerical"),
+                       *(dict(project_source=dict(s["project_source"], **v)) for v in (
+                           dict(builder_id="rib"), dict(stack_id="sin_400nm"), dict(stack_id="custom")))):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "GUARDRAIL_REJECTED"):
+                select(dict(s, **change))
+        for k in (dict(mesh_nm=1), dict(boundary_um=8), dict(boundary_condition="PML"),
+                  dict(num_modes=1), dict(thermal_margin_um=10)):
+            bad = dict(s, solver_settings=k)
+            self.assertEqual(preflight_guardrails(bad)["diagnostic"]["code"], "GUARDRAIL_REJECTED")
+            with self.assertRaisesRegex(ValueError, "GUARDRAIL_REJECTED"):
+                select(bad).run(bad)
+
+    def test_no_fallback(self):
+        s = strip()
+        with patch.object(sys, "platform", "linux"), patch.object(fem, "version", return_value="bad"), \
+                patch.object(fem.platform, "release", return_value="linux"):
+            with self.assertRaises(DependencyMissing):
+                select(s).run(s)
+        with patch.object(sys, "platform", "win32"):
+            with self.assertRaisesRegex(ValueError, "GUARDRAIL_REJECTED"):
+                select(s).run(s)
+        with patch.object(fem.platform, "release", return_value="4.4.0-19041-Microsoft"):
+            with self.assertRaisesRegex(ValueError, "GUARDRAIL_REJECTED"):
+                select(s).run(s)
+        with patch("subprocess.run", return_value=Mock(returncode=-11)):
+            self.assertEqual(femwell_missing(), ["femwell"])
+        with patch.dict(os.environ, {"ANSYS_LICENSE_FILE": "synthetic", "WORKER_TOKEN": "unused",
+                                     "OPEN_SOURCE_WORKER_TOKEN": "unused", "LUMERICAL_MAPPING_FILE": "unused"}):
+            self.assertFalse(set(femwell_environment()) & {"ANSYS_LICENSE_FILE", "WORKER_TOKEN",
+                                                        "OPEN_SOURCE_WORKER_TOKEN", "LUMERICAL_MAPPING_FILE"})
+
+    def test_capabilities(self):
+        with patch.object(sys, "platform", "linux"), \
+                patch("photonpilot_worker.open_source_worker.femwell_missing", return_value=[]):
+            def caps(kind, platform):
+                return probe_open_source_capabilities(runtime_kind=kind, platform_name=platform,
+                                                      find_spec_fn=lambda name: name if name == "femwell" else None)
+            for kind, platform in (("linux", "linux"), ("wsl2-linux", "linux-wsl2")):
+                ready = caps(kind, platform)
+                self.assertEqual(ready["backends"], ["l1_femwell"])
+                self.assertEqual(ready["engines"], ["mode_fde"])
+                self.assertEqual(ready["packs"], ["strip_waveguide"])
+                self.assertEqual(ready["stacks"], ["soi_220nm"])
+            self.assertFalse(caps("windows-native", "windows")["backends"])
+            self.assertFalse(caps("linux", "darwin")["backends"])
+
+
+@unittest.skipUnless(sys.platform == "linux" and find_spec("femwell"), "install the Linux femwell extra")
+class VectorFDE(unittest.TestCase):
+    def test_strip_convergence_and_evidence(self):
+        s = strip()
+        records = [offline_run(dict(s, solver_settings=dict(mesh_nm=h, boundary_um=d)))
+                   for h, d in [(40, 2), (20, 2), (10, 2), (20, 3)]]
+        coarse, middle, fine, expanded = [
+            measurements(record, L1)[0]["baseline", "nominal"]["neff"] for record in records
+        ]
+        self.assertLess(abs(fine - middle), abs(middle - coarse))
+        self.assertLess(abs(fine - middle), 0.004)
+        self.assertLess(abs(expanded - middle), 1e-4)
+        self.assertTrue(2.43 < fine < 2.46)
+        rec = records[1]
+        r = rec["result"]
+        self.assertEqual((r["provenance"], r["validation_status"]), ("open-numerical", "needs_review"))
+        self.assertEqual(rec["pairing_contract"]["boundary_condition"], "Metal")
+        self.assertGreater(r["mode_table"][0]["overlap"], .95)
+        self.assertLess(r["mode_table"][1]["overlap"], .1)
+        self.assertIsNone(r["solver_telemetry"]["residual"])
+        self.assertNotIn("IL_max_db", r["candidate_results"][0]["metrics_map"])
+        for mutation in ("empty", "swapped", "neff", "width_nm", "te_fraction", "mesh_nm"):
+            bad = deepcopy(r)
+            if mutation == "empty":
+                bad["mode_table"].clear()
+            elif mutation == "swapped":
+                bad["mode_table"].reverse()
+            else:
+                bad["candidate_results"][0]["metrics_map"][mutation] += .01
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                validate_result_v2(bad, rec["spec"])
+        ref = dict(s, solver_backend="l0_analytic", fidelity_tier="L0_analytic", max_cost_units=1)
+        with self.assertRaisesRegex(ValueError, "boundary_condition"):
+            compare(rec, offline_run(ref), OFFLINE)
+        compare(rec, offline_run(dict(ref, solver_settings={"boundary_condition": "Metal"})), OFFLINE)
+
+    def test_normalized_geometry_and_mode_selection(self):
+        s = strip()
+        s["parameters"][0].update(unit="um", bounds=[.3, .7])
+        s["candidates"][0]["values"]["width"] = .45
+        s["wavelength_nm"].update(start=1500, stop=1540)
+        r = select(s).run(s)
+        m = r["candidate_results"][0]["metrics_map"]
+        self.assertEqual((m["width_nm"], m["wavelength_nm"]), (450, 1520))
+        self.assertTrue(2 < m["neff"] < 2.44)
+        *mesh, _ = fem.runtime()
+        def mode(n, te):
+            return Mock(n_eff=n, te_fraction=te)
+        with patch.object(fem, "runtime", return_value=(*mesh, Mock(return_value=[mode(1.7, .05), mode(2.4, .98)]))):
+            self.assertEqual(select(s).run(s)["mode_table"][0]["neff"], 2.4)
+        for first in (mode(2.4, .02), mode(1.7, .99), mode(complex(2.4, .1), .98), mode(float("nan"), .98)):
+            with patch.object(fem, "runtime", return_value=(*mesh, Mock(return_value=[first, mode(1.7, .05)]))):
+                with self.assertRaises(ValueError):
+                    select(s).run(s)

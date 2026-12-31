@@ -485,11 +485,32 @@ class Client:
         return digest, target
 
 
-def sax_environment():
+def numerical_environment():
     allowed = {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE",
                "APPDATA", "LOCALAPPDATA", "LD_LIBRARY_PATH"}
     return {**{k: os.environ[k] for k in allowed if k in os.environ},
-            "PYTHONPATH": str(Path(__file__).resolve().parents[1]), "JAX_PLATFORMS": "cpu"}
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+
+
+def sax_environment():
+    return {**numerical_environment(), "JAX_PLATFORMS": "cpu"}
+
+
+def femwell_environment():
+    return {**numerical_environment(), "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1", "MPLBACKEND": "Agg"}
+
+
+def femwell_missing() -> list[str]:
+    try:
+        probe = subprocess.run(
+            [sys.executable, "-c", "from photonpilot_worker.engines.femwell_solver import smoke; smoke(); print('femwell-ok')"],
+            env=femwell_environment(), timeout=45, capture_output=True, check=False)
+        if probe.returncode == 0 and probe.stdout.strip().endswith(b"femwell-ok"):
+            return []
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ["femwell"]
 
 
 def sax_missing(python: str) -> list[str]:
@@ -839,7 +860,10 @@ class Worker:
                     raise FileNotFoundError("Configured PHOTONPILOT_L1_PYTHON executable was not found on PATH")
             command = [python_bin, "-m", "photonpilot_worker.execute", "--job-file", str(job_file), "--result-file", str(result_file), "--work-dir", str(work_dir), "--source-file", str(source.resolve())]
             # Provider and control-plane tokens are not passed to the solver child.
-            child_env = sax_environment() if spec.get("solver_backend") == "l1_sax_jax" else solver_environment()
+            if spec.get("solver_backend") == "l1_femwell":
+                child_env = femwell_environment()
+            else:
+                child_env = sax_environment() if spec.get("solver_backend") == "l1_sax_jax" else solver_environment()
             # Progress includes µm; redirected logs must also work on Windows GBK hosts.
             child_env["PYTHONIOENCODING"] = "utf-8"
             # The job cwd differs from the worker cwd; preserve import/config

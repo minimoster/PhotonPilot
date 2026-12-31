@@ -590,7 +590,7 @@ def compute_trial_metrics_and_verdicts(
             pack_id, ports, s_by_wl, nominal_s_by_wl=nom_s, builder_id=builder_id, port_in=source))
         if is_native_mmi:
             _mmi_metrics(base_metrics, trial_data, spec)
-    else:
+    elif spec.get("solver_backend") != "l1_femwell":
         # FDE-only fallback if a goal asks for IL/bend loss from propagation loss
         loss_cm = base_metrics.get("loss_db_cm", 0.0)
         base_metrics.setdefault("IL_max_db", round(loss_cm * 0.002 + base_metrics.get("bend_loss_db", 0.0), 6))

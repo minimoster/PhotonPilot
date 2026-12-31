@@ -287,8 +287,27 @@ func validateGuardrails(s Spec) error {
 		}
 	}
 	seenCanonical := map[string]bool{}
+	femwell := s.SolverBackend == "l1_femwell"
+	if femwell {
+		if s.MaxTrials != 1 || len(s.UpstreamArtifacts) != 0 || len(s.PortMappings) != 0 {
+			return rejectPDK("Femwell requires one nominal cross-section without ports or assets")
+		}
+		mesh, margin := femwellGrid(s)
+		if !within(mesh, 10, min(40, l["max_mesh_nm"])) || !within(margin, max(1, l["min_boundary_um"]), 3) ||
+			mesh*nCore*l["min_ppw"] > w.Start {
+			return rejectPDK("unsupported Femwell grid")
+		}
+		if k := s.SolverSettings; k != nil && (k.NumModes != nil && *k.NumModes != 2 ||
+			!member(k.BoundaryCondition, "", "Metal") || k.PPW != nil || k.PML != nil || k.Thermal != nil ||
+			k.DeltaK != nil || k.MeshAccuracy != nil || k.SimulationTimeFS != nil || k.AutoShutoffMin != nil) {
+			return rejectPDK("unsupported Femwell settings")
+		}
+	}
 	for _, p := range s.Parameters {
 		canon := canonicalParam(s.DevicePack, p.Name)
+		if femwell && !member(canon, "width", "height") {
+			return rejectPDK("Femwell requires width or height")
+		}
 		if seenCanonical[canon] {
 			return fmt.Errorf("SCHEMA_ERROR: duplicate canonical parameter %s", canon)
 		}
@@ -317,6 +336,9 @@ func validateGuardrails(s Spec) error {
 					if !ok {
 						return fmt.Errorf("SCHEMA_ERROR: incompatible unit for %s", p.Name)
 					}
+					if femwell && (canon == "width" && converted > 1000 || canon == "height" && converted > 300) {
+						return rejectPDK("Femwell cross-section exceeds supported domain")
+					}
 					if !within(converted, rule.Min, rule.Max) {
 						return rejectPDK("device geometry or bounds")
 					}
@@ -325,6 +347,9 @@ func validateGuardrails(s Spec) error {
 		}
 	}
 	for _, g := range s.GoalsV2 {
+		if femwell && (!member(g.Metric, "neff", "te_fraction") || len(g.BandNM) != 0 || g.PortIn != "" || g.PortOut != "") {
+			return rejectPDK("Femwell only supports fundamental neff and TE fraction at the middle sample")
+		}
 		m, x, lower := strings.ToLower(g.Metric), g.Threshold, g.Comparator == "gte"
 		if slices.Contains(pdk.Ratios, m) && (lower && x > 1 || !lower && x < 0) || slices.Contains(pdk.Loss, m) && !lower && x < 0 {
 			return rejectPDK("passivity")

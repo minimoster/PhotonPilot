@@ -41,6 +41,11 @@ def _sax(adapter, spec, **options):
     return adapter._solve(spec, dispatch=lambda offline, native: offline(True), **options)
 
 
+def _femwell(adapter, spec, **options):
+    from ..engines.femwell_solver import solve
+    return solve(spec, **options)
+
+
 def _native(adapter, spec, **options):
     try:
         return adapter._solve(spec, dispatch=lambda offline, native: native(), **options)
@@ -49,6 +54,7 @@ def _native(adapter, spec, **options):
 
 
 register("l1_sax_jax", _sax)
+register("l1_femwell", _femwell)
 register("l0_analytic", _analytic)
 register("l1_scipy_fdms", _scipy)
 register("l1_scipy_fvm", _scipy)

@@ -27,7 +27,7 @@ jobs:
           python -m pip install './workers/lumerical[physics]'
           python -c 'import sys, numpy, scipy; print(sys.executable, sys.version, "NumPy", numpy.__version__, "SciPy", scipy.__version__)'
       - run: npm ci --no-audit --no-fund
-      - name: Run checks and require four numerical passes
+      - name: Run checks and require numerical and optional-backend guards
         shell: bash
         env:
           PYTHON_BIN: ${{ steps.python.outputs.python-path }}
@@ -39,6 +39,8 @@ jobs:
 
           lines = Path(sys.argv[1]).read_text(errors="replace").splitlines()
           for case in (
+              "test_femwell.Contract.test_uninstalled_backend",
+              "test_femwell.Contract.test_scope_and_settings",
               "test_thermal_trenches.ThermalTrenches.test_fixed_pitch_air_trenches",
               "test_l1_fdms.FDMS.test_adiabatic_thermal_subpixel_continuity",
               "test_l1_fdms.FDMS.test_eigensolve_thermal_and_evidence",
@@ -47,7 +49,7 @@ jobs:
               prefix = f"{case.split('.')[-1]} ({case}) ... "
               results = [line for line in lines if line.startswith(prefix)]
               if results != [prefix + "ok"]:
-                  sys.exit(f"Expected one numerical pass for {case}, got {results}")
+                  sys.exit(f"Expected one pass for {case}, got {results}")
           PY
       - run: npm run test:integration
       - name: Go race detector

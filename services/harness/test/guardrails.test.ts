@@ -251,6 +251,15 @@ test('directions never reflect numbers or layout summaries and messages clip at 
   }
 });
 
+test('Femwell is explicit and accepts only an unscoped SOI strip modal goal', () => {
+  const spec = base();
+  Object.assign(spec, { solver_backend: 'l1_femwell', fidelity_tier: 'L1_fast_physics', max_cost_units: 10 });
+  spec.goals_v2 = [{ id: 'index', metric: 'neff', comparator: 'gte', threshold: 2 }];
+  assert.equal(validateV2(spec, request).solver_backend, 'l1_femwell');
+  spec.goals_v2[0].band_nm = [1540, 1560];
+  assert.throws(() => validateV2(spec, request), /GUARDRAIL_REJECTED/);
+});
+
 test('solver_backend is optional, stack-aware and never silently replaced', () => {
   const spec = base();
   const validate = () => validateV2(spec, request);

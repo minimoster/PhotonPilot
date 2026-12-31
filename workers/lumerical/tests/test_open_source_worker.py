@@ -86,9 +86,11 @@ class OpenSourceCapabilityAndDigestTests(unittest.TestCase):
         probe = patch("photonpilot_worker.open_source_worker.sax_missing", return_value=["sax", "jax"])
         probe.start()
         self.addCleanup(probe.stop)
-        caps_all_present = probe_open_source_capabilities(find_spec_fn=lambda _: object())
+        with patch("photonpilot_worker.open_source_worker.femwell_missing", return_value=["femwell"]), \
+                patch("sys.platform", "linux"):
+            caps_all_present = probe_open_source_capabilities(find_spec_fn=lambda _: object(), runtime_kind="linux", platform_name="linux")
         self.assertEqual(caps_all_present["backends"], [])
-        self.assertEqual(caps_all_present["missing_dependencies"], {"l1_sax_jax": ["sax", "jax"]})
+        self.assertEqual(caps_all_present["missing_dependencies"], {"l1_sax_jax": ["sax", "jax"], "l1_femwell": ["femwell"]})
 
         # When an enabled open-source backend is implemented AND deps exist, it is advertised;
         # missing scipy removes it cleanly without falling back.
@@ -141,8 +143,9 @@ class OpenSourceCapabilityAndDigestTests(unittest.TestCase):
 
         # --probe-only succeeds cleanly with no token and outputs contract_digest.
         buf = io.StringIO()
-        with patch("sys.stdout", buf), patch("photonpilot_worker.open_source_worker.sax_missing",
-                                              return_value=["sax", "jax"]):
+        with patch("sys.stdout", buf), \
+                patch("photonpilot_worker.open_source_worker.sax_missing", return_value=["sax", "jax"]), \
+                patch("photonpilot_worker.open_source_worker.femwell_missing", return_value=["femwell"]):
             rc = open_source_main(["--probe-only"])
         self.assertEqual(rc, 0)
         probed = json.loads(buf.getvalue())

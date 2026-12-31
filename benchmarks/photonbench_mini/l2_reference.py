@@ -150,6 +150,8 @@ def _metric_unit(metric):
 
 def _boundary_condition_for_spec(spec):
     engine = spec["engine"]
+    if spec.get("solver_backend") == "l1_femwell":
+        return "Metal"
     if engine == "heat":
         return "bottom_isothermal_sink_300K_adiabatic_sides"
     if engine == "interconnect":
@@ -171,7 +173,11 @@ def extract_numerical_settings(spec, result=None):
             backend = checked_spec(spec)[2]
         except Exception:
             backend = None
-    if backend == "l1_scipy_fdms":
+    if backend == "l1_femwell":
+        out.setdefault("mesh_nm", 20)
+        out.setdefault("boundary_um", 2)
+        out.setdefault("num_modes", 2)
+    elif backend == "l1_scipy_fdms":
         out.setdefault("eim_dx_um", 0.035)
         out.setdefault("eim_extent_um", 4.0)
     elif backend == "l1_scipy_fvm":
@@ -572,6 +578,8 @@ def _verified_values(spec, result, row, contract=None):
         if len(modes) != 1 or not is_finite(modes[0].get("neff")):
             raise ValueError("Missing or ambiguous fundamental mode evidence")
         raw = {"neff": modes[0]["neff"]}
+        if spec.get("solver_backend") == "l1_femwell" and any(g["metric"] == "te_fraction" for g in spec["goals_v2"]):
+            raw["te_fraction"] = modes[0]["overlap"]
     elif engine == "heat":
         thermal = result.get("thermal_summary") or {}
         peak = thermal.get("max_k")

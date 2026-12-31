@@ -440,6 +440,51 @@ func validateCircuitTrial(s Spec, samples []SMatrixSample, row CandidateResult) 
 	return nil
 }
 
+func femwellGrid(s Spec) (float64, float64) {
+	mesh, margin := 20.0, 2.0
+	if k := s.SolverSettings; k != nil {
+		if k.MeshNM != nil {
+			mesh = *k.MeshNM
+		}
+		if k.Boundary != nil {
+			margin = *k.Boundary
+		}
+	}
+	return mesh, margin
+}
+
+func validateFemwell(r Result, s Spec) error {
+	if r.SolverAdapter != "mode_fde_femwell" || len(r.ModeTable) != 2 || len(r.SMatrix) != 0 ||
+		len(r.ProducedArtifacts) != 0 || len(r.CandidateResults) != 1 || len(s.Candidates) != 1 {
+		return fmt.Errorf("invalid Femwell mode evidence")
+	}
+	m := r.CandidateResults[0].MetricsMap
+	a, b := r.ModeTable[0], r.ModeTable[1]
+	if a.ModeIndex != 1 || b.ModeIndex != 2 || !within(a.Overlap, 0, 1) || a.Overlap <= .5 ||
+		!within(b.Overlap, 0, 1) || !finite(a.Neff) || !finite(b.Neff) || b.Neff <= 0 || a.Neff-b.Neff <= 1e-6 ||
+		!within(m["n_clad"], 1, 2) || !within(m["n_core"], 3, 4) || a.Neff <= m["n_clad"] || a.Neff >= m["n_core"] ||
+		m["triangles"] <= 0 {
+		return fmt.Errorf("invalid Femwell TE0 mode table")
+	}
+	w := s.WavelengthNM
+	mesh, margin := femwellGrid(s)
+	expected := map[string]float64{"neff": a.Neff, "te_fraction": a.Overlap, "width_nm": 500, "height_nm": 220,
+		"mesh_nm": mesh, "boundary_um": margin, "wavelength_nm": w.Start + (w.Stop-w.Start)*float64(w.Points/2)/float64(max(1, w.Points-1))}
+	for _, p := range s.Parameters {
+		nm, ok := convertUnit(s.Candidates[0].Values[p.Name], p.Unit, "nm")
+		if !ok {
+			return fmt.Errorf("invalid Femwell dimension")
+		}
+		expected[canonicalParam(s.DevicePack, p.Name)+"_nm"] = nm
+	}
+	for name, want := range expected {
+		if got, ok := m[name]; !ok || math.Abs(got-want) > 1e-9 {
+			return fmt.Errorf("inconsistent Femwell %s", name)
+		}
+	}
+	return nil
+}
+
 func ValidateResultV2(r Result, s Spec) error {
 	if s.Version != "2.0" || r.SchemaVersion != "2.0" || len(r.CandidateResults) != s.MaxTrials || strings.TrimSpace(r.Summary) == "" || len(r.Summary) > 12000 || r.Metrics != nil || r.Spectra != nil || r.ModeData != nil || r.ThermalEstimates != nil || r.Native != nil || r.Heldout != nil || r.TE1Leakage != nil || r.Extrapolated {
 		return fmt.Errorf("invalid universal result envelope")
@@ -617,6 +662,11 @@ func ValidateResultV2(r Result, s Spec) error {
 			if err := validateNativeMMITrial(samples, row, s.GoalsV2); err != nil {
 				return err
 			}
+		}
+	}
+	if id == "l1_femwell" {
+		if err := validateFemwell(r, s); err != nil {
+			return err
 		}
 	}
 	if peakPower(r.SMatrix) > 1.002 {

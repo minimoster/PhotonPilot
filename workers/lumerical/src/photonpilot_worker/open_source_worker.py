@@ -24,7 +24,7 @@ from typing import Any, Callable
 
 from . import __version__
 from .guardrails import ALL_PACKS, CATALOG, backend_key, contract_digest, diagnosis
-from .worker import Worker, sax_missing, CONTROL_ERRORS, Client, InvalidResponse, _ensure_safe_dir_within, detect_runtime_kind
+from .worker import Worker, femwell_missing, sax_missing, CONTROL_ERRORS, Client, InvalidResponse, _ensure_safe_dir_within, detect_runtime_kind
 
 # Optional open-source backend dependencies probed via importlib.util.find_spec.
 OPEN_SOURCE_BACKEND_MODULES: dict[str, tuple[str, ...]] = {
@@ -35,7 +35,7 @@ OPEN_SOURCE_BACKEND_MODULES: dict[str, tuple[str, ...]] = {
     "l1_pymeep": ("meep",),
 }
 
-IMPLEMENTED_OPEN_SOURCE_BACKENDS: tuple[str, ...] = ("l1_sax_jax",)
+IMPLEMENTED_OPEN_SOURCE_BACKENDS: tuple[str, ...] = ("l1_sax_jax", "l1_femwell")
 
 _WIN_DRIVE_RE = re.compile(r"(?ai)(?:^|[^a-z0-9_])[a-z]:[\\/]")
 _WIN_UNC_RE = re.compile(r"""\\\\(?:[A-Za-z0-9_.-]+\\|[?.]\\)""")
@@ -123,6 +123,11 @@ def probe_open_source_capabilities(
         missing = [mod for mod in modules if not _module_available(mod, find_spec_fn)]
         if not missing and backend_id == "l1_sax_jax" and backend_id in implemented_set:
             missing = sax_missing(sys.executable)
+        if not missing and backend_id == "l1_femwell" and backend_id in implemented_set:
+            if sys.platform != "linux" or kind not in ("linux", "wsl2-linux") or plat not in ("linux", "linux-wsl2", "wsl2-linux"):
+                missing = ["linux"]
+            else:
+                missing = femwell_missing()
         if missing:
             missing_dependencies[backend_id] = missing
             continue
@@ -342,9 +347,11 @@ class OpenSourceWorker:
             backend_id = str(frozen.get("backend_id") or (run.get("spec") or {}).get("solver_backend") or "")
             if backend_id == "l2_lumerical_native":
                 raise ValueError("Open-source worker refuses commercial backend l2_lumerical_native")
+            if backend_id == "l1_femwell" and (run.get("source_asset_id") or run["spec"].get("upstream_artifacts")):
+                raise ValueError("Femwell does not consume upstream assets")
             manifest = self.fetch_upstream_artifacts(run, lease_token, lease_id, work_dir)
             caps = self.capabilities()
-            if backend_id != "l1_sax_jax" or backend_id not in caps["backends"]:
+            if backend_id not in IMPLEMENTED_OPEN_SOURCE_BACKENDS or backend_id not in caps["backends"]:
                 msg = (
                     f"Unsupported open-source solver backend '{backend_id or 'unspecified'}' "
                     f"(no silent downgrade permitted)"
@@ -353,15 +360,17 @@ class OpenSourceWorker:
                 self.client.post(endpoint + "/fail", {**credentials, "error": msg, "diagnostic": diag})
                 return
             spec = run["spec"]
-            expected = dict(execution_mode="demo", engine="interconnect", fidelity_tier="L1_fast_physics",
-                            device_pack="interconnect_circuit")
+            cap = CATALOG["solver_backends"][backend_id]
+            expected = dict(execution_mode="demo", engine=cap["engines"][0], fidelity_tier=cap["tier"],
+                            device_pack=cap["device_pack"])
             if (spec.get("version") != "2.0" or spec.get("solver_backend") != backend_id
                     or any(spec.get(k) != v for k, v in expected.items())
                     or any(frozen.get(k) != v for k, v in dict(expected, backend_id=backend_id,
-                           stack_id="soi_220nm", contract_digest=contract_digest()).items())
-                    or len(manifest) != 1 or manifest[0]["role"] != "sparam_compact_model"
-                    or not spec["upstream_artifacts"][0].get("sha256")):
-                raise ValueError("SAX job does not match frozen capabilities or pinned splitter")
+                           stack_id="soi_220nm", contract_digest=contract_digest()).items())):
+                raise ValueError("Open-source job does not match frozen capabilities")
+            if backend_id == "l1_sax_jax" and (len(manifest) != 1 or manifest[0]["role"] != "sparam_compact_model"
+                                               or not spec["upstream_artifacts"][0].get("sha256")):
+                raise ValueError("SAX job requires a pinned splitter")
             backend_key(spec)
             # Never write job files through pre-existing lease-directory links.
             with TemporaryDirectory(dir=work_dir) as isolated:

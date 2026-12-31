@@ -4,6 +4,20 @@ import { readFileSync } from 'node:fs';
 import { knowledge, preflight, resolveBackend } from '../../../packages/contracts/guardrails.mjs';
 import { validateSpecV2Draft } from '../src/lab-data.ts';
 
+test('Femwell only accepts a single SOI strip modal trial', () => {
+  const { pml: s } = JSON.parse(readFileSync(new URL('../../../benchmarks/photonbench_mini/class_c.json', import.meta.url), 'utf8'));
+  Object.assign(s, { solver_backend: 'l1_femwell', fidelity_tier: 'L1_fast_physics',
+    max_cost_units: 10, solver_settings: { mesh_nm: 20, boundary_um: 2 } });
+  s.goals_v2[0].metric = 'neff';
+  s.goals_v2[0].threshold = 3;
+  assert.equal(preflight(s), null);
+  for (const bad of [{ solver_settings: { boundary_condition: 'PML' } }, { max_trials: 2 },
+    { device_pack: 'rib_waveguide' }, { engine: 'mode_eme' }, { port_mappings: [{ mode_index: 2 }] },
+    { project_source: { ...s.project_source, stack_id: 'sin_400nm' } }]) {
+    assert.equal(preflight({ ...s, ...bad })?.code, 'GUARDRAIL_REJECTED');
+  }
+});
+
 test('shared preflight restricts explicit SAX to the SOI MZI builder', () => {
   const project_source = { mode: 'parameterized_builder', builder_id: 'thermo_optic_mzi_switch', stack_id: 'soi_220nm' };
   const spec = { project_source, solver_backend: 'l1_sax_jax', device_pack: 'interconnect_circuit',

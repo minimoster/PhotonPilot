@@ -240,6 +240,19 @@ def violation(spec):
         backend_key(spec)
     except UnsupportedBackend as exc:
         return str(exc)
+    if spec.get("solver_backend") == "l1_femwell":
+        k = spec.get("solver_settings") or {}
+        if (spec.get("max_trials") != 1 or spec.get("upstream_artifacts") or spec.get("port_mappings")
+                or spec.get("source_asset_id") or source.get("asset_id")
+                or any(g["metric"] not in ("neff", "te_fraction") or g.get("band_nm")
+                       or g.get("port_in") or g.get("port_out") for g in spec["goals_v2"])):
+            return "Femwell requires a single nominal TE0 strip cross-section without ports or assets"
+        if (set(k) - {"mesh_nm", "boundary_um", "boundary_condition", "num_modes"}
+                or k.get("boundary_condition", "Metal") != "Metal" or k.get("num_modes", 2) != 2
+                or not 10 <= k.get("mesh_nm", 20) <= min(40, limits["max_mesh_nm"])
+                or not max(1, limits["min_boundary_um"]) <= k.get("boundary_um", 2) <= 3
+                or k.get("mesh_nm", 20) * stack["n_core_1550"] * limits["min_ppw"] > spec["wavelength_nm"]["start"]):
+            return "Unsupported Femwell settings"
     if spec.get("solver_backend") == "l1_sax_jax":
         refs = spec.get("upstream_artifacts") or []
         if (len(refs) != 1 or refs[0].get("role") != "sparam_compact_model"
@@ -275,6 +288,8 @@ def violation(spec):
     for p in spec["parameters"]:
         name, unit = p["name"], p["unit"]
         canon = canonical_param(spec["device_pack"], name)
+        if spec.get("solver_backend") == "l1_femwell" and canon not in ("width", "height"):
+            return "Femwell requires width or height"
         if canon in seen_canonical:
             raise ValueError(f"Duplicate canonical parameter {canon}")
         seen_canonical.add(canon)
@@ -291,6 +306,8 @@ def violation(spec):
                             return key
                 if rule:
                     converted = convert_unit(x, unit, rule["unit"])
+                    if spec.get("solver_backend") == "l1_femwell" and converted > {"width": 1000, "height": 300}[canon]:
+                        return "Femwell cross-section exceeds the supported domain"
                     if not rule["min"] <= converted <= rule["max"]:
                         return "device bounds"
     for goal in spec["goals_v2"]:

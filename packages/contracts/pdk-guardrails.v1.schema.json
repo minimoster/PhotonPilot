@@ -145,9 +145,16 @@
               "validation_status"
             ],
             "additionalProperties": false,
+            "dependentRequired": {
+              "device_pack": ["builder_id"],
+              "builder_id": ["device_pack"]
+            },
+            "if": { "properties": { "device_pack": { "const": "strip_waveguide" } } },
+            "then": { "properties": { "builder_id": { "const": "strip" } } },
+            "else": { "properties": { "builder_id": { "const": "thermo_optic_mzi_switch" } } },
             "properties": {
-              "device_pack": { "const": "interconnect_circuit" },
-              "builder_id": { "const": "thermo_optic_mzi_switch" },
+              "device_pack": { "enum": ["interconnect_circuit", "strip_waveguide"] },
+              "builder_id": { "type": "string" },
               "uploaded_only_stacks": {
                 "type": "array",
                 "uniqueItems": true,
