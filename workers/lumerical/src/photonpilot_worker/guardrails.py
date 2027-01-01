@@ -310,6 +310,10 @@ def violation(spec):
                         return "Femwell cross-section exceeds the supported domain"
                     if not rule["min"] <= converted <= rule["max"]:
                         return "device bounds"
+    if spec.get("solver_backend") == "l1_femwell" and (
+            "width" not in seen_canonical and 500 < max(limits["min_width_nm"], limits["min_feature_nm"])
+            or "height" not in seen_canonical and 220 < limits["min_feature_nm"]):
+        return "Femwell default cross-section violates PDK dimensions"
     for goal in spec["goals_v2"]:
         metric, target = goal["metric"].lower(), goal["threshold"]
         lower = goal["comparator"] == "gte"

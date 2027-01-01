@@ -18,6 +18,26 @@ test('Femwell only accepts a single SOI strip modal trial', () => {
   }
 });
 
+test('Femwell validates effective default and explicit cross-section dimensions', () => {
+  const { pml: original } = JSON.parse(readFileSync(new URL('../../../benchmarks/photonbench_mini/class_c.json', import.meta.url), 'utf8'));
+  const s = { ...original, solver_backend: 'l1_femwell', fidelity_tier: 'L1_fast_physics', max_cost_units: 10,
+    solver_settings: { mesh_nm: 20, boundary_um: 2 },
+    parameters: [{ name: 'height', target_object: 'core', property: 'z span', unit: 'nm', bounds: [100, 300] }],
+    candidates: [{ ...original.candidates[0], values: { height: 220 } }],
+    goals_v2: [{ ...original.goals_v2[0], metric: 'neff', comparator: 'gte', threshold: 2 }] };
+  assert.equal(preflight(s), null);
+  const pdk = { ...knowledge().limits, min_width_nm: 550 };
+  assert.equal(preflight({ ...s, project_source: { ...s.project_source, pdk } })?.code, 'GUARDRAIL_REJECTED');
+  assert.equal(preflight({ ...s, project_source: { ...s.project_source,
+    pdk: { ...knowledge().limits, min_feature_nm: 230 } } })?.code, 'GUARDRAIL_REJECTED');
+  const width = { ...s, project_source: { ...s.project_source, pdk },
+    parameters: [{ ...s.parameters[0], name: 'width', property: 'x span', bounds: [200, 1000] }],
+    candidates: [{ ...s.candidates[0], values: { width: 560 } }] };
+  assert.equal(preflight(width), null);
+  assert.equal(preflight({ ...width, candidates: [{ ...width.candidates[0], values: { width: 500 } }] })?.code,
+    'GUARDRAIL_REJECTED');
+});
+
 test('shared preflight restricts explicit SAX to the SOI MZI builder', () => {
   const project_source = { mode: 'parameterized_builder', builder_id: 'thermo_optic_mzi_switch', stack_id: 'soi_220nm' };
   const spec = { project_source, solver_backend: 'l1_sax_jax', device_pack: 'interconnect_circuit',

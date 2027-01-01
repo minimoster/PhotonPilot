@@ -215,6 +215,9 @@ export function preflight(s) {
       }
     }
   }
+  if (femwell && (!seenCanonical.has('width') && 500 < Math.max(l.min_width_nm, l.min_feature_nm) ||
+      !seenCanonical.has('height') && 220 < l.min_feature_nm))
+    return reject('Femwell default cross-section violates PDK dimensions');
   for (const g of s.goals_v2) {
     if (typeof g.metric !== 'string') return schema;
     const m = g.metric.toLowerCase(), lower = g.comparator === 'gte', x = g.threshold;

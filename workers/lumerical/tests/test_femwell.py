@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 from benchmarks.photonbench_mini.l2_reference import L1, OFFLINE, compare, measurements, offline_run
 from benchmarks.photonbench_mini.m6_workstation import SUITE, case_spec
 from photonpilot_worker.engines import femwell_solver as fem
-from photonpilot_worker.guardrails import preflight_guardrails
+from photonpilot_worker.guardrails import CATALOG, preflight_guardrails
 from photonpilot_worker.open_source_worker import OpenSourceWorker, probe_open_source_capabilities
 from photonpilot_worker.physics_gates_v2 import validate_result_v2
 from photonpilot_worker.solvers import select
@@ -69,6 +69,29 @@ class Contract(unittest.TestCase):
                                      "OPEN_SOURCE_WORKER_TOKEN": "unused", "LUMERICAL_MAPPING_FILE": "unused"}):
             self.assertFalse(set(femwell_environment()) & {"ANSYS_LICENSE_FILE", "WORKER_TOKEN",
                                                         "OPEN_SOURCE_WORKER_TOKEN", "LUMERICAL_MAPPING_FILE"})
+
+    def test_effective_defaults_obey_tightened_pdk(self):
+        s = strip()
+        height = dict(s["parameters"][0], name="height", property="z span", bounds=[100, 300])
+        s["parameters"] = [height]
+        s["candidates"][0]["values"] = {"height": 220}
+        self.assertEqual(preflight_guardrails(s)["status"], "ok")
+        for minimum, height_nm in ((550, 220), (200, 220)):
+            plan = deepcopy(s)
+            plan["project_source"]["pdk"] = dict(CATALOG["limits"], min_width_nm=minimum,
+                                                    min_feature_nm=230 if minimum == 200 else CATALOG["limits"]["min_feature_nm"])
+            plan["candidates"][0]["values"]["height"] = height_nm
+            with self.subTest(minimum=minimum):
+                self.assertEqual(preflight_guardrails(plan)["diagnostic"]["code"], "GUARDRAIL_REJECTED")
+                with self.assertRaisesRegex(ValueError, "GUARDRAIL_REJECTED"):
+                    fem.solve(plan)
+        tightened = deepcopy(s)
+        tightened["project_source"]["pdk"] = dict(CATALOG["limits"], min_width_nm=550)
+        tightened["parameters"] = [dict(s["parameters"][0], name="width", property="x span", bounds=[200, 1000])]
+        tightened["candidates"][0]["values"] = {"width": 560}
+        self.assertEqual(preflight_guardrails(tightened)["status"], "ok")
+        tightened["candidates"][0]["values"]["width"] = 500
+        self.assertEqual(preflight_guardrails(tightened)["diagnostic"]["code"], "GUARDRAIL_REJECTED")
 
     def test_failure_label_and_next_poll(self):
         class Client:

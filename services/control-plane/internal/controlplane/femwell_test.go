@@ -40,6 +40,86 @@ func TestFemwellScope(t *testing.T) {
 	}
 }
 
+func femwellApprovalStatus(t *testing.T, s Spec) (int, Run) {
+	t.Helper()
+	f := newScopedFixture(t, func(got *Spec, _ *string) { *got = femwellPlan() }, time.Minute)
+	budget := Budget{MaxTrials: 1, MaxCostUnits: 10, TimeoutSeconds: 120}
+	code, body := f.do("POST", "/api/projects/"+f.project.ID+"/runs", map[string]any{
+		"title": "default geometry gate", "request": "Solve the approved strip cross-section",
+		"workflow": "design", "runtime": "demo", "execution_mode": "demo", "spec_version": "2.0",
+		"require_review": true, "budget": budget,
+	}, testUserToken)
+	if code != 202 {
+		t.Fatalf("create: %d %s", code, body)
+	}
+	var run Run
+	if json.Unmarshal(body, &run) != nil {
+		t.Fatal("invalid run body")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		_, body = f.do("GET", "/api/runs/"+run.ID, nil, testUserToken)
+		if json.Unmarshal(body, &run) != nil {
+			t.Fatal("invalid run snapshot")
+		}
+		if run.Status == "awaiting_review" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if run.Status != "awaiting_review" {
+		t.Fatalf("plan status: %s", run.Status)
+	}
+	code, body = f.do("POST", "/api/runs/"+run.ID+"/approve", map[string]any{"spec": s}, testUserToken)
+	_, snapshot := f.do("GET", "/api/runs/"+run.ID, nil, testUserToken)
+	if json.Unmarshal(snapshot, &run) != nil {
+		t.Fatal("invalid approved run")
+	}
+	return code, run
+}
+
+func TestFemwellDefaultGeometryApproval(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(*Spec)
+		want      int
+	}{
+		{"default PDK", func(*Spec) {}, 200},
+		{"default width below PDK", func(s *Spec) {
+			s.Parameters = []Parameter{{Name: "height", TargetObject: "core", Property: "z span", Unit: "nm", Bounds: []float64{100, 300}}}
+			s.Candidates[0].Values = map[string]float64{"height": 220}
+			s.ProjectSource.PDK = basePDKConfig()
+			s.ProjectSource.PDK.MinWidthNM = ref(550.0)
+		}, 400},
+		{"default height below PDK", func(s *Spec) {
+			s.ProjectSource.PDK = basePDKConfig()
+			s.ProjectSource.PDK.MinFeatureNM = ref(230.0)
+		}, 400},
+		{"explicit width below PDK", func(s *Spec) {
+			s.ProjectSource.PDK = basePDKConfig()
+			s.ProjectSource.PDK.MinWidthNM = ref(550.0)
+		}, 400},
+		{"explicit width above PDK", func(s *Spec) {
+			s.Candidates[0].Values["width"] = 560
+			s.ProjectSource.PDK = basePDKConfig()
+			s.ProjectSource.PDK.MinWidthNM = ref(550.0)
+		}, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := femwellPlan()
+			tc.configure(&s)
+			code, run := femwellApprovalStatus(t, s)
+			if code != tc.want {
+				t.Fatalf("approve: HTTP %d, status %s", code, run.Status)
+			}
+			if code == 400 && (run.Status != "awaiting_review" || run.RequiredCapabilities != nil || run.Result != nil) {
+				t.Fatalf("rejected approval queued: %+v", run)
+			}
+			t.Logf("approve: HTTP %d, status %s", code, run.Status)
+		})
+	}
+}
+
 func TestFemwellMaterialAndMeshParity(t *testing.T) {
 	for _, tc := range []struct {
 		wl, si, oxide float64

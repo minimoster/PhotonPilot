@@ -351,6 +351,10 @@ func validateGuardrails(s Spec) error {
 			}
 		}
 	}
+	if femwell && (!seenCanonical["width"] && 500 < max(l["min_width_nm"], l["min_feature_nm"]) ||
+		!seenCanonical["height"] && 220 < l["min_feature_nm"]) {
+		return rejectPDK("Femwell default cross-section violates PDK dimensions")
+	}
 	for _, g := range s.GoalsV2 {
 		if femwell && (!member(g.Metric, "neff", "te_fraction") || len(g.BandNM) != 0 || g.PortIn != "" || g.PortOut != "") {
 			return rejectPDK("Femwell only supports fundamental neff and TE fraction at the middle sample")
