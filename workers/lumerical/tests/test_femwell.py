@@ -246,9 +246,14 @@ class VectorFDE(unittest.TestCase):
                     self.assertEqual(pair["proxy"]["numerical_settings"]["num_modes"], 2)
                     self.assertEqual(pair["reference"]["numerical_settings"]["num_modes"], count or 8)
                     self.assertEqual(reference["spec"]["solver_settings"], spec["solver_settings"])
-                spec["solver_settings"]["boundary_condition"] = "PML"
-                reference["pairing_contract"] = build_pairing_contract(spec, result)
-                attach_evidence_v2(spec, result)
+                pml_spec = deepcopy(spec)
+                pml_spec["solver_settings"]["boundary_condition"] = "PML"
+                pml_result = attach_evidence_v2(pml_spec, select(pml_spec).run(
+                    pml_spec, api=SimpleNamespace(MODE=MockLumericalHost), work_dir=folder))
+                archive["cases"]["waveguide"] = dict(mock_session=True, spec=pml_spec, result=pml_result,
+                                                    elapsed_s=.5,
+                                                    pairing_contract=build_pairing_contract(pml_spec, pml_result),
+                                                    numerical_settings=extract_numerical_settings(pml_spec, pml_result))
                 path.write_text(json.dumps(archive), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "boundary_condition|Femwell settings"):
                     paired_report(path, backends={"mode_fde": "l1_femwell"})
