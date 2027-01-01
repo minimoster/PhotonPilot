@@ -120,6 +120,37 @@ func TestFemwellDefaultGeometryApproval(t *testing.T) {
 	}
 }
 
+func TestFemwellTEFractionApproval(t *testing.T) {
+	for _, tc := range []struct {
+		name, comparator string
+		threshold        float64
+		want             int
+	}{
+		{"reachable gte", "gte", .9, 200},
+		{"gte lower bound", "gte", 0, 200},
+		{"gte upper bound", "gte", 1, 200},
+		{"lte lower bound", "lte", 0, 200},
+		{"lte upper bound", "lte", 1, 200},
+		{"always true low gte", "gte", -.1, 200},
+		{"always true high lte", "lte", 1.1, 200},
+		{"unreachable gte", "gte", 1.1, 400},
+		{"unreachable lte", "lte", -.1, 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := femwellPlan()
+			s.GoalsV2[0].Metric = "te_fraction"
+			s.GoalsV2[0].Comparator = tc.comparator
+			s.GoalsV2[0].Threshold = tc.threshold
+			code, run := femwellApprovalStatus(t, s)
+			if code != tc.want || code == 400 &&
+				(run.Status != "awaiting_review" || run.RequiredCapabilities != nil || run.Result != nil) {
+				t.Fatalf("approve: HTTP %d, status %s", code, run.Status)
+			}
+			t.Logf("%s %.1f: HTTP %d, status %s", tc.comparator, tc.threshold, code, run.Status)
+		})
+	}
+}
+
 func TestFemwellMaterialAndMeshParity(t *testing.T) {
 	for _, tc := range []struct {
 		wl, si, oxide float64

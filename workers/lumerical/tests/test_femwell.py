@@ -97,6 +97,20 @@ class Contract(unittest.TestCase):
         tightened["candidates"][0]["values"]["width"] = 500
         self.assertEqual(preflight_guardrails(tightened)["diagnostic"]["code"], "GUARDRAIL_REJECTED")
 
+    def test_te_fraction_target_direction(self):
+        for comparator, target, valid in (("gte", .9, True), ("gte", 0, True), ("gte", 1, True),
+                                          ("lte", 0, True), ("lte", 1, True),
+                                          ("gte", -.1, True), ("lte", 1.1, True),
+                                          ("gte", 1.1, False), ("lte", -.1, False)):
+            spec = strip()
+            spec["goals_v2"] = [dict(spec["goals_v2"][0], metric="te_fraction", comparator=comparator,
+                                     threshold=target)]
+            with self.subTest(comparator=comparator, target=target):
+                report = preflight_guardrails(spec)
+                self.assertEqual(report["status"] == "ok", valid)
+                if not valid:
+                    self.assertEqual(report["diagnostic"]["code"], "GUARDRAIL_REJECTED")
+
     def test_failure_label_and_next_poll(self):
         class Client:
             def __init__(self):

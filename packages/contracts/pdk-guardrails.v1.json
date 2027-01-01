@@ -751,7 +751,8 @@
     "efficiency",
     "transmission_ratio",
     "through_power",
-    "drop_power"
+    "drop_power",
+    "te_fraction"
   ],
   "loss_db": [
     "il_db",

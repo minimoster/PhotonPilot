@@ -38,6 +38,20 @@ test('Femwell validates effective default and explicit cross-section dimensions'
     'GUARDRAIL_REJECTED');
 });
 
+test('Femwell TE fraction rejects only unreachable directional targets', () => {
+  const { pml: original } = JSON.parse(readFileSync(new URL('../../../benchmarks/photonbench_mini/class_c.json', import.meta.url), 'utf8'));
+  const s = { ...original, solver_backend: 'l1_femwell', fidelity_tier: 'L1_fast_physics', max_cost_units: 10,
+    solver_settings: { mesh_nm: 20, boundary_um: 2 },
+    goals_v2: [{ ...original.goals_v2[0], metric: 'te_fraction' }] };
+  for (const [comparator, threshold, valid] of [
+    ['gte', 0.9, true], ['gte', 0, true], ['gte', 1, true], ['lte', 0, true], ['lte', 1, true],
+    ['gte', -0.1, true], ['lte', 1.1, true], ['gte', 1.1, false], ['lte', -0.1, false],
+  ] as const) {
+    const issue = preflight({ ...s, goals_v2: [{ ...s.goals_v2[0], comparator, threshold }] });
+    assert.equal(issue?.code ?? null, valid ? null : 'GUARDRAIL_REJECTED', `${comparator} ${threshold}`);
+  }
+});
+
 test('shared preflight restricts explicit SAX to the SOI MZI builder', () => {
   const project_source = { mode: 'parameterized_builder', builder_id: 'thermo_optic_mzi_switch', stack_id: 'soi_220nm' };
   const spec = { project_source, solver_backend: 'l1_sax_jax', device_pack: 'interconnect_circuit',
