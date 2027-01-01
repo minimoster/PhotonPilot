@@ -37,12 +37,19 @@ def _axis(np, size, step, margin):
     return np.concatenate((-pad[::-1], core, pad))
 
 
+def triangle_count(width_nm, height_nm, mesh_nm, margin_um):
+    n = math.ceil(math.log1p(0.15 * margin_um * 1000 / mesh_nm) / math.log(1.15))
+    return 2 * (math.ceil(width_nm / mesh_nm) + 2 * (n - 1)) * (math.ceil(height_nm / mesh_nm) + 2 * (n - 1))
+
+
 def section(width_nm, height_nm, wavelength_nm, mesh_nm, margin_um):
     np, Basis, ElementTriP0, MeshTri, compute_modes = runtime()
     width, height, wl = width_nm / 1000, height_nm / 1000, wavelength_nm / 1000
     si, oxide = material_indices(wl)
     mesh = MeshTri.init_tensor(*(_axis(np, length, mesh_nm / 1000, margin_um)
                                  for length in (width, height)))
+    if mesh.nelements != triangle_count(width_nm, height_nm, mesh_nm, margin_um):
+        raise ValueError("Unexpected Femwell cross-section mesh")
     basis = Basis(mesh, ElementTriP0(), intorder=4)
     x, z = basis.doflocs
     core = (np.abs(x) < width / 2) & (np.abs(z) < height / 2)

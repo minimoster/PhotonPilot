@@ -21,11 +21,16 @@ type backendCapability struct {
 }
 
 type catalog struct {
-	Backends map[BackendID]backendCapability `json:"solver_backends"`
-	Thermal  map[string]float64
-	Limits   map[string]float64
-	Mesh     [2]int `json:"mesh_accuracy"`
-	Stacks   map[string]*struct {
+	Backends   map[BackendID]backendCapability `json:"solver_backends"`
+	Thermal    map[string]float64
+	Limits     map[string]float64
+	Dispersion struct {
+		Temperature float64       `json:"temperature_k"`
+		Si          [5][6]float64 `json:"frey_2006_si"`
+		Silica      [3][2]float64 `json:"malitson_1965_sio2"`
+	} `json:"dispersion"`
+	Mesh   [2]int `json:"mesh_accuracy"`
+	Stacks map[string]*struct {
 		Core        float64 `json:"n_core_1550"`
 		Clad        float64 `json:"n_clad_1550"`
 		DNDLambdaUM float64 `json:"dn_dlambda_um"`

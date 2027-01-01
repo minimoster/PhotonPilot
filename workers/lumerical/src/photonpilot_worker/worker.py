@@ -953,13 +953,18 @@ class Worker:
                 terminate_tree(self.active)
             try:
                 if verified_manifest is not None:
-                    self.client.post(endpoint + "/fail", {**credentials, "error": "Open-source SAX job failed"})
+                    backend = (run.get("required_capabilities") or {}).get("backend_id")
+                    label = {"l1_sax_jax": "SAX", "l1_femwell": "Femwell"}.get(backend, "numerical")
+                    self.client.post(endpoint + "/fail", {**credentials, "error": f"Open-source {label} job failed"})
                 else:
                     self.client.post(endpoint + "/fail", {**credentials, **failure_data, "error": str(exc)[:1500]})
             except CONTROL_ERRORS:
                 # A cancelled/expired lease must remain terminal. Never retry completion.
                 pass
-            print(f"Job {run_id} stopped: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            if verified_manifest is not None:
+                print(f"Open-source job {run_id} stopped: {type(exc).__name__}", file=sys.stderr, flush=True)
+            else:
+                print(f"Job {run_id} stopped: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         finally:
             active, self.active = self.active, None
             if os.name == "nt" and active is not None and vars(active).get("_worker_job"):

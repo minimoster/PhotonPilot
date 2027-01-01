@@ -147,6 +147,7 @@ def _validate_fdtd_spectra(spec: dict, result: dict) -> None:
 
 def _validate_femwell(spec, result):
     from .engines.passive_common import resolve_trial_tuples, wavelength_grid
+    from .engines.femwell_solver import triangle_count
     from .solvers.l1_fdms import material_indices
 
     table = result.get("mode_table") or []
@@ -169,8 +170,11 @@ def _validate_femwell(spec, result):
                     mesh_nm=k.get("mesh_nm", 20), boundary_um=k.get("boundary_um", 2),
                     wavelength_nm=wl, n_core=si, n_clad=oxide, neff=table[0]["neff"],
                     te_fraction=table[0]["overlap"])
+    triangles = triangle_count(expected["width_nm"], expected["height_nm"], expected["mesh_nm"],
+                               expected["boundary_um"])
     if (not 0 < table[1]["neff"] < table[0]["neff"] - 1e-6 or table[0]["overlap"] <= 0.5
-            or not oxide < table[0]["neff"] < si or m.get("triangles", 0) <= 0
+            or not oxide < table[0]["neff"] < si or type(m.get("triangles")) is not int
+            or m["triangles"] != triangles
             or any(key not in m or abs(m[key] - v) > 1e-9 for key, v in expected.items())):
         raise ValueError("Inconsistent Femwell fundamental mode or cross-section")
 

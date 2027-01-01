@@ -1,7 +1,12 @@
+from contextlib import redirect_stderr
 from copy import deepcopy
 from importlib.util import find_spec
+import io
+import json
 import os
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
@@ -9,11 +14,11 @@ from benchmarks.photonbench_mini.l2_reference import L1, OFFLINE, compare, measu
 from benchmarks.photonbench_mini.m6_workstation import SUITE, case_spec
 from photonpilot_worker.engines import femwell_solver as fem
 from photonpilot_worker.guardrails import preflight_guardrails
-from photonpilot_worker.open_source_worker import probe_open_source_capabilities
+from photonpilot_worker.open_source_worker import OpenSourceWorker, probe_open_source_capabilities
 from photonpilot_worker.physics_gates_v2 import validate_result_v2
 from photonpilot_worker.solvers import select
 from photonpilot_worker.solvers.l1_fdms import DependencyMissing
-from photonpilot_worker.worker import femwell_environment, femwell_missing
+from photonpilot_worker.worker import Worker, femwell_environment, femwell_missing
 
 
 def strip():
@@ -65,6 +70,69 @@ class Contract(unittest.TestCase):
             self.assertFalse(set(femwell_environment()) & {"ANSYS_LICENSE_FILE", "WORKER_TOKEN",
                                                         "OPEN_SOURCE_WORKER_TOKEN", "LUMERICAL_MAPPING_FILE"})
 
+    def test_failure_label_and_next_poll(self):
+        class Client:
+            def __init__(self):
+                self.calls = []
+
+            def post(self, path, body):
+                self.calls.append((path, body))
+                return {"cancelled": False}
+
+        with TemporaryDirectory() as root:
+            client = Client()
+            worker = Worker(client, "worker", "demo", Path(root))
+            fem_spec = strip()
+            fem_job = {"id": "fem-failed", "execution_mode": "demo", "spec": fem_spec,
+                       "budget": {"max_trials": 1, "max_cost_units": 10, "timeout_seconds": 30},
+                       "required_capabilities": {"backend_id": "l1_femwell"}}
+            sax_job = deepcopy(fem_job)
+            sax_job["id"] = "sax-failed"
+            sax_job["required_capabilities"]["backend_id"] = "l1_sax_jax"
+            sax_job["spec"]["solver_backend"] = "l1_sax_jax"
+            def fake_start(command, **kwargs):
+                result_file = Path(command[command.index("--result-file") + 1])
+                if "failed" in str(result_file):
+                    result_file.write_text(json.dumps({"error": "secret path /not-for-api"}))
+                    return Mock(poll=Mock(return_value=23), returncode=23)
+                result_file.write_text(json.dumps({"result": {
+                    "schema_version": "2.0", "backend_id": "l1_femwell", "fidelity_tier": L1,
+                    "solver_adapter": "mode_fde_femwell", "candidate_results": [], "summary": "next"
+                }}))
+                return Mock(poll=Mock(return_value=0), returncode=0)
+
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), patch("photonpilot_worker.worker.start_job", side_effect=fake_start), \
+                    patch("photonpilot_worker.worker.terminate_tree"):
+                worker.run_job(sax_job, "lease", "lid", verified_manifest=[])
+            self.assertEqual(client.calls[-1][1]["error"], "Open-source SAX job failed")
+
+            source = OpenSourceWorker(client, "worker", Path(root) / "outbound", runtime_kind="linux")
+            source.register = Mock(return_value={})
+            pending = iter([fem_job, dict(fem_job, id="fem-next")])
+
+            def claim():
+                try:
+                    return {"run": next(pending), "lease_token": "lease", "lease_id": "lid"}
+                except StopIteration:
+                    source.stop()
+                    return {"run": None}
+
+            source.claim_once = claim
+            def handle(run, lease, lease_id):
+                worker.run_job(run, lease, lease_id, verified_manifest=[])
+            source.handle_job = handle
+
+            with redirect_stderr(stderr), patch("photonpilot_worker.worker.start_job", side_effect=fake_start), \
+                    patch("photonpilot_worker.worker.terminate_tree"), \
+                    patch("photonpilot_worker.open_source_worker.time.sleep", return_value=None):
+                source.serve(poll_interval=0)
+            labels = [body["error"] for path, body in client.calls if path.endswith("/fail")]
+            self.assertEqual(labels, ["Open-source SAX job failed", "Open-source Femwell job failed"])
+            self.assertEqual(len([path for path, _ in client.calls if path.endswith("/complete")]), 1)
+            self.assertNotIn("secret", " ".join(labels) + stderr.getvalue())
+            self.assertNotIn("/not-for-api", stderr.getvalue())
+
     def test_capabilities(self):
         with patch.object(sys, "platform", "linux"), \
                 patch("photonpilot_worker.open_source_worker.femwell_missing", return_value=[]):
@@ -102,12 +170,21 @@ class VectorFDE(unittest.TestCase):
         self.assertLess(r["mode_table"][1]["overlap"], .1)
         self.assertIsNone(r["solver_telemetry"]["residual"])
         self.assertNotIn("IL_max_db", r["candidate_results"][0]["metrics_map"])
-        for mutation in ("empty", "swapped", "neff", "width_nm", "te_fraction", "mesh_nm"):
+        for mutation in ("empty", "swapped", "neff", "width_nm", "te_fraction", "mesh_nm", "inflated-index", "fractional-triangles", "wrong-triangle-count", "fake-material"):
             bad = deepcopy(r)
             if mutation == "empty":
                 bad["mode_table"].clear()
             elif mutation == "swapped":
                 bad["mode_table"].reverse()
+            elif mutation == "inflated-index":
+                bad["mode_table"][0]["neff"] = 3.90
+                bad["candidate_results"][0]["metrics_map"].update(neff=3.90, n_core=3.99)
+            elif mutation == "fractional-triangles":
+                bad["candidate_results"][0]["metrics_map"]["triangles"] = .25
+            elif mutation == "wrong-triangle-count":
+                bad["candidate_results"][0]["metrics_map"]["triangles"] += 2
+            elif mutation == "fake-material":
+                bad["candidate_results"][0]["metrics_map"]["n_core"] = 3.99
             else:
                 bad["candidate_results"][0]["metrics_map"][mutation] += .01
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):

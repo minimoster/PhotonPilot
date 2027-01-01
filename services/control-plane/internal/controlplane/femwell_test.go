@@ -40,6 +40,30 @@ func TestFemwellScope(t *testing.T) {
 	}
 }
 
+func TestFemwellMaterialAndMeshParity(t *testing.T) {
+	for _, tc := range []struct {
+		wl, si, oxide float64
+	}{
+		{1500, 3.483137673660517, 1.4446176596495854},
+		{1550, 3.478785824725381, 1.4440236217032607},
+		{1600, 3.4748516196224672, 1.4434190019685604},
+	} {
+		si, oxide := femwellIndices(tc.wl)
+		if !within(si, tc.si-1e-12, tc.si+1e-12) || !within(oxide, tc.oxide-1e-12, tc.oxide+1e-12) {
+			t.Fatalf("material index mismatch at %g nm: %g, %g", tc.wl, si, oxide)
+		}
+	}
+	for _, tc := range []struct {
+		mesh, margin, count float64
+	}{
+		{40, 2, 3096}, {20, 2, 6174}, {10, 2, 13720}, {20, 3, 7590},
+	} {
+		if got := femwellTriangles(500, 220, tc.mesh, tc.margin); got != tc.count {
+			t.Fatalf("mesh mismatch for %g nm / %g um: %g", tc.mesh, tc.margin, got)
+		}
+	}
+}
+
 func TestFemwellLeaseAndEvidence(t *testing.T) {
 	f := newScopedFixture(t, nil, time.Minute)
 	run := f.createAndApproveV2(femwellPlan(), Budget{MaxTrials: 1, MaxCostUnits: 10, TimeoutSeconds: 120})
@@ -76,14 +100,14 @@ func TestFemwellLeaseAndEvidence(t *testing.T) {
 		if got.Run.ID != run.ID {
 			t.Fatal("wrong lease")
 		}
-		for _, kind := range []string{"empty", "reverse", "TM", "neff", "dimension", "adapter", "valid"} {
+		for _, kind := range []string{"empty", "reverse", "TM", "neff", "dimension", "adapter", "inflated-index", "fractional-triangles", "wrong-triangle-count", "fake-material", "valid"} {
 			r := universalResult()
 			r.SolverAdapter, r.BackendID, r.FidelityTier = "mode_fde_femwell", "l1_femwell", "L1_fast_physics"
 			r.Provenance, r.ValidationStatus = "open-numerical", "needs_review"
 			r.SMatrix = nil
 			r.ModeTable = []ModeRow{{1, 2.44, .98}, {2, 1.77, .05}}
 			r.CandidateResults[0].GoalVerdicts = map[string]bool{"index": true}
-			m := map[string]float64{"neff": 2.44, "te_fraction": .98, "width_nm": 500, "height_nm": 220, "mesh_nm": 20, "boundary_um": 2, "wavelength_nm": 1550, "n_clad": 1.44, "n_core": 3.48, "triangles": 6174}
+			m := map[string]float64{"neff": 2.44, "te_fraction": .98, "width_nm": 500, "height_nm": 220, "mesh_nm": 20, "boundary_um": 2, "wavelength_nm": 1550, "n_clad": 1.4440236217032607, "n_core": 3.478785824725381, "triangles": 6174}
 			r.CandidateResults[0].MetricsMap = m
 			switch kind {
 			case "empty":
@@ -99,6 +123,14 @@ func TestFemwellLeaseAndEvidence(t *testing.T) {
 				m["width_nm"] = 600
 			case "adapter":
 				r.SolverAdapter = "mode_fde_l1_fdms"
+			case "inflated-index":
+				r.ModeTable[0].Neff, m["neff"], m["n_core"] = 3.90, 3.90, 3.99
+			case "fractional-triangles":
+				m["triangles"] = .25
+			case "wrong-triangle-count":
+				m["triangles"] = 6176
+			case "fake-material":
+				m["n_core"] = 3.99
 			}
 			body := f.completePayload(tc.id, got.Token, *got.Run, r)
 			body["lease_id"] = got.LeaseID
@@ -111,7 +143,23 @@ func TestFemwellLeaseAndEvidence(t *testing.T) {
 			} else if code != 400 || stored.Status != "running" || stored.Result != nil {
 				t.Fatalf("%s: %d", kind, code)
 			}
+			t.Logf("%s: HTTP %d, status %s, sealed %t", kind, code, stored.Status, stored.Result != nil)
 		}
+		cancelled := f.createAndApproveV2(femwellPlan(), Budget{MaxTrials: 1, MaxCostUnits: 10, TimeoutSeconds: 120})
+		code, data = f.do("POST", "/api/worker/claim", map[string]any{"worker_id": tc.id, "mode": "demo"}, tc.token)
+		if code != 200 || json.Unmarshal(data, &got) != nil || got.Run == nil || got.Run.ID != cancelled.ID {
+			t.Fatal("second claim", code, string(data))
+		}
+		if code, data = f.do("POST", "/api/runs/"+cancelled.ID+"/cancel", nil, testUserToken); code != 200 {
+			t.Fatal("cancel", code, string(data))
+		}
+		payload := f.completePayload(tc.id, got.Token, *got.Run, universalResult())
+		payload["lease_id"] = got.LeaseID
+		code, data = f.do("POST", "/api/worker/runs/"+cancelled.ID+"/complete", payload, tc.token)
+		if state := f.api.Store.Snapshot().Runs[cancelled.ID]; code != 409 || state.Result != nil || state.Status != "cancelled" {
+			t.Fatalf("late completion: %d %s", code, data)
+		}
+		t.Logf("cancelled late completion: HTTP %d", code)
 	}
 }
 
