@@ -145,6 +145,44 @@ def _validate_fdtd_spectra(spec: dict, result: dict) -> None:
             raise ValueError("goal_verdict_consistency: FDTD verdict mismatch")
 
 
+def _validate_femwell(spec, result):
+    from .engines.passive_common import resolve_trial_tuples, wavelength_grid
+    from .engines.femwell_solver import triangle_count
+    from .solvers.l1_fdms import material_indices
+
+    table = result.get("mode_table") or []
+    if (result.get("solver_adapter") != "mode_fde_femwell" or len(table) != 2
+            or result.get("s_matrix") or result.get("produced_artifacts")
+            or len(result["candidate_results"]) != 1):
+        raise ValueError("Invalid Femwell mode evidence")
+    for i, mode in enumerate(table, 1):
+        if (not isinstance(mode, dict) or type(mode.get("mode_index")) is not int
+                or mode["mode_index"] != i or not is_finite(mode.get("neff"))
+                or not within(mode.get("overlap"), 0, 1)):
+            raise ValueError("Invalid Femwell mode row")
+    m = result["candidate_results"][0]["metrics_map"]
+    [(_, _, values)], _ = resolve_trial_tuples(spec)
+    grid = wavelength_grid(spec)
+    wl = grid[len(grid) // 2]
+    si, oxide = material_indices(wl / 1000)
+    k = spec.get("solver_settings") or {}
+    expected = dict(width_nm=values.get("width", 500), height_nm=values.get("height", 220),
+                    mesh_nm=k.get("mesh_nm", 20), boundary_um=k.get("boundary_um", 2),
+                    wavelength_nm=wl, n_core=si, n_clad=oxide, neff=table[0]["neff"],
+                    te_fraction=table[0]["overlap"])
+    width_um, height_um = expected["width_nm"] / 1000, expected["height_nm"] / 1000
+    margin_um = expected["boundary_um"]
+    expected.update(fde_x_min_um=-width_um / 2 - margin_um, fde_x_max_um=width_um / 2 + margin_um,
+                    fde_z_min_um=-height_um / 2 - margin_um, fde_z_max_um=height_um / 2 + margin_um)
+    triangles = triangle_count(expected["width_nm"], expected["height_nm"], expected["mesh_nm"],
+                               expected["boundary_um"])
+    if (not 0 < table[1]["neff"] < table[0]["neff"] - 1e-6 or table[0]["overlap"] <= 0.5
+            or not oxide < table[0]["neff"] < si or type(m.get("triangles")) is not int
+            or m["triangles"] != triangles
+            or any(key not in m or abs(m[key] - v) > 1e-9 for key, v in expected.items())):
+        raise ValueError("Inconsistent Femwell fundamental mode or cross-section")
+
+
 def _validate_sax_spectra(spec, result):
     from .engines.passive_common import wavelength_grid
 
@@ -306,6 +344,8 @@ def validate_result_v2(result: dict[str, Any], spec: dict[str, Any]) -> None:
                 raise ValueError("invalid complex amplitude")
     if backend_id == "l1_sax_jax":
         _validate_sax_spectra(spec, result)
+    if backend_id == "l1_femwell":
+        _validate_femwell(spec, result)
     if spec.get("engine") == "fdtd":
         _validate_fdtd_spectra(spec, result)
     if peak_power(s_matrix) > 1.002:

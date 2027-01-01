@@ -1,5 +1,9 @@
 # 给后续Codex的接手说明
 
+## P2b-4 · SOI strip 模态复验
+
+按[复现步骤](implementation-contract.md#p2b-4--linux--wsl2-vector-strip-mode)在独立 Linux/WSL2 环境安装 `femwell` extra。Ubuntu 已跑真实开源求解；实际 Windows ↔ WSL2 网络、取消与超时回收仍需在目标工作站核验。没有可配对的 v261 原始归档，不得从旧 1D 误差反推基线。只在授权本机核对截面、材料、波长、TE0 模序、边界与原始证据；PML 与 Metal 不可直接配对。保留 `needs_review`。
+
 ## v0.3 本地交付入口
 
 - M1：五项物理检查、Go 独立复核、带 SHA-256 的证据包。失败候选不计入达标，缺失遥测不冒充通过。

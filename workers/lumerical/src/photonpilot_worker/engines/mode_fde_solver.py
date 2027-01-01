@@ -88,6 +88,37 @@ def _boundary_tail_from_fields(app: Any, m_name: str) -> float | None:
     return max(0.0, min(1.0, perim / peak))
 
 
+def _native_strip_walls_um(app: Any, region: str) -> dict[str, float]:
+    read = getattr(app, "getnamed", None)
+    if not callable(read):
+        return {}
+    try:
+        def scalar(obj, prop):
+            raw = read(obj, prop)
+            if hasattr(raw, "tolist"):
+                raw = raw.tolist()
+            while isinstance(raw, (list, tuple)):
+                if len(raw) != 1:
+                    raise ValueError("ambiguous FDE domain readback")
+                raw = raw[0]
+            if type(raw) not in (int, float) or not math.isfinite(raw):
+                raise ValueError("missing FDE domain readback")
+            return float(raw)
+        x, z = scalar(region, "x"), scalar(region, "z")
+        x_span, z_span = scalar(region, "x span"), scalar(region, "z span")
+        core_x = scalar("core", "x")
+        core_z_min, core_z_max = scalar("core", "z min"), scalar("core", "z max")
+        if x_span <= 0 or z_span <= 0 or core_z_min >= core_z_max or scalar("core", "x span") <= 0:
+            raise ValueError("incomplete FDE domain readback")
+        core_z = (core_z_min + core_z_max) / 2
+        return dict(fde_x_min_um=(x - x_span / 2 - core_x) * 1e6,
+                    fde_x_max_um=(x + x_span / 2 - core_x) * 1e6,
+                    fde_z_min_um=(z - z_span / 2 - core_z) * 1e6,
+                    fde_z_max_um=(z + z_span / 2 - core_z) * 1e6)
+    except Exception:
+        return {}
+
+
 def _extract_native_fde(app: Any, spec: dict[str, Any], region: str, wavelengths_nm: list[float]) -> dict[str, Any]:
     wl_mid = wavelengths_nm[len(wavelengths_nm) // 2]
     if callable(getattr(app, "setnamed", None)):
@@ -191,12 +222,14 @@ def _extract_native_fde(app: Any, spec: dict[str, Any], region: str, wavelengths
     if parsed.get("boundary_tail_fraction", 0.0) > CATALOG["mode_tail_limit"]:
         extra_diag.append(f"Boundary tail truncation warning (boundary_tail_fraction={parsed['boundary_tail_fraction']:.3e}).")
 
+    domain = _native_strip_walls_um(app, region) if spec["device_pack"] == "strip_waveguide" else {}
     return {
         "ports": ["p1", "p2"],
         "s_by_wl": [],
         "mode_table": mode_table,
         "loss_breakdown": {"propagation_loss_db_cm": round(loss_db_cm, 6), "bend_loss_db": round(bend_loss_db, 6)},
         "fde_metrics": {
+            **domain,
             "neff": round(float(neff_c.real), 6),
             "neff_real": round(float(neff_c.real), 6),
             "neff_imag": round(float(neff_c.imag), 9),

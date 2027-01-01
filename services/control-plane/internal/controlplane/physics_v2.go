@@ -440,6 +440,91 @@ func validateCircuitTrial(s Spec, samples []SMatrixSample, row CandidateResult) 
 	return nil
 }
 
+func femwellGrid(s Spec) (float64, float64) {
+	mesh, margin := 20.0, 2.0
+	if k := s.SolverSettings; k != nil {
+		if k.MeshNM != nil {
+			mesh = *k.MeshNM
+		}
+		if k.Boundary != nil {
+			margin = *k.Boundary
+		}
+	}
+	return mesh, margin
+}
+
+func femwellIndices(wavelengthNM float64) (float64, float64) {
+	wl := wavelengthNM / 1000
+	wl2 := wl * wl
+	var c [6]float64
+	power := 1.0
+	for _, row := range pdk.Dispersion.Si {
+		for i, v := range row {
+			c[i] += power * v
+		}
+		power *= pdk.Dispersion.Temperature
+	}
+	si := 1.0
+	for i := 0; i < 3; i++ {
+		si += c[i] * wl2 / (wl2 - c[i+3]*c[i+3])
+	}
+	ox := 1.0
+	for _, term := range pdk.Dispersion.Silica {
+		ox += term[0] * wl2 / (wl2 - term[1]*term[1])
+	}
+	return math.Sqrt(si), math.Sqrt(ox)
+}
+
+func femwellTriangles(widthNM, heightNM, meshNM, marginUM float64) float64 {
+	n := math.Ceil(math.Log1p(0.15*marginUM*1000/meshNM) / math.Log(1.15))
+	x := math.Ceil(widthNM/meshNM) + 2*(n-1)
+	z := math.Ceil(heightNM/meshNM) + 2*(n-1)
+	return 2 * x * z
+}
+
+func validateFemwell(r Result, s Spec) error {
+	if r.SolverAdapter != "mode_fde_femwell" || len(r.ModeTable) != 2 || len(r.SMatrix) != 0 ||
+		len(r.ProducedArtifacts) != 0 || len(r.CandidateResults) != 1 || len(s.Candidates) != 1 {
+		return fmt.Errorf("invalid Femwell mode evidence")
+	}
+	m := r.CandidateResults[0].MetricsMap
+	a, b := r.ModeTable[0], r.ModeTable[1]
+	if a.ModeIndex != 1 || b.ModeIndex != 2 || !within(a.Overlap, 0, 1) || a.Overlap <= .5 ||
+		!within(b.Overlap, 0, 1) || !finite(a.Neff) || !finite(b.Neff) || b.Neff <= 0 || a.Neff-b.Neff <= 1e-6 ||
+		!within(m["n_clad"], 1, 2) || !within(m["n_core"], 3, 4) {
+		return fmt.Errorf("invalid Femwell TE0 mode table")
+	}
+	w := s.WavelengthNM
+	mesh, margin := femwellGrid(s)
+	expected := map[string]float64{"neff": a.Neff, "te_fraction": a.Overlap, "width_nm": 500, "height_nm": 220,
+		"mesh_nm": mesh, "boundary_um": margin, "wavelength_nm": w.Start + (w.Stop-w.Start)*float64(w.Points/2)/float64(max(1, w.Points-1))}
+	for _, p := range s.Parameters {
+		nm, ok := convertUnit(s.Candidates[0].Values[p.Name], p.Unit, "nm")
+		if !ok {
+			return fmt.Errorf("invalid Femwell dimension")
+		}
+		expected[canonicalParam(s.DevicePack, p.Name)+"_nm"] = nm
+	}
+	si, oxide := femwellIndices(expected["wavelength_nm"])
+	if !finite(si) || !finite(oxide) || a.Neff <= oxide || a.Neff >= si {
+		return fmt.Errorf("invalid Femwell index at approved wavelength")
+	}
+	expected["n_core"], expected["n_clad"] = si, oxide
+	widthUM, heightUM := expected["width_nm"]/1000, expected["height_nm"]/1000
+	expected["fde_x_min_um"], expected["fde_x_max_um"] = -widthUM/2-margin, widthUM/2+margin
+	expected["fde_z_min_um"], expected["fde_z_max_um"] = -heightUM/2-margin, heightUM/2+margin
+	count := femwellTriangles(expected["width_nm"], expected["height_nm"], mesh, margin)
+	if triangles, ok := m["triangles"]; !ok || triangles != count || math.Trunc(triangles) != triangles || count <= 0 {
+		return fmt.Errorf("invalid Femwell mesh triangle count")
+	}
+	for name, want := range expected {
+		if got, ok := m[name]; !ok || math.Abs(got-want) > 1e-9 {
+			return fmt.Errorf("inconsistent Femwell %s", name)
+		}
+	}
+	return nil
+}
+
 func ValidateResultV2(r Result, s Spec) error {
 	if s.Version != "2.0" || r.SchemaVersion != "2.0" || len(r.CandidateResults) != s.MaxTrials || strings.TrimSpace(r.Summary) == "" || len(r.Summary) > 12000 || r.Metrics != nil || r.Spectra != nil || r.ModeData != nil || r.ThermalEstimates != nil || r.Native != nil || r.Heldout != nil || r.TE1Leakage != nil || r.Extrapolated {
 		return fmt.Errorf("invalid universal result envelope")
@@ -617,6 +702,11 @@ func ValidateResultV2(r Result, s Spec) error {
 			if err := validateNativeMMITrial(samples, row, s.GoalsV2); err != nil {
 				return err
 			}
+		}
+	}
+	if id == "l1_femwell" {
+		if err := validateFemwell(r, s); err != nil {
+			return err
 		}
 	}
 	if peakPower(r.SMatrix) > 1.002 {

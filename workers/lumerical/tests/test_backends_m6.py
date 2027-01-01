@@ -53,7 +53,7 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(preflight_guardrails(dict(spec, max_cost_units=10))["status"], "ok")
 
     def test_full_matrix(self):
-        self.assertEqual(len(registry._REGISTRY), 19)
+        self.assertEqual(len(registry._REGISTRY), 20)
         for case in SUITE:
             for tier, backend in [("L0_analytic", "l0_analytic"),
                                   (L1, "l1_scipy_fvm" if case.engine == "heat" else "l1_scipy_fdms"),
@@ -66,7 +66,7 @@ class BackendTest(unittest.TestCase):
                 spec["solver_backend"] = backend
                 self.assertEqual(preflight_guardrails(spec)["backend_id"], backend)
                 for key in CATALOG["solver_backends"].keys() - {backend}:
-                    if key == "l1_sax_jax" and tier == L1 and case.name == "circuit":
+                    if tier == L1 and (key, case.name) in {("l1_sax_jax", "circuit"), ("l1_femwell", "waveguide")}:
                         self.assertEqual(select(dict(spec, solver_backend=key)).backend_id, key)
                         continue
                     bad = dict(spec, solver_backend=key)
@@ -99,8 +99,9 @@ class BackendTest(unittest.TestCase):
         with patch.object(registry, "deps", side_effect=DependencyMissing("missing")):
             with self.assertRaises(DependencyMissing):
                 select(spec).run(spec)
-        with patch.dict(registry._REGISTRY), patch.dict(CATALOG["solver_backends"]["l1_femwell"], enabled=True):
+        with patch.dict(registry._REGISTRY):
             plugin = dict(spec, solver_backend="l1_femwell")
+            del registry._REGISTRY[backend_key(plugin)]
             with self.assertRaises(DependencyMissing):
                 select(plugin)
             runner = Mock(side_effect=DependencyMissing("missing plugin environment"))

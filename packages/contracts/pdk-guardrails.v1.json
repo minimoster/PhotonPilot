@@ -88,6 +88,8 @@
       "validation_status": "needs_review"
     },
     "l1_femwell": {
+      "device_pack": "strip_waveguide",
+      "builder_id": "strip",
       "tier": "L1_fast_physics",
       "engines": [
         "mode_fde"
@@ -95,7 +97,7 @@
       "stacks": [
         "soi_220nm"
       ],
-      "enabled": false,
+      "enabled": true,
       "default": false,
       "provenance": "open-numerical",
       "validation_status": "needs_review"
@@ -749,7 +751,8 @@
     "efficiency",
     "transmission_ratio",
     "through_power",
-    "drop_power"
+    "drop_power",
+    "te_fraction"
   ],
   "loss_db": [
     "il_db",

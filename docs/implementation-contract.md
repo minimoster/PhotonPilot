@@ -307,9 +307,10 @@ tiers and stack IDs. JavaScript undefined is treated as omission for the backend
 | `l0_analytic` | demo, L0_analytic | all six | SOI, SiN, custom | analytic-demo / demo_only |
 | `l1_scipy_fdms` | demo, L1_fast_physics | fdtd, mode_fde, mode_eme, mode_varfdtd, interconnect | soi_220nm | open-numerical / needs_review |
 | `l1_scipy_fvm` | demo, L1_fast_physics | heat | soi_220nm | open-numerical / needs_review |
+| `l1_femwell` | demo, L1_fast_physics | mode_fde, strip_waveguide / strip only | soi_220nm | open-numerical / needs_review |
 | `l2_lumerical_native` | lumerical, L2_high_fidelity_lumerical | all six | SOI, SiN, custom only for approved uploads | lumerical / needs_review |
 
-L1 uses scalar modal or thermal kernels within the existing engine models.
+Default L1 uses scalar modal or thermal kernels within the existing engine models.
 Selecting the fdtd engine at L1 does not perform a full-wave FDTD solve.
 Native uploads retain the approved mapping and units. The isolated worker
 normalizes other aliases and units on a copy. Result v2 now records
@@ -324,7 +325,8 @@ without opening a host. Runtime availability is checked separately. An enabled
 but unregistered backend, missing SciPy or unavailable native Python API raises
 DependencyMissing. No other backend is attempted. Workers advertise
 `l1_sax_jax` only after the pinned CPU smoke passes for the SOI 220 nm MZI
-circuit described in P2b-3. `l1_femwell` and `l1_pymeep` remain disabled.
+circuit described in P2b-3. Only the Linux/WSL2 open-source worker advertises
+`l1_femwell`, after a pinned vector solve. `l1_pymeep` remains disabled.
 
 To add a plugin, declare the reviewed capability in the catalog with
 `default: false`, enable it in a coordinated deployment and call
@@ -477,7 +479,7 @@ There is no native launcher, license client or process-kill CLI in P2a-1.
   - `OPEN_SOURCE_WORKER_TOKEN` (or `PHOTONPILOT_OPEN_SOURCE_WORKER_TOKEN`, optional alongside `WORKER_TOKEN` for single-token local dev) authenticates remote/WSL2 open-source workers under scope `open_source`. Open-source credentials are rejected with `403 forbidden_scope` on user APIs, `execution_mode=lumerical`, `L2_high_fidelity_lumerical`, commercial backends (`l2_lumerical_native`), or `full`-scope worker IDs/leases. `scripts/dev.mjs` strips all `*WORKER_TOKEN*` variables from the Pi Harness environment.
   - Asset transfer between Go and workers uses opaque `asset_id` + bidirectional SHA-256 verification: Go requires a valid matching `X-Content-SHA256` header on all worker artifact uploads (`POST /worker/runs/{id}/artifacts`), verifies on-disk content SHA-256 before serving worker downloads, and Python requires an exact matching `X-Asset-Id` response header and symlink-free job directory containment before writing downloaded artifacts to disk.
   - Remote/WSL2 payloads and whitelisted text asset bodies (`.sparam`, `.json`, `.txt`, `.csv`) containing Windows drive paths (`C:\...`, `D:/...`), UNC paths (`\\...`), or commercial license markers (`LM_LICENSE_FILE`, `ANSYS_LICENSE`, `FLEXLM_LICENSE`, `lumapi`, etc.) are rejected fail-closed on Go outbound claim/download, Go inbound upload (`400 forbidden_host_path`), and Python in-memory validation prior to writing to disk; non-whitelisted/unverified binary assets are blocked from remote/open-source worker exchange.
-  - `python -m photonpilot_worker.open_source_worker` (or `scripts/start-wsl2-open-source-worker.sh`, which uses an explicit `env -i` allowlist to block all `ANSYS*`/`LUMERICAL*`/`FLEXLM*`/`*LICENSE*`/`WORKER_TOKEN` variables) provides the outbound-only WSL2/Linux open-source worker with real `importlib.util.find_spec` optional dependency probing (`scipy`, `sax`, `jax`, `femwell`, `meep`), zero `lumapi`/license imports, SHA-256 upstream asset verification, and safe refusal of unimplemented femwell and PyMeep solvers.
+  - `python -m photonpilot_worker.open_source_worker` (or `scripts/start-wsl2-open-source-worker.sh`, which uses an explicit `env -i` allowlist to block all `ANSYS*`/`LUMERICAL*`/`FLEXLM*`/`*LICENSE*`/`WORKER_TOKEN` variables) provides the outbound-only WSL2/Linux open-source worker with real `importlib.util.find_spec` optional dependency probing (`scipy`, `sax`, `jax`, `femwell`, `meep`), zero `lumapi`/license imports, SHA-256 upstream asset verification, and safe refusal of unimplemented PyMeep solvers.
 
 ### P2b-3 · Optional SAX/JAX CPU MZI
 
@@ -503,3 +505,87 @@ p2 power per radian with a central difference at ±1e-5 rad (absolute tolerance
 1e-9 or relative 1e-7). This checks differentiation only. Legacy L1 thermal
 estimates retain pitch, trench width, temperature, power, resistance, crosstalk
 and boundary flux fields under strict decoding.
+
+### P2b-4 · Linux / WSL2 vector strip mode
+
+This is an explicit `solver_backend: l1_femwell` for Spec 2.0 only. Select
+`demo`, `L1_fast_physics`, `mode_fde`, `strip_waveguide`, parameterized builder
+`strip`, stack `soi_220nm`, one nominal candidate, 10 cost units. The v2 mode
+table is not trial-indexed. Submit different geometries in separate plans.
+No ports, band-scoped goals, assets, heaters, loss or group-index model.
+Use `width` (200–1000 nm) and/or `height` (100–300 nm); defaults 500 × 220 nm.
+Score `neff` or `te_fraction` at the middle sample (zero-based `points // 2`).
+`mesh_nm` is the maximum core step (10–40, default 20, subject to PDK
+resolution); `boundary_um` is the silica margin per side (1–3, default 2).
+Only `num_modes=2` and `boundary_condition=Metal` are supported, also the defaults.
+
+Femwell solves the full-vector Maxwell eigenproblem on an interface-aligned
+triangular X/Z mesh with graded oxide, piecewise constant permittivity, first-order
+Nédélec transverse and Lagrange longitudinal fields, and conducting outer walls.
+Indices use the shared 295 K dispersion model, not a licensed material database.
+The two eigenpairs are sorted by descending real effective index. Mode 1 must be
+guided, TE-like (integrated transverse Ex intensity fraction > 0.5), separated
+by > 1e-6 in index, with |Im(neff)| ≤ 1e-8. Never promote a lower TE mode over
+a TM fundamental. `mode_table.overlap` is that TE fraction, not coupling efficiency.
+The adapter `mode_fde_femwell` reports `open-numerical / needs_review`.
+No eigen-residual is manufactured. A mesh study is not solver sign-off.
+
+Reproduce from the repository root on Linux or WSL2 (tested with Python 3.12):
+
+```bash
+python3.12 -m venv "$HOME/pp-fem"
+source "$HOME/pp-fem/bin/activate"
+python -m pip install './workers/lumerical[femwell]'
+python -m pip check
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+PYTHON_BIN="$VIRTUAL_ENV/bin/python" bash scripts/start-wsl2-open-source-worker.sh --probe-only
+python -m unittest discover -s workers/lumerical/tests -p test_femwell.py -v
+(cd services/control-plane && PHOTONPILOT_TEST_FEMWELL_PYTHON="$VIRTUAL_ENV/bin/python" \
+  go test -count=1 -v -run Femwell ./internal/controlplane)
+```
+
+Only a dedicated `open_source` credential can claim this backend. Launch the
+same script without `--probe-only` after provisioning the existing worker token
+and control-plane URL outside Git. The smoke runs in the worker interpreter,
+not a separate `PHOTONPILOT_L1_PYTHON`. Restart after dependency changes.
+Failed smoke, missing pins or unsupported platform never select a substitute.
+Normal CI checks the uninstalled path and contract without installing Femwell.
+
+To archive the original solver records (no commercial inputs required):
+
+```bash
+python - <<'PY' > "$HOME/strip-study.json"
+import json
+from benchmarks.photonbench_mini.m6_workstation import SUITE, case_spec
+from benchmarks.photonbench_mini.l2_reference import offline_run, measurements, L1
+from photonpilot_worker.guardrails import contract_digest
+s = case_spec(next(c for c in SUITE if c.name == "waveguide"))
+s.update(fidelity_tier=L1, max_cost_units=10, solver_backend="l1_femwell")
+records = []
+for h, d in [(40, 2), (20, 2), (10, 2), (20, 3)]:
+    r = offline_run(dict(s, solver_settings=dict(mesh_nm=h, boundary_um=d)))
+    measurements(r, L1)
+    records.append(r)
+print(json.dumps(dict(contract_digest=contract_digest(), records=records), allow_nan=False, indent=2))
+PY
+```
+
+For **local-only** v261 review use `paired_report(path, backends={"mode_fde":
+"l1_femwell"}, allow_case_rejections=True)` on an authorized reference archive.
+Inspect `rejected_cases` (in particular `hot_mode` is out of scope). Require
+matching geometry, material model, cross-section, mode 1 TE polarization, grid
+and boundary conditions. Femwell-to-reference MODE FDE pairing additionally
+requires all four Metal wall coordinates in µm relative to the core center:
+Femwell measures the actual MeshTri extents, while native runs record solver
+region/core readback; both must match independently reconstructed approved
+builder/mesh geometry. Missing, shifted, contradictory or unequal walls reject
+before any neff error row. `boundary_um` on a native reference does not move
+the built-in MODE FDE region. For the current SOI strip builder the native
+relative walls are [-2.50, 2.50, -1.50, 1.50] µm; default Femwell 500×220 nm,
+2 µm margin gives [-2.25, 2.25, -2.11, 2.11] µm. These are **not** a valid
+same-domain pair; the equal-wall mock protocol fixture substitutes a different
+builder geometry only inside its isolated test, not in production. It is not
+a native/v261 baseline. The default native PML is not Metal: do not relabel
+old records to make them pair. Verify the native mode fields and dispersion
+separately. Without a matching signed-off reference, report error as unavailable,
+not as an improvement over 1D EIM. Never commit private archives.

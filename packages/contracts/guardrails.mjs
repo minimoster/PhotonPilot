@@ -165,6 +165,16 @@ export function preflight(s) {
   if (l.min_wavelength_nm > l.max_wavelength_nm ||
       w && (w.start < l.min_wavelength_nm || w.stop > l.max_wavelength_nm)) return reject('dispersion');
   const k = s.solver_settings ?? {};
+  const femwell = issue.backend_id === 'l1_femwell';
+  if (femwell && (s.max_trials !== 1 || s.upstream_artifacts?.length || s.port_mappings?.length ||
+      s.source_asset_id || source.asset_id || s.goals_v2.some(g => !['neff', 'te_fraction'].includes(g.metric) ||
+        g.band_nm || g.port_in || g.port_out) ||
+      Object.keys(k).some(key => !['mesh_nm', 'boundary_um', 'boundary_condition', 'num_modes'].includes(key)) ||
+      (k.boundary_condition ?? 'Metal') !== 'Metal' || (k.num_modes ?? 2) !== 2 ||
+      k.mesh_nm < 10 || (k.mesh_nm ?? 20) > Math.min(40, l.max_mesh_nm) ||
+      (k.mesh_nm ?? 20) * material.n_core_1550 * l.min_ppw > w?.start ||
+      (k.boundary_um ?? 2) < Math.max(1, l.min_boundary_um) || k.boundary_um > 3))
+    return reject('Unsupported Femwell TE0 strip cross-section');
   for (const [key, value] of Object.entries(k)) {
     if (!Object.hasOwn(experiment.properties.solver_settings.properties, key) ||
         (key !== 'boundary_condition' && !Number.isFinite(value))) return schema;
@@ -182,6 +192,7 @@ export function preflight(s) {
   for (const p of s.parameters) {
     if (typeof p?.name !== 'string') return schema;
     const canon = canonicalParam(s.device_pack, p.name);
+    if (femwell && !['width', 'height'].includes(canon)) return reject('Femwell requires width or height');
     if (seenCanonical.has(canon)) return schema;
     seenCanonical.add(canon);
     const rule = catalog.packs[s.device_pack]?.[canon];
@@ -198,11 +209,15 @@ export function preflight(s) {
       }
       if (rule) {
         const converted = convertUnit(x, p.unit, rule.unit);
+        if (femwell && converted > (canon === 'width' ? 1000 : 300)) return reject('Femwell cross-section');
         if (converted === null) return schema;
         if (converted < rule.min || converted > rule.max) return reject('device bounds');
       }
     }
   }
+  if (femwell && (!seenCanonical.has('width') && 500 < Math.max(l.min_width_nm, l.min_feature_nm) ||
+      !seenCanonical.has('height') && 220 < l.min_feature_nm))
+    return reject('Femwell default cross-section violates PDK dimensions');
   for (const g of s.goals_v2) {
     if (typeof g.metric !== 'string') return schema;
     const m = g.metric.toLowerCase(), lower = g.comparator === 'gte', x = g.threshold;

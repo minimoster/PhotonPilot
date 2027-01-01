@@ -9,16 +9,16 @@ from time import perf_counter
 
 from photonpilot_worker.cli import MAX_FILE, no_constant
 from photonpilot_worker.device_packs import ports_for_pack
-from photonpilot_worker.device_packs.builders_passive import mmi_reference_planes
+from photonpilot_worker.device_packs.builders_passive import mmi_reference_planes, strip_fde_builder_walls_um
 from photonpilot_worker.engines.interconnect_solver import (
     load_validated_sparam,
     validate_circuit_sparam,
     validate_interconnect_modes,
 )
-from photonpilot_worker.engines.passive_common import _compute_spectral_metrics, wavelength_grid
+from photonpilot_worker.engines.passive_common import _compute_spectral_metrics, resolve_trial_tuples, wavelength_grid
 from photonpilot_worker.engines.sparam import parse_sparam
 from photonpilot_worker.engines.thermal_map import read_thermal_mat
-from photonpilot_worker.guardrails import THERMAL, backend_key, normalize_spec_for_execution, preflight_guardrails
+from photonpilot_worker.guardrails import THERMAL, backend_key, normalize_spec_for_execution, preflight_guardrails, resolve_stack
 from photonpilot_worker.physics_gates_v2 import attach_evidence_v2, is_finite, tier_cost, verify_execution_evidence
 from photonpilot_worker.solvers import select
 
@@ -150,6 +150,8 @@ def _metric_unit(metric):
 
 def _boundary_condition_for_spec(spec):
     engine = spec["engine"]
+    if spec.get("solver_backend") == "l1_femwell":
+        return "Metal"
     if engine == "heat":
         return "bottom_isothermal_sink_300K_adiabatic_sides"
     if engine == "interconnect":
@@ -171,7 +173,11 @@ def extract_numerical_settings(spec, result=None):
             backend = checked_spec(spec)[2]
         except Exception:
             backend = None
-    if backend == "l1_scipy_fdms":
+    if backend == "l1_femwell":
+        out.setdefault("mesh_nm", 20)
+        out.setdefault("boundary_um", 2)
+        out.setdefault("num_modes", 2)
+    elif backend == "l1_scipy_fdms":
         out.setdefault("eim_dx_um", 0.035)
         out.setdefault("eim_extent_um", 4.0)
     elif backend == "l1_scipy_fvm":
@@ -572,6 +578,8 @@ def _verified_values(spec, result, row, contract=None):
         if len(modes) != 1 or not is_finite(modes[0].get("neff")):
             raise ValueError("Missing or ambiguous fundamental mode evidence")
         raw = {"neff": modes[0]["neff"]}
+        if spec.get("solver_backend") == "l1_femwell" and any(g["metric"] == "te_fraction" for g in spec["goals_v2"]):
+            raw["te_fraction"] = modes[0]["overlap"]
     elif engine == "heat":
         thermal = result.get("thermal_summary") or {}
         peak = thermal.get("max_k")
@@ -795,6 +803,49 @@ def _verify_declared_upstream_noncommercial(spec, upstream_files, *, require_fil
         _verify_offline_artifact_noncommercial(local, role)
 
 
+_FDE_WALLS = ("fde_x_min_um", "fde_x_max_um", "fde_z_min_um", "fde_z_max_um")
+
+
+def _same_fde_walls(first, second):
+    if any(abs(first[k] - second[k]) > 1e-9 for k in _FDE_WALLS):
+        raise ValueError("Mismatched FDE metal wall positions relative to the core")
+
+
+def _verified_fde_walls(record):
+    spec, result = record["spec"], record["result"]
+    backend = result.get("backend_id") or spec.get("solver_backend")
+    if (spec.get("engine") != "mode_fde" or spec.get("device_pack") != "strip_waveguide"
+            or spec.get("project_source", {}).get("builder_id") != "strip"
+            or (spec.get("project_source", {}).get("stack_id") or "soi_220nm") != "soi_220nm"
+            or len(result.get("candidate_results") or ()) != 1):
+        raise ValueError("Missing comparable FDE metal wall evidence")
+    if backend == "l1_femwell":
+        [(cid, kid, values)], _ = resolve_trial_tuples(spec)
+        row = result["candidate_results"][0]
+        if (row.get("candidate_id"), row.get("corner_id")) != (cid, kid):
+            raise ValueError("Unbound Femwell FDE wall evidence")
+        width, height = values.get("width", 500) / 1000, values.get("height", 220) / 1000
+        margin = (spec.get("solver_settings") or {}).get("boundary_um", 2)
+        approved = dict(zip(_FDE_WALLS, (-width / 2 - margin, width / 2 + margin,
+                                          -height / 2 - margin, height / 2 + margin)))
+    elif backend == "l2_lumerical_native" and spec["project_source"].get("mode") == "parameterized_builder":
+        if result.get("solver_adapter") != "mode_fde_lumerical":
+            raise ValueError("Missing native FDE metal wall evidence")
+        approved = strip_fde_builder_walls_um(resolve_stack(spec)["core_thickness_nm"])
+        row = result["candidate_results"][0]
+    else:
+        raise ValueError("Missing comparable FDE metal wall evidence")
+    metrics = row.get("metrics_map") or {}
+    if any(type(metrics.get(k)) not in (int, float) or not isfinite(metrics[k]) for k in _FDE_WALLS):
+        raise ValueError("Missing FDE metal wall readback")
+    actual = {k: metrics[k] for k in _FDE_WALLS}
+    try:
+        _same_fde_walls(actual, approved)
+    except ValueError as exc:
+        raise ValueError("FDE metal wall evidence contradicts approved geometry") from exc
+    return actual
+
+
 def compare(candidate, reference, source, *, upstream_files=None, require_open_source=False):
     cal_meta = calibration_metadata(source)
     if not isinstance(candidate, dict) or not isinstance(candidate.get("spec"), dict):
@@ -828,6 +879,9 @@ def compare(candidate, reference, source, *, upstream_files=None, require_open_s
     digest = fingerprint(reference["spec"])
     if fingerprint(candidate["spec"]) != digest:
         raise ValueError("Mismatched physical specs")
+    if (candidate["result"].get("backend_id") == "l1_femwell" or
+            reference["result"].get("backend_id") == "l1_femwell"):
+        _same_fde_walls(_verified_fde_walls(candidate), _verified_fde_walls(reference))
     ref, right = reference_measurements(
         reference, source, upstream_files=upstream_files, require_open_source=require_open_source
     )
@@ -1114,6 +1168,8 @@ def paired_report(path, *, backends=None, allow_case_rejections=False, require_o
             spec.pop("solver_backend", None)
             if backends and spec["engine"] in backends:
                 spec["solver_backend"] = backends[spec["engine"]]
+            if spec.get("solver_backend") == "l1_femwell":
+                spec["solver_settings"] = dict(spec.get("solver_settings") or {}, num_modes=2)
             spec["solver_backend"] = checked_spec(spec)[2]
             proxy = offline_run(spec, upstream_files=files)
             pairs[name] = compare(

@@ -21,11 +21,16 @@ type backendCapability struct {
 }
 
 type catalog struct {
-	Backends map[BackendID]backendCapability `json:"solver_backends"`
-	Thermal  map[string]float64
-	Limits   map[string]float64
-	Mesh     [2]int `json:"mesh_accuracy"`
-	Stacks   map[string]*struct {
+	Backends   map[BackendID]backendCapability `json:"solver_backends"`
+	Thermal    map[string]float64
+	Limits     map[string]float64
+	Dispersion struct {
+		Temperature float64       `json:"temperature_k"`
+		Si          [5][6]float64 `json:"frey_2006_si"`
+		Silica      [3][2]float64 `json:"malitson_1965_sio2"`
+	} `json:"dispersion"`
+	Mesh   [2]int `json:"mesh_accuracy"`
+	Stacks map[string]*struct {
 		Core        float64 `json:"n_core_1550"`
 		Clad        float64 `json:"n_clad_1550"`
 		DNDLambdaUM float64 `json:"dn_dlambda_um"`
@@ -287,8 +292,27 @@ func validateGuardrails(s Spec) error {
 		}
 	}
 	seenCanonical := map[string]bool{}
+	femwell := s.SolverBackend == "l1_femwell"
+	if femwell {
+		if s.MaxTrials != 1 || len(s.UpstreamArtifacts) != 0 || len(s.PortMappings) != 0 {
+			return rejectPDK("Femwell requires one nominal cross-section without ports or assets")
+		}
+		mesh, margin := femwellGrid(s)
+		if !within(mesh, 10, min(40, l["max_mesh_nm"])) || !within(margin, max(1, l["min_boundary_um"]), 3) ||
+			mesh*nCore*l["min_ppw"] > w.Start {
+			return rejectPDK("unsupported Femwell grid")
+		}
+		if k := s.SolverSettings; k != nil && (k.NumModes != nil && *k.NumModes != 2 ||
+			!member(k.BoundaryCondition, "", "Metal") || k.PPW != nil || k.PML != nil || k.Thermal != nil ||
+			k.DeltaK != nil || k.MeshAccuracy != nil || k.SimulationTimeFS != nil || k.AutoShutoffMin != nil) {
+			return rejectPDK("unsupported Femwell settings")
+		}
+	}
 	for _, p := range s.Parameters {
 		canon := canonicalParam(s.DevicePack, p.Name)
+		if femwell && !member(canon, "width", "height") {
+			return rejectPDK("Femwell requires width or height")
+		}
 		if seenCanonical[canon] {
 			return fmt.Errorf("SCHEMA_ERROR: duplicate canonical parameter %s", canon)
 		}
@@ -317,6 +341,9 @@ func validateGuardrails(s Spec) error {
 					if !ok {
 						return fmt.Errorf("SCHEMA_ERROR: incompatible unit for %s", p.Name)
 					}
+					if femwell && (canon == "width" && converted > 1000 || canon == "height" && converted > 300) {
+						return rejectPDK("Femwell cross-section exceeds supported domain")
+					}
 					if !within(converted, rule.Min, rule.Max) {
 						return rejectPDK("device geometry or bounds")
 					}
@@ -324,7 +351,14 @@ func validateGuardrails(s Spec) error {
 			}
 		}
 	}
+	if femwell && (!seenCanonical["width"] && 500 < max(l["min_width_nm"], l["min_feature_nm"]) ||
+		!seenCanonical["height"] && 220 < l["min_feature_nm"]) {
+		return rejectPDK("Femwell default cross-section violates PDK dimensions")
+	}
 	for _, g := range s.GoalsV2 {
+		if femwell && (!member(g.Metric, "neff", "te_fraction") || len(g.BandNM) != 0 || g.PortIn != "" || g.PortOut != "") {
+			return rejectPDK("Femwell only supports fundamental neff and TE fraction at the middle sample")
+		}
 		m, x, lower := strings.ToLower(g.Metric), g.Threshold, g.Comparator == "gte"
 		if slices.Contains(pdk.Ratios, m) && (lower && x > 1 || !lower && x < 0) || slices.Contains(pdk.Loss, m) && !lower && x < 0 {
 			return rejectPDK("passivity")

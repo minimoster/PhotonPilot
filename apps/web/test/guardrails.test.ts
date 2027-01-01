@@ -4,6 +4,54 @@ import { readFileSync } from 'node:fs';
 import { knowledge, preflight, resolveBackend } from '../../../packages/contracts/guardrails.mjs';
 import { validateSpecV2Draft } from '../src/lab-data.ts';
 
+test('Femwell only accepts a single SOI strip modal trial', () => {
+  const { pml: s } = JSON.parse(readFileSync(new URL('../../../benchmarks/photonbench_mini/class_c.json', import.meta.url), 'utf8'));
+  Object.assign(s, { solver_backend: 'l1_femwell', fidelity_tier: 'L1_fast_physics',
+    max_cost_units: 10, solver_settings: { mesh_nm: 20, boundary_um: 2 } });
+  s.goals_v2[0].metric = 'neff';
+  s.goals_v2[0].threshold = 3;
+  assert.equal(preflight(s), null);
+  for (const bad of [{ solver_settings: { boundary_condition: 'PML' } }, { max_trials: 2 },
+    { device_pack: 'rib_waveguide' }, { engine: 'mode_eme' }, { port_mappings: [{ mode_index: 2 }] },
+    { project_source: { ...s.project_source, stack_id: 'sin_400nm' } }]) {
+    assert.equal(preflight({ ...s, ...bad })?.code, 'GUARDRAIL_REJECTED');
+  }
+});
+
+test('Femwell validates effective default and explicit cross-section dimensions', () => {
+  const { pml: original } = JSON.parse(readFileSync(new URL('../../../benchmarks/photonbench_mini/class_c.json', import.meta.url), 'utf8'));
+  const s = { ...original, solver_backend: 'l1_femwell', fidelity_tier: 'L1_fast_physics', max_cost_units: 10,
+    solver_settings: { mesh_nm: 20, boundary_um: 2 },
+    parameters: [{ name: 'height', target_object: 'core', property: 'z span', unit: 'nm', bounds: [100, 300] }],
+    candidates: [{ ...original.candidates[0], values: { height: 220 } }],
+    goals_v2: [{ ...original.goals_v2[0], metric: 'neff', comparator: 'gte', threshold: 2 }] };
+  assert.equal(preflight(s), null);
+  const pdk = { ...knowledge().limits, min_width_nm: 550 };
+  assert.equal(preflight({ ...s, project_source: { ...s.project_source, pdk } })?.code, 'GUARDRAIL_REJECTED');
+  assert.equal(preflight({ ...s, project_source: { ...s.project_source,
+    pdk: { ...knowledge().limits, min_feature_nm: 230 } } })?.code, 'GUARDRAIL_REJECTED');
+  const width = { ...s, project_source: { ...s.project_source, pdk },
+    parameters: [{ ...s.parameters[0], name: 'width', property: 'x span', bounds: [200, 1000] }],
+    candidates: [{ ...s.candidates[0], values: { width: 560 } }] };
+  assert.equal(preflight(width), null);
+  assert.equal(preflight({ ...width, candidates: [{ ...width.candidates[0], values: { width: 500 } }] })?.code,
+    'GUARDRAIL_REJECTED');
+});
+
+test('Femwell TE fraction rejects only unreachable directional targets', () => {
+  const { pml: original } = JSON.parse(readFileSync(new URL('../../../benchmarks/photonbench_mini/class_c.json', import.meta.url), 'utf8'));
+  const s = { ...original, solver_backend: 'l1_femwell', fidelity_tier: 'L1_fast_physics', max_cost_units: 10,
+    solver_settings: { mesh_nm: 20, boundary_um: 2 },
+    goals_v2: [{ ...original.goals_v2[0], metric: 'te_fraction' }] };
+  for (const [comparator, threshold, valid] of [
+    ['gte', 0.9, true], ['gte', 0, true], ['gte', 1, true], ['lte', 0, true], ['lte', 1, true],
+    ['gte', -0.1, true], ['lte', 1.1, true], ['gte', 1.1, false], ['lte', -0.1, false],
+  ] as const) {
+    const issue = preflight({ ...s, goals_v2: [{ ...s.goals_v2[0], comparator, threshold }] });
+    assert.equal(issue?.code ?? null, valid ? null : 'GUARDRAIL_REJECTED', `${comparator} ${threshold}`);
+  }
+});
+
 test('shared preflight restricts explicit SAX to the SOI MZI builder', () => {
   const project_source = { mode: 'parameterized_builder', builder_id: 'thermo_optic_mzi_switch', stack_id: 'soi_220nm' };
   const spec = { project_source, solver_backend: 'l1_sax_jax', device_pack: 'interconnect_circuit',

@@ -298,6 +298,9 @@ func expectedV2SolverAdapter(frozen FrozenCapabilities) (string, bool) {
 		return "", false
 	}
 	switch frozen.BackendID {
+	case "l1_femwell":
+		return "mode_fde_femwell", frozen.ExecutionMode == "demo" && frozen.FidelityTier == "L1_fast_physics" &&
+			frozen.Engine == "mode_fde" && frozen.StackID == "soi_220nm" && frozen.DevicePack == "strip_waveguide"
 	case "l0_analytic":
 		if frozen.ExecutionMode != "demo" || frozen.FidelityTier != "L0_analytic" {
 			return "", false
@@ -405,6 +408,10 @@ type capabilityFilter struct {
 }
 
 func matchExactCapabilities(w WorkerStatus, req FrozenCapabilities, narrow capabilityFilter) bool {
+	if req.BackendID == "l1_femwell" && (w.CredentialScope != workerScopeOpenSource ||
+		!member(w.RuntimeKind, "linux", "wsl2-linux") || !member(w.Platform, "linux", "linux-wsl2", "wsl2-linux")) {
+		return false
+	}
 	if w.Mode != req.ExecutionMode {
 		return false
 	}
