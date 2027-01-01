@@ -54,12 +54,15 @@ func TestFemwellMaterialAndMeshParity(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct {
-		mesh, margin, count float64
+		width, mesh, margin, count float64
 	}{
-		{40, 2, 3096}, {20, 2, 6174}, {10, 2, 13720}, {20, 3, 7590},
+		{500, 40, 2, 3096}, {500, 20, 2, 6174}, {500, 10, 2, 13720}, {500, 20, 3, 7590},
+		{279.999, 20, 2, 5096}, {280, 20, 2, 5096}, {280.001, 20, 2, 5194},
+		{559.999, 20, 2, 6468}, {560, 20, 2, 6468}, {560.001, 20, 2, 6566},
+		{560, 10, 2, 14560},
 	} {
-		if got := femwellTriangles(500, 220, tc.mesh, tc.margin); got != tc.count {
-			t.Fatalf("mesh mismatch for %g nm / %g um: %g", tc.mesh, tc.margin, got)
+		if got := femwellTriangles(tc.width, 220, tc.mesh, tc.margin); got != tc.count {
+			t.Fatalf("mesh mismatch for %g nm / %g nm / %g um: %g", tc.width, tc.mesh, tc.margin, got)
 		}
 	}
 }
@@ -189,4 +192,19 @@ func TestFemwellLinuxWorker(t *testing.T) {
 		t.Fatalf("unexpected outcome: %s %+v", x.Status, x.Diagnostic)
 	}
 	t.Logf("completed: %s %s %+v", x.Result.SolverAdapter, x.Result.ValidationStatus, x.Result.ModeTable)
+	wide := femwellPlan()
+	wide.Candidates[0].Values["width"] = 560
+	wideRun := f.createAndApproveV2(wide, Budget{MaxTrials: 1, MaxCostUnits: 10, TimeoutSeconds: 120})
+	wideWorker := exec.CommandContext(ctx, python, "-m", "photonpilot_worker.open_source_worker", "--once")
+	wideWorker.Env = cmd.Env
+	if out, err := wideWorker.CombinedOutput(); err != nil {
+		t.Fatalf("560 nm worker: %v: %s", err, out)
+	}
+	y := f.api.Store.Snapshot().Runs[wideRun.ID]
+	if y.Status != "completed" || y.Result == nil || y.Result.ValidationStatus != "needs_review" ||
+		y.Result.CandidateResults[0].MetricsMap["triangles"] != 6468 {
+		t.Fatalf("560 nm result: %s %+v", y.Status, y.Diagnostic)
+	}
+	t.Logf("560 nm completed: neff %.9f, triangles %.0f", y.Result.ModeTable[0].Neff,
+		y.Result.CandidateResults[0].MetricsMap["triangles"])
 }

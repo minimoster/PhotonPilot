@@ -29,25 +29,32 @@ def runtime():
     return np, Basis, ElementTriP0, MeshTri, compute_modes
 
 
-def _axis(np, size, step, margin):
-    # Exactly align both interfaces; grow the oxide cells away from the strip.
-    n = math.ceil(math.log1p(0.15 * margin / step) / math.log(1.15))
-    pad = size / 2 + np.r_[step * (1.15 ** np.arange(1, n - 1) - 1) / 0.15, margin]
-    core = np.linspace(-size / 2, size / 2, math.ceil(size / step) + 1)
+def _grid_segments(size_nm, mesh_nm, margin_um):
+    core_cells = math.ceil(size_nm / mesh_nm)
+    pad_steps = math.ceil(math.log1p(0.15 * margin_um * 1000 / mesh_nm) / math.log(1.15))
+    return core_cells, pad_steps
+
+
+def _axis(np, size_nm, mesh_nm, margin_um):
+    core_cells, pad_steps = _grid_segments(size_nm, mesh_nm, margin_um)
+    size, step = size_nm / 1000, mesh_nm / 1000
+    pad = size / 2 + np.r_[step * (1.15 ** np.arange(1, pad_steps - 1) - 1) / 0.15, margin_um]
+    core = np.linspace(-size / 2, size / 2, core_cells + 1)
     return np.concatenate((-pad[::-1], core, pad))
 
 
 def triangle_count(width_nm, height_nm, mesh_nm, margin_um):
-    n = math.ceil(math.log1p(0.15 * margin_um * 1000 / mesh_nm) / math.log(1.15))
-    return 2 * (math.ceil(width_nm / mesh_nm) + 2 * (n - 1)) * (math.ceil(height_nm / mesh_nm) + 2 * (n - 1))
+    x_core, x_pad = _grid_segments(width_nm, mesh_nm, margin_um)
+    z_core, z_pad = _grid_segments(height_nm, mesh_nm, margin_um)
+    return 2 * (x_core + 2 * (x_pad - 1)) * (z_core + 2 * (z_pad - 1))
 
 
 def section(width_nm, height_nm, wavelength_nm, mesh_nm, margin_um):
     np, Basis, ElementTriP0, MeshTri, compute_modes = runtime()
     width, height, wl = width_nm / 1000, height_nm / 1000, wavelength_nm / 1000
     si, oxide = material_indices(wl)
-    mesh = MeshTri.init_tensor(*(_axis(np, length, mesh_nm / 1000, margin_um)
-                                 for length in (width, height)))
+    mesh = MeshTri.init_tensor(*(_axis(np, length_nm, mesh_nm, margin_um)
+                                 for length_nm in (width_nm, height_nm)))
     if mesh.nelements != triangle_count(width_nm, height_nm, mesh_nm, margin_um):
         raise ValueError("Unexpected Femwell cross-section mesh")
     basis = Basis(mesh, ElementTriP0(), intorder=4)

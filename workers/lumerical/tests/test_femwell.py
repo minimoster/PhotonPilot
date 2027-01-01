@@ -151,6 +151,32 @@ class Contract(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux" and find_spec("femwell"), "install the Linux femwell extra")
 class VectorFDE(unittest.TestCase):
+    def test_mesh_cells_match_nm_grid_at_boundaries(self):
+        np, _, _, MeshTri, _ = fem.runtime()
+        for width, mesh_nm, count in ((279.999, 20, 5096), (280, 20, 5096), (280.001, 20, 5194),
+                                      (559.999, 20, 6468), (560, 20, 6468), (560.001, 20, 6566),
+                                      (560, 10, 14560), (500, 20, 6174)):
+            with self.subTest(width_nm=width, mesh_nm=mesh_nm):
+                grid = MeshTri.init_tensor(fem._axis(np, width, mesh_nm, 2), fem._axis(np, 220, mesh_nm, 2))
+                self.assertEqual(grid.nelements, count)
+                self.assertEqual(fem.triangle_count(width, 220, mesh_nm, 2), count)
+        for width, mesh_nm, count in ((280, 20, 5096), (560, 20, 6468),
+                                      (560, 10, 14560), (500, 20, 6174)):
+            spec = strip()
+            spec["candidates"][0]["values"]["width"] = width
+            spec["solver_settings"] = {"mesh_nm": mesh_nm, "boundary_um": 2}
+            result = select(spec).run(spec)
+            validate_result_v2(result, spec)
+            row = result["candidate_results"][0]["metrics_map"]
+            self.assertEqual(row["triangles"], count)
+            self.assertLess(row["n_clad"], row["neff"])
+            self.assertLess(row["neff"], row["n_core"])
+            for false_count in (.25, count + 2):
+                altered = deepcopy(result)
+                altered["candidate_results"][0]["metrics_map"]["triangles"] = false_count
+                with self.assertRaises(ValueError):
+                    validate_result_v2(altered, spec)
+
     def test_strip_convergence_and_evidence(self):
         s = strip()
         records = [offline_run(dict(s, solver_settings=dict(mesh_nm=h, boundary_um=d)))
