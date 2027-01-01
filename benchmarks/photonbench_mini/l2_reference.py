@@ -1122,6 +1122,8 @@ def paired_report(path, *, backends=None, allow_case_rejections=False, require_o
             spec.pop("solver_backend", None)
             if backends and spec["engine"] in backends:
                 spec["solver_backend"] = backends[spec["engine"]]
+            if spec.get("solver_backend") == "l1_femwell":
+                spec["solver_settings"] = dict(spec.get("solver_settings") or {}, num_modes=2)
             spec["solver_backend"] = checked_spec(spec)[2]
             proxy = offline_run(spec, upstream_files=files)
             pairs[name] = compare(

@@ -7,15 +7,19 @@ import os
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from benchmarks.photonbench_mini.l2_reference import L1, OFFLINE, compare, measurements, offline_run
+from benchmarks.photonbench_mini.l2_reference import (
+    L1, OFFLINE, build_pairing_contract, calibration_metadata, compare, extract_numerical_settings,
+    measurements, offline_run, paired_report,
+)
 from benchmarks.photonbench_mini.m6_workstation import SUITE, case_spec
 from photonpilot_worker.engines import femwell_solver as fem
 from photonpilot_worker.guardrails import CATALOG, preflight_guardrails
 from photonpilot_worker.open_source_worker import OpenSourceWorker, probe_open_source_capabilities
-from photonpilot_worker.physics_gates_v2 import validate_result_v2
+from photonpilot_worker.physics_gates_v2 import attach_evidence_v2, validate_result_v2
 from photonpilot_worker.solvers import select
 from photonpilot_worker.solvers.l1_fdms import DependencyMissing
 from photonpilot_worker.worker import Worker, femwell_environment, femwell_missing
@@ -199,6 +203,41 @@ class VectorFDE(unittest.TestCase):
                 altered["candidate_results"][0]["metrics_map"]["triangles"] = false_count
                 with self.assertRaises(ValueError):
                     validate_result_v2(altered, spec)
+
+    def test_mock_native_modal_count_is_not_proxy_count(self):
+        from test_passive_engines import MockLumericalHost
+
+        case = next(c for c in SUITE if c.name == "waveguide")
+        for count in (8, 2, None):
+            spec = case_spec(case, licensed=True)
+            spec["solver_settings"] = {"boundary_condition": "Metal"}
+            if count is not None:
+                spec["solver_settings"]["num_modes"] = count
+            with TemporaryDirectory() as root:
+                folder = Path(root)
+                result = attach_evidence_v2(spec, select(spec).run(
+                    spec, api=SimpleNamespace(MODE=MockLumericalHost), work_dir=folder))
+                reference = dict(mock_session=True, spec=spec, result=result, elapsed_s=.5,
+                                 pairing_contract=build_pairing_contract(spec, result),
+                                 numerical_settings=extract_numerical_settings(spec, result))
+                archive = dict(format="photonbench-reference-v1", reference_source=OFFLINE,
+                               provenance="analytic-demo", validation_status="demo_only",
+                               cases={"waveguide": reference}, **calibration_metadata(OFFLINE))
+                path = folder / "reference.json"
+                path.write_text(json.dumps(archive), encoding="utf-8")
+                with self.subTest(count=count):
+                    report = paired_report(path, backends={"mode_fde": "l1_femwell"})
+                    self.assertEqual(report["summary"]["overall"]["paired_cases"], 1)
+                    pair = report["pairs"]["waveguide"]
+                    self.assertEqual(pair["proxy"]["numerical_settings"]["num_modes"], 2)
+                    self.assertEqual(pair["reference"]["numerical_settings"]["num_modes"], count or 8)
+                    self.assertEqual(reference["spec"]["solver_settings"], spec["solver_settings"])
+                spec["solver_settings"]["boundary_condition"] = "PML"
+                reference["pairing_contract"] = build_pairing_contract(spec, result)
+                attach_evidence_v2(spec, result)
+                path.write_text(json.dumps(archive), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "boundary_condition|Femwell settings"):
+                    paired_report(path, backends={"mode_fde": "l1_femwell"})
 
     def test_strip_convergence_and_evidence(self):
         s = strip()
