@@ -214,14 +214,15 @@ func TestFemwellLeaseAndEvidence(t *testing.T) {
 		if got.Run.ID != run.ID {
 			t.Fatal("wrong lease")
 		}
-		for _, kind := range []string{"empty", "reverse", "TM", "neff", "dimension", "adapter", "inflated-index", "fractional-triangles", "wrong-triangle-count", "fake-material", "valid"} {
+		for _, kind := range []string{"empty", "reverse", "TM", "neff", "dimension", "adapter", "inflated-index", "fractional-triangles", "wrong-triangle-count", "fake-material", "shifted-wall", "missing-wall", "valid"} {
 			r := universalResult()
 			r.SolverAdapter, r.BackendID, r.FidelityTier = "mode_fde_femwell", "l1_femwell", "L1_fast_physics"
 			r.Provenance, r.ValidationStatus = "open-numerical", "needs_review"
 			r.SMatrix = nil
 			r.ModeTable = []ModeRow{{1, 2.44, .98}, {2, 1.77, .05}}
 			r.CandidateResults[0].GoalVerdicts = map[string]bool{"index": true}
-			m := map[string]float64{"neff": 2.44, "te_fraction": .98, "width_nm": 500, "height_nm": 220, "mesh_nm": 20, "boundary_um": 2, "wavelength_nm": 1550, "n_clad": 1.4440236217032607, "n_core": 3.478785824725381, "triangles": 6174}
+			m := map[string]float64{"neff": 2.44, "te_fraction": .98, "width_nm": 500, "height_nm": 220, "mesh_nm": 20, "boundary_um": 2, "wavelength_nm": 1550, "n_clad": 1.4440236217032607, "n_core": 3.478785824725381, "triangles": 6174,
+				"fde_x_min_um": -2.25, "fde_x_max_um": 2.25, "fde_z_min_um": -2.11, "fde_z_max_um": 2.11}
 			r.CandidateResults[0].MetricsMap = m
 			switch kind {
 			case "empty":
@@ -245,6 +246,10 @@ func TestFemwellLeaseAndEvidence(t *testing.T) {
 				m["triangles"] = 6176
 			case "fake-material":
 				m["n_core"] = 3.99
+			case "shifted-wall":
+				m["fde_x_min_um"], m["fde_x_max_um"] = -2.15, 2.35
+			case "missing-wall":
+				delete(m, "fde_x_min_um")
 			}
 			body := f.completePayload(tc.id, got.Token, *got.Run, r)
 			body["lease_id"] = got.LeaseID

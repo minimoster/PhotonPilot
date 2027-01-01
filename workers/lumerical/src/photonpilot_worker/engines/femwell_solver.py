@@ -77,7 +77,9 @@ def section(width_nm, height_nm, wavelength_nm, mesh_nm, margin_um):
     table = [dict(mode_index=i, neff=n, overlap=te) for i, (n, te) in enumerate(pairs, 1)]
     metrics = dict(neff=pairs[0][0], te_fraction=pairs[0][1], n_core=si, n_clad=oxide,
                    width_nm=width_nm, height_nm=height_nm, wavelength_nm=wavelength_nm,
-                   mesh_nm=mesh_nm, boundary_um=margin_um, triangles=mesh.nelements)
+                   mesh_nm=mesh_nm, boundary_um=margin_um, triangles=mesh.nelements,
+                   fde_x_min_um=float(mesh.p[0].min()), fde_x_max_um=float(mesh.p[0].max()),
+                   fde_z_min_um=float(mesh.p[1].min()), fde_z_max_um=float(mesh.p[1].max()))
     return dict(mode_table=table, fde_metrics=metrics)
 
 

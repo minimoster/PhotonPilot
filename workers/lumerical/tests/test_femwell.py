@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 from benchmarks.photonbench_mini.l2_reference import (
     L1, OFFLINE, build_pairing_contract, calibration_metadata, compare, extract_numerical_settings,
-    measurements, offline_run, paired_report,
+    measurements, offline_run, paired_report, _same_fde_walls,
 )
 from benchmarks.photonbench_mini.m6_workstation import SUITE, case_spec
 from photonpilot_worker.engines import femwell_solver as fem
@@ -218,13 +218,13 @@ class VectorFDE(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     validate_result_v2(altered, spec)
 
-    def test_mock_native_modal_count_is_not_proxy_count(self):
+    def test_proxy_mode_count_keeps_mock_native_reference(self):
         from test_passive_engines import MockLumericalHost
 
         case = next(c for c in SUITE if c.name == "waveguide")
         for count in (8, 2, None):
             spec = case_spec(case, licensed=True)
-            spec["solver_settings"] = {"boundary_condition": "Metal"}
+            spec["solver_settings"] = {"boundary_condition": "Metal", "boundary_um": 2}
             if count is not None:
                 spec["solver_settings"]["num_modes"] = count
             with TemporaryDirectory() as root:
@@ -239,24 +239,175 @@ class VectorFDE(unittest.TestCase):
                                cases={"waveguide": reference}, **calibration_metadata(OFFLINE))
                 path = folder / "reference.json"
                 path.write_text(json.dumps(archive), encoding="utf-8")
-                with self.subTest(count=count):
-                    report = paired_report(path, backends={"mode_fde": "l1_femwell"})
-                    self.assertEqual(report["summary"]["overall"]["paired_cases"], 1)
-                    pair = report["pairs"]["waveguide"]
-                    self.assertEqual(pair["proxy"]["numerical_settings"]["num_modes"], 2)
-                    self.assertEqual(pair["reference"]["numerical_settings"]["num_modes"], count or 8)
-                    self.assertEqual(reference["spec"]["solver_settings"], spec["solver_settings"])
-                pml_spec = deepcopy(spec)
-                pml_spec["solver_settings"]["boundary_condition"] = "PML"
-                pml_result = attach_evidence_v2(pml_spec, select(pml_spec).run(
-                    pml_spec, api=SimpleNamespace(MODE=MockLumericalHost), work_dir=folder))
-                archive["cases"]["waveguide"] = dict(mock_session=True, spec=pml_spec, result=pml_result,
-                                                    elapsed_s=.5,
-                                                    pairing_contract=build_pairing_contract(pml_spec, pml_result),
-                                                    numerical_settings=extract_numerical_settings(pml_spec, pml_result))
+                with self.subTest(count=count), patch("benchmarks.photonbench_mini.l2_reference.offline_run",
+                                                       wraps=offline_run) as execute:
+                    report = paired_report(path, backends={"mode_fde": "l1_femwell"}, allow_case_rejections=True)
+                    self.assertEqual(execute.call_args.args[0]["solver_settings"]["num_modes"], 2)
+                    self.assertEqual(extract_numerical_settings(spec, result)["num_modes"], count or 8)
+                    self.assertEqual(report["pairs"], {})
+                    self.assertIn("Missing FDE metal wall readback", report["rejected_cases"]["waveguide"]["reason"])
+                for boundary in ("PML", None):
+                    pml_spec = deepcopy(spec)
+                    pml_spec["solver_settings"] = {"num_modes": count or 8}
+                    if boundary:
+                        pml_spec["solver_settings"]["boundary_condition"] = boundary
+                    pml_result = attach_evidence_v2(pml_spec, select(pml_spec).run(
+                        pml_spec, api=SimpleNamespace(MODE=MockLumericalHost), work_dir=folder))
+                    archive["cases"]["waveguide"] = dict(mock_session=True, spec=pml_spec, result=pml_result,
+                                                        elapsed_s=.5,
+                                                        pairing_contract=build_pairing_contract(pml_spec, pml_result),
+                                                        numerical_settings=extract_numerical_settings(pml_spec, pml_result))
+                    path.write_text(json.dumps(archive), encoding="utf-8")
+                    with self.subTest(count=count, boundary=boundary), self.assertRaisesRegex(
+                            ValueError, "boundary_condition|Femwell settings"):
+                        paired_report(path, backends={"mode_fde": "l1_femwell"})
+                    direct_spec = dict(spec, execution_mode="demo", fidelity_tier=L1, max_cost_units=10,
+                                       solver_backend="l1_femwell",
+                                       solver_settings={"num_modes": 2, "boundary_condition": "Metal", "boundary_um": 2})
+                    with self.assertRaisesRegex(ValueError, "boundary_condition"):
+                        compare(offline_run(direct_spec), archive["cases"]["waveguide"], OFFLINE)
+
+    def test_mock_native_and_femwell_four_walls_refuse_false_pair(self):
+        from test_passive_engines import MockLumericalHost
+
+        class SavedMockHost(MockLumericalHost):
+            saved = None
+
+            def save(self, filename):
+                type(self).saved = (deepcopy(self.values), deepcopy(self.objects))
+                super().save(filename)
+
+            def load(self, filename):
+                super().load(filename)
+                self.values, self.objects = deepcopy(type(self).saved)
+
+        class ShiftedMockHost(SavedMockHost):
+            def load(self, filename):
+                super().load(filename)
+                self.setnamed("FDE", "x", .1e-6)
+
+        case = next(c for c in SUITE if c.name == "waveguide")
+        spec = case_spec(case, licensed=True)
+        spec["solver_settings"] = {"num_modes": 8, "boundary_condition": "Metal", "boundary_um": 2}
+        with TemporaryDirectory() as root:
+            folder = Path(root)
+            proxy_spec = dict(spec, execution_mode="demo", fidelity_tier=L1, max_cost_units=10,
+                              solver_backend="l1_femwell",
+                              solver_settings={"num_modes": 2, "boundary_condition": "Metal", "boundary_um": 2})
+            proxy = offline_run(proxy_spec)
+            m = proxy["result"]["candidate_results"][0]["metrics_map"]
+            walls = {k: m[k] for k in ("fde_x_min_um", "fde_x_max_um", "fde_z_min_um", "fde_z_max_um")}
+            self.assertEqual(walls, dict(fde_x_min_um=-2.25, fde_x_max_um=2.25,
+                                         fde_z_min_um=-2.11, fde_z_max_um=2.11))
+            np, _, _, MeshTri, _ = fem.runtime()
+            same_mesh = MeshTri.init_tensor(fem._axis(np, 500, 20, 2), fem._axis(np, 220, 20, 2))
+            mock_peer = dict(zip(walls, (float(same_mesh.p[0].min()), float(same_mesh.p[0].max()),
+                                         float(same_mesh.p[1].min()), float(same_mesh.p[1].max()))))
+            self.assertIsNone(_same_fde_walls(walls, mock_peer))  # Equal-domain mock protocol, not native pairing.
+            for label, host in (("native", SavedMockHost), ("shift", ShiftedMockHost),
+                                ("missing", MockLumericalHost)):
+                subdir = folder / label
+                subdir.mkdir()
+                result = attach_evidence_v2(spec, select(spec).run(
+                    spec, api=SimpleNamespace(MODE=host), work_dir=subdir))
+                native = result["candidate_results"][0]["metrics_map"]
+                if label == "native":
+                    self.assertEqual(tuple(native[k] for k in walls), (-2.5, 2.5, -1.5, 1.5))
+                elif label == "shift":
+                    self.assertAlmostEqual(native["fde_x_min_um"], -2.4)
+                    self.assertAlmostEqual(native["fde_x_max_um"], 2.6)
+                else:
+                    self.assertFalse(set(walls) & set(native))
+                reference = dict(mock_session=True, spec=spec, result=result, elapsed_s=.5,
+                                 pairing_contract=build_pairing_contract(spec, result),
+                                 numerical_settings=extract_numerical_settings(spec, result))
+                archive = dict(format="photonbench-reference-v1", reference_source=OFFLINE,
+                               provenance="analytic-demo", validation_status="demo_only",
+                               cases={"waveguide": reference}, **calibration_metadata(OFFLINE))
+                path = folder / f"{label}.json"
                 path.write_text(json.dumps(archive), encoding="utf-8")
-                with self.assertRaisesRegex(ValueError, "boundary_condition|Femwell settings"):
+                reason = ("Mismatched FDE metal wall positions" if label == "native" else
+                          "contradicts approved geometry" if label == "shift" else "Missing FDE metal wall")
+                with self.subTest(label=label), self.assertRaisesRegex(ValueError, reason):
+                    compare(proxy, reference, OFFLINE)
+                with self.assertRaisesRegex(ValueError, reason):
                     paired_report(path, backends={"mode_fde": "l1_femwell"})
+                rejected = paired_report(path, backends={"mode_fde": "l1_femwell"}, allow_case_rejections=True)
+                self.assertEqual(rejected["pairs"], {})
+                self.assertEqual(rejected["summary"]["overall"]["paired_cases"], 0)
+                self.assertEqual(rejected["summary"]["overall"]["rejected_cases"], 1)
+                if label == "native":
+                    for claimed in (walls,
+                                    {k: v * 1000 for k, v in native.items() if k in walls},
+                                    dict(zip(walls, (native["fde_z_min_um"], native["fde_z_max_um"],
+                                                     native["fde_x_min_um"], native["fde_x_max_um"])))):
+                        spoofed = deepcopy(reference)
+                        spoofed["result"]["candidate_results"][0]["metrics_map"].update(claimed)
+                        attach_evidence_v2(spec, spoofed["result"])
+                        with self.assertRaisesRegex(ValueError, "contradicts approved geometry"):
+                            compare(proxy, spoofed, OFFLINE)
+                        archive["cases"]["waveguide"] = spoofed
+                        path.write_text(json.dumps(archive), encoding="utf-8")
+                        with self.assertRaisesRegex(ValueError, "contradicts approved geometry"):
+                            paired_report(path, backends={"mode_fde": "l1_femwell"})
+
+            forged = deepcopy(proxy)
+            del forged["result"]["candidate_results"][0]["metrics_map"]["fde_x_min_um"]
+            with self.assertRaisesRegex(ValueError, "Inconsistent Femwell"):
+                attach_evidence_v2(forged["spec"], forged["result"])
+            with self.assertRaisesRegex(ValueError, "Missing FDE metal wall"):
+                compare(forged, reference, OFFLINE)
+            displaced = dict(walls, fde_x_min_um=walls["fde_x_min_um"] + .1,
+                             fde_x_max_um=walls["fde_x_max_um"] + .1)
+            with self.assertRaisesRegex(ValueError, "Mismatched FDE metal wall positions"):
+                _same_fde_walls(walls, displaced)
+
+    def test_equal_domain_mock_protocol_only(self):
+        from test_passive_engines import MockLumericalHost
+
+        class SavedMockHost(MockLumericalHost):
+            saved = None
+
+            def save(self, filename):
+                type(self).saved = (deepcopy(self.values), deepcopy(self.objects))
+                super().save(filename)
+
+            def load(self, filename):
+                super().load(filename)
+                self.values, self.objects = deepcopy(type(self).saved)
+
+        case = next(c for c in SUITE if c.name == "waveguide")
+        spec = case_spec(case, licensed=True)
+        spec["solver_settings"] = {"num_modes": 8, "boundary_condition": "Metal", "boundary_um": 2}
+        with TemporaryDirectory() as root, \
+                patch("photonpilot_worker.device_packs.builders_passive._STRIP_SPAN_X_M", 9e-6), \
+                patch("photonpilot_worker.device_packs.builders_passive._fde_spans_m",
+                      return_value=(4.5e-6, 4.22e-6)):
+            folder = Path(root)
+            result = attach_evidence_v2(spec, select(spec).run(
+                spec, api=SimpleNamespace(MODE=SavedMockHost), work_dir=folder))
+            reference = dict(mock_session=True, spec=spec, result=result, elapsed_s=.5,
+                             pairing_contract=build_pairing_contract(spec, result),
+                             numerical_settings=extract_numerical_settings(spec, result))
+            proxy_spec = dict(spec, execution_mode="demo", fidelity_tier=L1, max_cost_units=10,
+                              solver_backend="l1_femwell",
+                              solver_settings={"num_modes": 2, "boundary_condition": "Metal", "boundary_um": 2})
+            proxy = offline_run(proxy_spec)
+            expected_walls = dict(fde_x_min_um=-2.25, fde_x_max_um=2.25,
+                                  fde_z_min_um=-2.11, fde_z_max_um=2.11)
+            for key, wall in expected_walls.items():
+                self.assertAlmostEqual(result["candidate_results"][0]["metrics_map"][key], wall)
+                self.assertAlmostEqual(proxy["result"]["candidate_results"][0]["metrics_map"][key], wall)
+            self.assertEqual(len(compare(proxy, reference, OFFLINE)["errors"]), 1)
+            archive = dict(format="photonbench-reference-v1", reference_source=OFFLINE,
+                           provenance="analytic-demo", validation_status="demo_only",
+                           cases={"waveguide": reference}, **calibration_metadata(OFFLINE))
+            path = folder / "equal-domain-mock.json"
+            path.write_text(json.dumps(archive), encoding="utf-8")
+            report = paired_report(path, backends={"mode_fde": "l1_femwell"})
+            self.assertEqual(report["summary"]["overall"]["paired_cases"], 1)
+            self.assertEqual(report["pairs"]["waveguide"]["reference"]["numerical_settings"]["num_modes"], 8)
+            self.assertEqual(report["pairs"]["waveguide"]["proxy"]["numerical_settings"]["num_modes"], 2)
 
     def test_strip_convergence_and_evidence(self):
         s = strip()
@@ -277,7 +428,7 @@ class VectorFDE(unittest.TestCase):
         self.assertLess(r["mode_table"][1]["overlap"], .1)
         self.assertIsNone(r["solver_telemetry"]["residual"])
         self.assertNotIn("IL_max_db", r["candidate_results"][0]["metrics_map"])
-        for mutation in ("empty", "swapped", "neff", "width_nm", "te_fraction", "mesh_nm", "inflated-index", "fractional-triangles", "wrong-triangle-count", "fake-material"):
+        for mutation in ("empty", "swapped", "neff", "width_nm", "te_fraction", "mesh_nm", "inflated-index", "fractional-triangles", "wrong-triangle-count", "fake-material", "fde_x_min_um", "fde_z_max_um", "missing-wall"):
             bad = deepcopy(r)
             if mutation == "empty":
                 bad["mode_table"].clear()
@@ -292,6 +443,8 @@ class VectorFDE(unittest.TestCase):
                 bad["candidate_results"][0]["metrics_map"]["triangles"] += 2
             elif mutation == "fake-material":
                 bad["candidate_results"][0]["metrics_map"]["n_core"] = 3.99
+            elif mutation == "missing-wall":
+                del bad["candidate_results"][0]["metrics_map"]["fde_x_min_um"]
             else:
                 bad["candidate_results"][0]["metrics_map"][mutation] += .01
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
@@ -299,7 +452,8 @@ class VectorFDE(unittest.TestCase):
         ref = dict(s, solver_backend="l0_analytic", fidelity_tier="L0_analytic", max_cost_units=1)
         with self.assertRaisesRegex(ValueError, "boundary_condition"):
             compare(rec, offline_run(ref), OFFLINE)
-        compare(rec, offline_run(dict(ref, solver_settings={"boundary_condition": "Metal"})), OFFLINE)
+        with self.assertRaisesRegex(ValueError, "Missing comparable FDE metal wall evidence"):
+            compare(rec, offline_run(dict(ref, solver_settings={"boundary_condition": "Metal"})), OFFLINE)
 
     def test_normalized_geometry_and_mode_selection(self):
         s = strip()

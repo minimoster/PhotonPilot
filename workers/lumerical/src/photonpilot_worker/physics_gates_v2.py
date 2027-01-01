@@ -170,6 +170,10 @@ def _validate_femwell(spec, result):
                     mesh_nm=k.get("mesh_nm", 20), boundary_um=k.get("boundary_um", 2),
                     wavelength_nm=wl, n_core=si, n_clad=oxide, neff=table[0]["neff"],
                     te_fraction=table[0]["overlap"])
+    width_um, height_um = expected["width_nm"] / 1000, expected["height_nm"] / 1000
+    margin_um = expected["boundary_um"]
+    expected.update(fde_x_min_um=-width_um / 2 - margin_um, fde_x_max_um=width_um / 2 + margin_um,
+                    fde_z_min_um=-height_um / 2 - margin_um, fde_z_max_um=height_um / 2 + margin_um)
     triangles = triangle_count(expected["width_nm"], expected["height_nm"], expected["mesh_nm"],
                                expected["boundary_um"])
     if (not 0 < table[1]["neff"] < table[0]["neff"] - 1e-6 or table[0]["overlap"] <= 0.5

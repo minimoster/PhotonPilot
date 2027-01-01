@@ -574,7 +574,18 @@ For **local-only** v261 review use `paired_report(path, backends={"mode_fde":
 "l1_femwell"}, allow_case_rejections=True)` on an authorized reference archive.
 Inspect `rejected_cases` (in particular `hot_mode` is out of scope). Require
 matching geometry, material model, cross-section, mode 1 TE polarization, grid
-and boundary conditions. The default native PML is not Metal: do not relabel
+and boundary conditions. Femwell-to-reference MODE FDE pairing additionally
+requires all four Metal wall coordinates in µm relative to the core center:
+Femwell measures the actual MeshTri extents, while native runs record solver
+region/core readback; both must match independently reconstructed approved
+builder/mesh geometry. Missing, shifted, contradictory or unequal walls reject
+before any neff error row. `boundary_um` on a native reference does not move
+the built-in MODE FDE region. For the current SOI strip builder the native
+relative walls are [-2.50, 2.50, -1.50, 1.50] µm; default Femwell 500×220 nm,
+2 µm margin gives [-2.25, 2.25, -2.11, 2.11] µm. These are **not** a valid
+same-domain pair; the equal-wall mock protocol fixture substitutes a different
+builder geometry only inside its isolated test, not in production. It is not
+a native/v261 baseline. The default native PML is not Metal: do not relabel
 old records to make them pair. Verify the native mode fields and dispersion
 separately. Without a matching signed-off reference, report error as unavailable,
 not as an improvement over 1D EIM. Never commit private archives.

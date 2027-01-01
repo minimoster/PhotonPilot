@@ -510,6 +510,9 @@ func validateFemwell(r Result, s Spec) error {
 		return fmt.Errorf("invalid Femwell index at approved wavelength")
 	}
 	expected["n_core"], expected["n_clad"] = si, oxide
+	widthUM, heightUM := expected["width_nm"]/1000, expected["height_nm"]/1000
+	expected["fde_x_min_um"], expected["fde_x_max_um"] = -widthUM/2-margin, widthUM/2+margin
+	expected["fde_z_min_um"], expected["fde_z_max_um"] = -heightUM/2-margin, heightUM/2+margin
 	count := femwellTriangles(expected["width_nm"], expected["height_nm"], mesh, margin)
 	if triangles, ok := m["triangles"]; !ok || triangles != count || math.Trunc(triangles) != triangles || count <= 0 {
 		return fmt.Errorf("invalid Femwell mesh triangle count")

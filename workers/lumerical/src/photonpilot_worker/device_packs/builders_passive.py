@@ -21,6 +21,17 @@ _FDTD_PORT_OFFSET_UM = 2.0
 _VARFDTD_LEFT_MONITOR_SHIFT_UM = 0.3
 _VARFDTD_SOURCE_SHIFT_UM = 0.4
 _EME_TAPER_SPAN_UM = 4.0
+_STRIP_SPAN_X_M = 10e-6
+
+
+def _fde_spans_m(span_x: float, core_z: float) -> tuple[float, float]:
+    return max(4e-6, span_x * 0.5), max(3e-6, core_z + 2.5e-6)
+
+
+def strip_fde_builder_walls_um(core_thickness_nm: float) -> dict[str, float]:
+    x_span, z_span = _fde_spans_m(_STRIP_SPAN_X_M, core_thickness_nm * 1e-9)
+    return dict(fde_x_min_um=-x_span * 0.5e6, fde_x_max_um=x_span * 0.5e6,
+                fde_z_min_um=-z_span * 0.5e6, fde_z_max_um=z_span * 0.5e6)
 
 
 def _mmi_trial_lengths_um(spec: dict[str, Any], builder_id: str | None) -> dict[str, dict[str, float]]:
@@ -212,6 +223,7 @@ def _setup_solver_region(
     fdtd_x_span = (mmi_len + 8.0e-6) if mmi_len is not None else (span_x * 0.9)
 
     if engine == "mode_fde":
+        fde_x_span, fde_z_span = _fde_spans_m(span_x, core_z)
         _add_if_present(
             app,
             "addfde",
@@ -219,10 +231,10 @@ def _setup_solver_region(
             {
                 "solver type": "2D Y normal",
                 "x": 0.0,
-                "x span": max(4e-6, span_x * 0.5),
+                "x span": fde_x_span,
                 "y": 0.0,
                 "z": core_z * 0.5,
-                "z span": max(3e-6, core_z + 2.5e-6),
+                "z span": fde_z_span,
                 "wavelength": wl_center,
                 "number of trial modes": int(settings.get("num_modes", 8)),
                 "x min bc": settings.get("boundary_condition", "PML"),
@@ -429,7 +441,7 @@ def _build_geometry(app: Any, pack_id: str, builder_id: str, stack: dict[str, An
 
     if pack_id == "strip_waveguide":
         _add_if_present(app, "addrect", "core", {"material": core_mat, "x": 0.0, "x span": w0, "y": 0.0, "y span": 20e-6, "z min": 0.0, "z max": core_z, "z span": core_z})
-        return 10e-6, 24e-6
+        return _STRIP_SPAN_X_M, 24e-6
     if pack_id == "rib_waveguide":
         _add_if_present(app, "addrect", "rib_slab", {"material": core_mat, "x": 0.0, "x span": 8e-6, "y": 0.0, "y span": 20e-6, "z min": 0.0, "z max": slab_z, "z span": slab_z})
         _add_if_present(app, "addrect", "rib_core", {"material": core_mat, "x": 0.0, "x span": w0 * 1.1, "y": 0.0, "y span": 20e-6, "z min": 0.0, "z max": core_z, "z span": core_z})
